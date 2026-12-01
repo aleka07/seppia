@@ -1,0 +1,142 @@
+#include "serve/http.h"
+
+#include "serve/web_ui.h"
+
+#include <httplib.h>
+
+#if defined(__linux__)
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
+#include <string>
+#include <thread>
+#include <utility>
+
+namespace seppia::serve {
+namespace {
+
+#if defined(__linux__)
+constexpr int k_keepalive_idle_s = 10;
+constexpr int k_keepalive_interval_s = 3;
+constexpr int k_keepalive_probes = 3;
+constexpr unsigned int k_tcp_user_timeout_ms = 15000;
+
+template <class T>
+void set_sockopt(socket_t sock, int level, int opt, const T& val) noexcept {
+    (void)::setsockopt(sock, level, opt, &val, sizeof(val));
+}
+#endif
+
+void configure_socket(socket_t sock) noexcept {
+    httplib::default_socket_options(sock);
+#if defined(__linux__)
+    const int enabled = 1;
+    set_sockopt(sock, SOL_SOCKET, SO_KEEPALIVE, enabled);
+    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, k_keepalive_idle_s);
+    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, k_keepalive_interval_s);
+    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, k_keepalive_probes);
+    set_sockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, k_tcp_user_timeout_ms);
+#endif
+}
+
+std::string route_path(const httplib::Request& req) {
+    std::string path = req.target.substr(0, req.target.find('?'));
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return path;
+}
+
+void send_json(httplib::Response& res, int status, const Json& body) {
+    res.status = status;
+    res.set_content(dump(body), "application/json");
+}
+
+}  // namespace
+
+struct Server::Impl {
+    Impl(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
+        : chat(engine, fmt, std::move(options)) {
+        http.new_task_queue = [] { return new httplib::ThreadPool(8, 1024); };
+        http.set_socket_options(configure_socket);
+        register_routes();
+    }
+
+    ~Impl() { stop(); }
+
+    void register_routes() {
+        http.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_get(req, res); });
+        http.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_post(req, res); });
+    }
+
+    void handle_get(const httplib::Request& req, httplib::Response& res) {
+        const std::string path = route_path(req);
+        if (path == "/" || path == "/index.html") {
+            res.status = 200;
+            res.set_header("Cache-Control", "no-cache");
+            res.set_content(k_web_ui_html.data(), k_web_ui_html.size(), "text/html; charset=utf-8");
+        } else if (path == "/health") {
+            send_json(res, 200, chat.health_json());
+        } else if (path == "/v1/models") {
+            send_json(res, 200, Json{{"object", "list"}, {"data", Json::array({chat.model_card()})}});
+        } else if (path == "/v1/models/" + chat.model_id()) {
+            send_json(res, 200, chat.model_card());
+        } else if (path == "/v1/stats") {
+            send_json(res, 200, chat.live_stats_json());
+        } else {
+            send_json(res, 404, error_body(404, "no route for GET " + path));
+        }
+    }
+
+    void handle_post(const httplib::Request& req, httplib::Response& res) {
+        const std::string path = route_path(req);
+        if (path != "/v1/chat/completions") {
+            send_json(res, 404, error_body(404, "no route for POST " + path));
+            return;
+        }
+        chat.handle_completions(req, res);
+    }
+
+    void stop() {
+        chat.close();
+        http.stop();
+        if (thread.joinable()) thread.join();
+    }
+
+    ChatService chat;
+    httplib::Server http;
+    int port = 0;
+    std::thread thread;
+};
+
+Server::Server(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
+    : impl_(std::make_unique<Impl>(engine, fmt, std::move(options))) {}
+
+Server::~Server() = default;
+
+bool Server::bind(const std::string& host, int port) {
+    if (port == 0) {
+        impl_->port = impl_->http.bind_to_any_port(host);
+        return impl_->port > 0;
+    }
+    impl_->port = port;
+    return impl_->http.bind_to_port(host, port);
+}
+
+int Server::port() const noexcept { return impl_->port; }
+
+bool Server::listen() { return impl_->http.listen_after_bind(); }
+
+void Server::start() {
+    impl_->thread = std::thread([this] { impl_->http.listen_after_bind(); });
+    impl_->http.wait_until_ready();
+}
+
+void Server::stop() { impl_->stop(); }
+
+const std::string& Server::model_id() const noexcept { return impl_->chat.model_id(); }
+
+int Server::max_model_len() const noexcept { return impl_->chat.max_model_len(); }
+
+Scheduler& Server::scheduler() noexcept { return impl_->chat.scheduler(); }
+
+}  // namespace seppia::serve

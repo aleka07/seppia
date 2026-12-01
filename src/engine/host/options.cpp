@@ -1,0 +1,235 @@
+#include "engine/host/options.h"
+
+#include "core/host/os.h"
+#include "core/host/parse.h"
+
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace seppia {
+namespace {
+
+constexpr int k_default_auto_ctx_cap_tokens = 512000;
+constexpr int k_max_draft_tokens = 16;
+
+constexpr std::pair<std::string_view, gpu::L2HintMode> k_l2_hint_names[] = {
+    {"off", gpu::L2HintMode::off},
+    {"evict_first", gpu::L2HintMode::evict_first},
+};
+
+constexpr std::pair<std::string_view, gpu::PdlMode> k_pdl_names[] = {
+    {"off", gpu::PdlMode::off},
+    {"on", gpu::PdlMode::on},
+};
+
+constexpr std::pair<std::string_view, gpu::MoeMmaPath> k_moe_mma_names[] = {
+    {"bf16_dequant", gpu::MoeMmaPath::bf16_dequant},
+    {"block_scaled_120a", gpu::MoeMmaPath::block_scaled_120a},
+};
+
+bool parse_env_bool(const char* name) {
+    const std::optional<bool> parsed = env::flag(name);
+    if (!parsed.has_value()) {
+        parse::fail(name, env::str(name), "expected boolean (0/1, true/false, on/off, yes/no)");
+    }
+    return *parsed;
+}
+
+std::string first_non_empty_env(const char* a, const char* b, const char* c) {
+    if (std::string v = env::str(a); !v.empty()) return v;
+    if (std::string v = env::str(b); !v.empty()) return v;
+    return env::str(c);
+}
+
+}  // namespace
+
+gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail("ctx", spec, "empty context limit");
+    if (lower == "auto") {
+        return gpu::CtxLimit{gpu::CtxMode::auto_fit, k_default_auto_ctx_cap_tokens};
+    }
+    if (lower.starts_with("auto:")) {
+        const std::string_view cap_str = std::string_view(lower).substr(5);
+        const int cap = parse::number<int>("ctx", spec, cap_str);
+        if (cap <= 0) parse::fail("ctx", spec, "auto cap must be positive");
+        return gpu::CtxLimit{gpu::CtxMode::auto_fit, cap};
+    }
+    const int tokens = parse::number<int>("ctx", spec, lower);
+    if (tokens <= 0) parse::fail("ctx", spec, "must be positive or 'auto'");
+    return gpu::CtxLimit{gpu::CtxMode::fixed, tokens};
+}
+
+void parse_host_budget(std::string_view spec, tier::Settings& tier) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail("kv_host_budget", spec, "empty budget");
+    if (lower == "auto") {
+        tier.host_mode = tier::HostMode::auto_size;
+        tier.host_budget_bytes = 0;
+        return;
+    }
+    if (lower == "off" || lower == "none" || lower == "0") {
+        tier.host_mode = tier::HostMode::disabled;
+        tier.host_budget_bytes = 0;
+        return;
+    }
+    const std::size_t bytes = parse::bytes("kv_host_budget", spec);
+    if (bytes == 0) {
+        tier.host_mode = tier::HostMode::disabled;
+        tier.host_budget_bytes = 0;
+        return;
+    }
+    tier.host_mode = tier::HostMode::fixed_bytes;
+    tier.host_budget_bytes = bytes;
+}
+
+Options options_from_env(Options base) {
+    if (base.model_path.empty()) {
+        const std::string model = first_non_empty_env("SEPPIA_MODEL", "SEPPIA_MODEL_PATH", "SEPPIA_MODEL_DIR");
+        if (!model.empty()) base.model_path = model;
+    }
+    if (!base.vision_path.has_value()) {
+        if (const std::string v = env::str("SEPPIA_VISION_PATH"); !v.empty()) base.vision_path = v;
+    }
+    if (const std::string v = env::str("SEPPIA_DEVICE"); !v.empty()) {
+        base.device_index = parse::number<int>("SEPPIA_DEVICE", v, v);
+    }
+    if (const std::string v = env::str("SEPPIA_PROFILE"); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        const auto parsed = gpu::parse(lower);
+        if (!parsed.has_value()) {
+            parse::fail("SEPPIA_PROFILE", v, "must be one of auto, 3090, 4090, 5090, none");
+        }
+        base.preset = *parsed;
+    }
+    if (const std::string v = env::str("SEPPIA_DENSE"); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        const auto parsed = weights::parse_dense(lower);
+        if (!parsed.has_value()) parse::fail("SEPPIA_DENSE", v, "unknown dense weight format");
+        base.overrides.dense = *parsed;
+    }
+    if (const std::string v = env::str("SEPPIA_KV"); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        const auto parsed = kv::parse(lower);
+        if (!parsed.has_value()) parse::fail("SEPPIA_KV", v, "unknown KV format");
+        base.overrides.kv = *parsed;
+    }
+    if (const std::string v = env::str("SEPPIA_CTX"); !v.empty()) {
+        base.overrides.ctx = parse_ctx_limit(v);
+    }
+    if (const std::string v = env::str("SEPPIA_PREFILL_CHUNK"); !v.empty()) {
+        base.overrides.prefill_chunk_tokens = parse::number<int>("SEPPIA_PREFILL_CHUNK", v, v);
+    }
+    if (const std::string v = env::str("SEPPIA_DRAFTER"); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        const auto parsed = draft::parse(lower);
+        if (!parsed.has_value()) parse::fail("SEPPIA_DRAFTER", v, "must be one of none, dspark, ngram");
+        base.overrides.drafter = *parsed;
+    }
+    if (const std::string v = env::str("SEPPIA_DRAFTER_PATH"); !v.empty()) {
+        base.drafter.weights_path = v;
+    }
+    if (const std::string v = env::str("SEPPIA_MIN_CONFIDENCE"); !v.empty()) {
+        base.drafter.min_confidence = parse::number<float>("SEPPIA_MIN_CONFIDENCE", v, v);
+    }
+    if (!env::str("SEPPIA_EMBED_HOST").empty()) {
+        base.overrides.is_embed_host = parse_env_bool("SEPPIA_EMBED_HOST");
+    }
+    if (!env::str("SEPPIA_VISION").empty()) {
+        base.overrides.has_vision = parse_env_bool("SEPPIA_VISION");
+    }
+    if (const std::string v = env::str("SEPPIA_LAYER_POLICY"); !v.empty()) {
+        auto saved_dir = base.weight_overrides.quant_override_dir;
+        base.weight_overrides = weights::parse_overrides(v);
+        if (!base.weight_overrides.quant_override_dir.has_value()) {
+            base.weight_overrides.quant_override_dir = std::move(saved_dir);
+        }
+    }
+    if (const std::string v = env::str("SEPPIA_QUANT_OVERRIDE_DIR"); !v.empty()) {
+        base.weight_overrides.quant_override_dir = v;
+    }
+    if (const std::string v = env::str("SEPPIA_ABLATE"); !v.empty()) {
+        base.edit.ablation_path = v;
+    }
+    if (const std::string v = env::str("SEPPIA_STEER"); !v.empty()) {
+        base.edit.steer_path = v;
+    }
+    if (const std::string v = env::str("SEPPIA_STEER_SCALE"); !v.empty()) {
+        base.edit.steer_scale = parse::number<float>("SEPPIA_STEER_SCALE", v, v);
+    }
+    if (const std::string v = env::str("SEPPIA_KV_HOST_BUDGET"); !v.empty()) {
+        parse_host_budget(v, base.tier);
+    }
+    if (const std::string v = env::str("SEPPIA_KV_DISK_DIR"); !v.empty()) {
+        base.tier.disk_dir = v;
+    }
+    if (const std::string v = env::str("SEPPIA_KV_DISK_BUDGET"); !v.empty()) {
+        base.tier.disk_budget_bytes = parse::bytes("SEPPIA_KV_DISK_BUDGET", v);
+    }
+    if (const std::string v = env::str("SEPPIA_MIN_PARK_TOKENS"); !v.empty()) {
+        base.tier.min_park_tokens = parse::number<int>("SEPPIA_MIN_PARK_TOKENS", v, v);
+    }
+    if (!env::str("SEPPIA_CUDA_GRAPHS").empty()) {
+        base.use_cuda_graphs = parse_env_bool("SEPPIA_CUDA_GRAPHS");
+    }
+    if (const std::string v = env::str("SEPPIA_L2_HINTS"); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        base.overrides.paths.l2_hints = parse::named("SEPPIA_L2_HINTS", v, k_l2_hint_names, lower);
+    }
+    if (const std::string v = env::str("SEPPIA_PDL"); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        base.overrides.paths.pdl = parse::named("SEPPIA_PDL", v, k_pdl_names, lower);
+    }
+    if (const std::string v = env::str("SEPPIA_MOE_MMA"); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        base.overrides.paths.moe_mma = parse::named("SEPPIA_MOE_MMA", v, k_moe_mma_names, lower);
+    }
+    return base;
+}
+
+void validate_options(const Options& options) {
+    if (options.device_index < 0) {
+        throw std::invalid_argument("device_index must be non-negative");
+    }
+    if (options.overrides.ctx.has_value() && options.overrides.ctx->tokens <= 0) {
+        throw std::invalid_argument("ctx tokens must be positive");
+    }
+    if (options.overrides.prefill_chunk_tokens.has_value() && *options.overrides.prefill_chunk_tokens <= 0) {
+        throw std::invalid_argument("prefill_chunk_tokens must be positive");
+    }
+    if (!std::isfinite(options.drafter.min_confidence) ||
+        options.drafter.min_confidence < 0.0f || options.drafter.min_confidence > 1.0f) {
+        throw std::invalid_argument("drafter.min_confidence must be in [0, 1]");
+    }
+    if (options.drafter.max_tokens < 1 || options.drafter.max_tokens > k_max_draft_tokens) {
+        throw std::invalid_argument("drafter.max_tokens must be in [1, 16]");
+    }
+    if (options.drafter.ngram_min_tokens < 1 ||
+        options.drafter.ngram_max_tokens < options.drafter.ngram_min_tokens) {
+        throw std::invalid_argument("drafter ngram bounds must satisfy 1 <= min <= max");
+    }
+    if (options.tier.min_park_tokens < 0) {
+        throw std::invalid_argument("tier.min_park_tokens must be non-negative");
+    }
+    if (options.tier.host_mode == tier::HostMode::fixed_bytes && options.tier.host_budget_bytes == 0) {
+        throw std::invalid_argument("tier.host_budget_bytes must be positive for fixed_bytes mode");
+    }
+    if (options.tier.disk_budget_bytes.has_value() && *options.tier.disk_budget_bytes == 0) {
+        throw std::invalid_argument("tier.disk_budget_bytes must be positive when set");
+    }
+    if (!std::isfinite(options.edit.steer_scale)) {
+        throw std::invalid_argument("edit.steer_scale must be finite");
+    }
+}
+
+ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts) {
+    validate_options(options);
+    const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides);
+    const weights::Policy policy =
+        weights::resolve(profile.precision.dense, profile.is_embed_host, options.weight_overrides);
+    return ResolvedOptions{options, profile, policy};
+}
+
+}  // namespace seppia

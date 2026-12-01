@@ -1,0 +1,140 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+
+namespace seppia::test {
+
+inline constexpr int k_skip_code = 77;
+
+struct Failure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] inline void fail_at(const char* file, int line, const std::string& msg) {
+    std::fprintf(stderr, "%s:%d: FAIL: %s\n", file, line, msg.c_str());
+    throw Failure(msg);
+}
+
+template <class T>
+std::string format_value(const T& val) {
+    std::ostringstream oss;
+    if constexpr (std::is_enum_v<T>) {
+        oss << static_cast<long long>(static_cast<std::underlying_type_t<T>>(val));
+    } else if constexpr (std::is_same_v<std::decay_t<T>, bool>) {
+        oss << (val ? "true" : "false");
+    } else if constexpr (requires(std::ostringstream& s, const T& v) { s << v; }) {
+        oss << val;
+    } else {
+        oss << "<unprintable>";
+    }
+    return oss.str();
+}
+
+template <class A, class B>
+void check_eq(const A& lhs, const B& rhs, const char* lhs_expr, const char* rhs_expr,
+              const char* file, int line) {
+    if (!(lhs == rhs)) {
+        fail_at(file, line,
+                std::string(lhs_expr) + " == " + rhs_expr + " (got " + format_value(lhs) +
+                    " vs " + format_value(rhs) + ")");
+    }
+}
+
+struct Timer {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
+    double elapsed_s() const noexcept {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+
+    double elapsed_ms() const noexcept { return elapsed_s() * 1e3; }
+};
+
+class TempDir {
+  public:
+    explicit TempDir(std::string_view prefix = "seppia_test") {
+        static std::atomic<unsigned long long> seq{0};
+        const auto stamp = static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const unsigned long long id = seq.fetch_add(1, std::memory_order_relaxed);
+        path_ = std::filesystem::temp_directory_path() /
+                (std::string(prefix) + "_" + std::to_string(stamp) + "_" + std::to_string(id));
+        std::filesystem::create_directories(path_);
+    }
+
+    ~TempDir() noexcept {
+        std::error_code ec;
+        if (!path_.empty()) std::filesystem::remove_all(path_, ec);
+    }
+
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+
+    const std::filesystem::path& path() const noexcept { return path_; }
+    std::filesystem::path child(std::string_view name) const { return path_ / name; }
+
+  private:
+    std::filesystem::path path_;
+};
+
+template <class Fn>
+int run(const char* suite_name, Fn&& fn) {
+    try {
+        const Timer t;
+        fn();
+        std::printf("%s: PASS (%.2f ms)\n", suite_name, t.elapsed_ms());
+        return EXIT_SUCCESS;
+    } catch (const Failure&) {
+        return EXIT_FAILURE;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s: UNCAUGHT EXCEPTION: %s\n", suite_name, e.what());
+        return EXIT_FAILURE;
+    }
+}
+
+}  // namespace seppia::test
+
+#define SEPPIA_TEST_CHECK(cond)                                                               \
+    do {                                                                                      \
+        if (!(cond)) ::seppia::test::fail_at(__FILE__, __LINE__, #cond);                      \
+    } while (false)
+
+#define SEPPIA_TEST_EQ(lhs, rhs)                                                              \
+    ::seppia::test::check_eq((lhs), (rhs), #lhs, #rhs, __FILE__, __LINE__)
+
+#define SEPPIA_TEST_NEAR(lhs, rhs, tol)                                                       \
+    do {                                                                                      \
+        const double _a = static_cast<double>(lhs);                                           \
+        const double _b = static_cast<double>(rhs);                                           \
+        const double _t = static_cast<double>(tol);                                           \
+        if (!(std::fabs(_a - _b) <= _t)) {                                                    \
+            std::ostringstream _oss;                                                          \
+            _oss << "|" << #lhs << " - " << #rhs << "| <= " << #tol                           \
+                 << " (got " << _a << " vs " << _b << ", diff " << std::fabs(_a - _b) << ")"; \
+            ::seppia::test::fail_at(__FILE__, __LINE__, _oss.str());                          \
+        }                                                                                     \
+    } while (false)
+
+#define SEPPIA_TEST_THROWS(stmt, ExcType)                                                     \
+    do {                                                                                      \
+        bool _caught = false;                                                                 \
+        try {                                                                                 \
+            stmt;                                                                             \
+        } catch (const ExcType&) {                                                            \
+            _caught = true;                                                                   \
+        }                                                                                     \
+        if (!_caught) {                                                                       \
+            ::seppia::test::fail_at(__FILE__, __LINE__,                                       \
+                                    "expected " #ExcType " from: " #stmt);                    \
+        }                                                                                     \
+    } while (false)

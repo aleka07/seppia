@@ -1,0 +1,351 @@
+cmake_minimum_required(VERSION 3.28)
+
+project(seppia LANGUAGES C CXX)
+
+option(SEPPIA_ENABLE_CUDA "Build CUDA backend, kernels, and GPU tests" ON)
+option(SEPPIA_BUILD_TESTS "Build Seppia test targets" ON)
+option(SEPPIA_BUILD_CLI "Build Seppia CLI binary" ON)
+option(SEPPIA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Seppia targets" OFF)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+set(SEPPIA_HAS_SM120A_ENABLED OFF)
+if(SEPPIA_ENABLE_CUDA)
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_EXTENSIONS OFF)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+  endif()
+  find_package(CUDAToolkit REQUIRED)
+
+  set(_seppia_want_120 FALSE)
+  foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    if(_arch MATCHES "^120")
+      set(_seppia_want_120 TRUE)
+    endif()
+  endforeach()
+  if(_seppia_want_120 AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+    set(SEPPIA_HAS_SM120A_ENABLED ON)
+  endif()
+endif()
+
+find_package(Threads REQUIRED)
+add_subdirectory(third_party)
+
+function(seppia_apply_warnings target)
+  get_target_property(_type ${target} TYPE)
+  if(_type STREQUAL "INTERFACE_LIBRARY")
+    return()
+  endif()
+  if(MSVC)
+    target_compile_options(${target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8;/Zc:preprocessor;/Zc:__cplusplus>"
+    )
+  else()
+    set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      list(APPEND _cxx_flags -Wno-dangling-reference)
+    endif()
+    if(SEPPIA_WARNINGS_AS_ERRORS)
+      list(APPEND _cxx_flags -Werror)
+    endif()
+    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_cxx_flags}>")
+  endif()
+  if(SEPPIA_ENABLE_CUDA)
+    target_compile_options(${target} PRIVATE
+      "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:--ptxas-options=--warn-on-local-memory-usage>"
+    )
+  endif()
+endfunction()
+
+function(seppia_link target vis)
+  get_target_property(_type ${target} TYPE)
+  if(_type STREQUAL "INTERFACE_LIBRARY")
+    target_link_libraries(${target} INTERFACE ${ARGN})
+  else()
+    target_link_libraries(${target} ${vis} ${ARGN})
+  endif()
+endfunction()
+
+macro(seppia_library name dir)
+  set(_seppia_patterns "${PROJECT_SOURCE_DIR}/${dir}/*.cpp")
+  if(SEPPIA_ENABLE_CUDA)
+    list(APPEND _seppia_patterns "${PROJECT_SOURCE_DIR}/${dir}/*.cu")
+  endif()
+  file(GLOB _seppia_sources CONFIGURE_DEPENDS ${_seppia_patterns})
+  set(_seppia_120a_sources ${_seppia_sources})
+  list(FILTER _seppia_sources EXCLUDE REGEX "_120a\\.cu$")
+  list(FILTER _seppia_120a_sources INCLUDE REGEX "_120a\\.cu$")
+
+  if(_seppia_sources)
+    add_library(${name} STATIC ${_seppia_sources})
+    target_include_directories(${name} PUBLIC
+      ${PROJECT_SOURCE_DIR}/include
+      ${PROJECT_SOURCE_DIR}/src
+    )
+    seppia_apply_warnings(${name})
+    if(_seppia_120a_sources AND SEPPIA_HAS_SM120A_ENABLED)
+      add_library(${name}_120a OBJECT ${_seppia_120a_sources})
+      target_include_directories(${name}_120a PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+      )
+      set_target_properties(${name}_120a PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+      if(CMAKE_VERSION VERSION_LESS "3.31")
+        set_target_properties(${name}_120a PROPERTIES CUDA_ARCHITECTURES OFF)
+        target_compile_options(${name}_120a PRIVATE
+          "$<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120a,code=sm_120a>"
+        )
+      else()
+        set_target_properties(${name}_120a PROPERTIES CUDA_ARCHITECTURES "120a-real")
+      endif()
+      if(TARGET seppia_core_cuda)
+        target_link_libraries(${name}_120a PRIVATE seppia_core_cuda)
+      endif()
+      seppia_apply_warnings(${name}_120a)
+      target_sources(${name} PRIVATE $<TARGET_OBJECTS:${name}_120a>)
+    endif()
+  else()
+    add_library(${name} INTERFACE)
+    target_include_directories(${name} INTERFACE
+      ${PROJECT_SOURCE_DIR}/include
+      ${PROJECT_SOURCE_DIR}/src
+    )
+  endif()
+endmacro()
+
+# ---- CPU-only libraries (zero CUDA) -------------------------------------------------
+
+seppia_library(seppia_core_host src/core/host)
+seppia_link(seppia_core_host PUBLIC Threads::Threads)
+seppia_link(seppia_core_host PRIVATE spdlog::spdlog nlohmann_json::nlohmann_json)
+
+seppia_library(seppia_weights src/weights)
+seppia_link(seppia_weights PUBLIC seppia_core_host)
+
+seppia_library(seppia_gpu_host src/gpu/host)
+seppia_link(seppia_gpu_host PUBLIC seppia_core_host)
+
+seppia_library(seppia_tier_host src/tier/host)
+seppia_link(seppia_tier_host PUBLIC seppia_core_host)
+
+seppia_library(seppia_draft_host src/draft/host)
+seppia_link(seppia_draft_host PUBLIC seppia_core_host)
+
+seppia_library(seppia_edit_host src/edit/host)
+seppia_link(seppia_edit_host PUBLIC seppia_core_host)
+
+seppia_library(seppia_model_host src/model/host)
+seppia_link(seppia_model_host PUBLIC seppia_core_host seppia_weights)
+
+seppia_library(seppia_text src/text)
+seppia_link(seppia_text PUBLIC seppia_core_host nlohmann_json::nlohmann_json)
+seppia_link(seppia_text PRIVATE seppia_utf8proc seppia_jinja)
+
+seppia_library(seppia_image src/image)
+seppia_link(seppia_image PUBLIC seppia_core_host)
+seppia_link(seppia_image PRIVATE seppia_stb seppia_webp)
+
+seppia_library(seppia_engine_host src/engine/host)
+seppia_link(seppia_engine_host PUBLIC
+  seppia_core_host
+  seppia_gpu_host
+  seppia_tier_host
+  seppia_draft_host
+  seppia_edit_host
+  seppia_weights
+)
+
+seppia_library(seppia_serve src/serve)
+seppia_link(seppia_serve PUBLIC seppia_engine_host seppia_text seppia_image nlohmann_json::nlohmann_json)
+seppia_link(seppia_serve PRIVATE httplib::httplib)
+
+set(WEB_UI_H "${CMAKE_BINARY_DIR}/generated/serve/web_ui.h")
+get_target_property(_seppia_serve_type seppia_serve TYPE)
+if(EXISTS "${CMAKE_SOURCE_DIR}/web/index.html" AND NOT _seppia_serve_type STREQUAL "INTERFACE_LIBRARY")
+  add_custom_command(
+    OUTPUT "${WEB_UI_H}"
+    COMMAND ${CMAKE_COMMAND}
+      -DINPUT=${CMAKE_SOURCE_DIR}/web/index.html
+      -DOUTPUT=${WEB_UI_H}
+      -P ${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake
+    DEPENDS
+      "${CMAKE_SOURCE_DIR}/web/index.html"
+      "${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake"
+    COMMENT "Generating serve/web_ui.h from web/index.html"
+    VERBATIM
+  )
+  target_sources(seppia_serve PRIVATE "${WEB_UI_H}")
+  target_include_directories(seppia_serve PRIVATE "${CMAKE_BINARY_DIR}/generated")
+endif()
+
+# ---- CUDA libraries -----------------------------------------------------------------
+
+if(SEPPIA_ENABLE_CUDA)
+  seppia_library(seppia_core_cuda src/core/cuda)
+  seppia_link(seppia_core_cuda PUBLIC seppia_core_host CUDA::cudart)
+  if(TARGET CUDA::cuda_driver)
+    seppia_link(seppia_core_cuda PUBLIC CUDA::cuda_driver)
+  endif()
+  if(SEPPIA_HAS_SM120A_ENABLED)
+    get_target_property(_core_cuda_type seppia_core_cuda TYPE)
+    if(_core_cuda_type STREQUAL "INTERFACE_LIBRARY")
+      target_compile_definitions(seppia_core_cuda INTERFACE SEPPIA_HAS_SM120A=1)
+    else()
+      target_compile_definitions(seppia_core_cuda PUBLIC SEPPIA_HAS_SM120A=1)
+    endif()
+  endif()
+
+  seppia_library(seppia_kernels_common src/kernels/common)
+  seppia_link(seppia_kernels_common INTERFACE seppia_core_cuda)
+
+  seppia_library(seppia_kernels_blas src/kernels/blas)
+  seppia_link(seppia_kernels_blas PUBLIC seppia_core_cuda CUDA::cublasLt)
+
+  foreach(_klib attn dense moe control head)
+    seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
+    seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common seppia_core_cuda)
+  endforeach()
+
+  seppia_library(seppia_kernels_draft src/kernels/draft)
+  seppia_link(seppia_kernels_draft PUBLIC seppia_kernels_common seppia_kernels_blas seppia_core_cuda)
+
+  seppia_library(seppia_kernels_vision src/kernels/vision)
+  seppia_link(seppia_kernels_vision PUBLIC seppia_kernels_common seppia_kernels_blas seppia_core_cuda)
+
+  seppia_library(seppia_gpu_cuda src/gpu/cuda)
+  seppia_link(seppia_gpu_cuda PUBLIC seppia_gpu_host seppia_core_cuda)
+
+  seppia_library(seppia_tier_cuda src/tier/cuda)
+  seppia_link(seppia_tier_cuda PUBLIC seppia_tier_host seppia_core_cuda)
+
+  seppia_library(seppia_edit_cuda src/edit/cuda)
+  seppia_link(seppia_edit_cuda PUBLIC seppia_edit_host seppia_core_cuda)
+
+  seppia_library(seppia_draft_cuda src/draft/cuda)
+  seppia_link(seppia_draft_cuda PUBLIC
+    seppia_draft_host
+    seppia_kernels_draft
+    seppia_kernels_blas
+    seppia_core_cuda
+  )
+
+  seppia_library(seppia_model_cuda src/model/cuda)
+  seppia_link(seppia_model_cuda PUBLIC
+    seppia_model_host
+    seppia_draft_cuda
+    seppia_kernels_blas
+    seppia_kernels_attn
+    seppia_kernels_dense
+    seppia_kernels_moe
+    seppia_kernels_control
+    seppia_kernels_head
+    seppia_kernels_vision
+    seppia_core_cuda
+  )
+
+  seppia_library(seppia_engine_cuda src/engine/cuda)
+  seppia_link(seppia_engine_cuda PUBLIC
+    seppia_engine_host
+    seppia_tier_cuda
+    seppia_edit_cuda
+    seppia_gpu_cuda
+    seppia_model_cuda
+  )
+
+  if(SEPPIA_BUILD_CLI)
+    file(GLOB _seppia_cli_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/cli/*.cpp")
+    if(_seppia_cli_sources)
+      add_executable(seppia ${_seppia_cli_sources})
+      target_include_directories(seppia PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+      )
+      target_link_libraries(seppia PRIVATE
+        seppia_serve
+        seppia_text
+        seppia_image
+        seppia_engine_cuda
+      )
+      seppia_apply_warnings(seppia)
+    endif()
+  endif()
+endif()
+
+# ---- Tests (target-scoped linking) --------------------------------------------------
+
+if(SEPPIA_BUILD_TESTS)
+  enable_testing()
+
+  add_library(seppia_test_support INTERFACE)
+  target_include_directories(seppia_test_support INTERFACE
+    ${PROJECT_SOURCE_DIR}/tests/common
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+
+  function(seppia_add_test label name rel_src)
+    set(_full_src "${PROJECT_SOURCE_DIR}/${rel_src}")
+    if(NOT EXISTS "${_full_src}")
+      return()
+    endif()
+    add_executable(test_${name} "${_full_src}")
+    target_link_libraries(test_${name} PRIVATE seppia_test_support ${ARGN})
+    seppia_apply_warnings(test_${name})
+    if(label STREQUAL "l0" AND NOT MSVC)
+      target_compile_options(test_${name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>"
+      )
+    endif()
+    add_test(NAME ${name} COMMAND test_${name})
+    set_tests_properties(${name} PROPERTIES LABELS "${label}")
+    if(label STREQUAL "l0" OR label STREQUAL "l1")
+      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu SKIP_RETURN_CODE 77)
+    endif()
+  endfunction()
+
+  seppia_add_test(cpu design_headers tests/cpu/design_headers.cpp seppia_core_host)
+  seppia_add_test(cpu core_parse_math tests/cpu/core_parse_math.cpp seppia_core_host)
+  seppia_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp seppia_core_host)
+  seppia_add_test(cpu core_gguf tests/cpu/core_gguf.cpp seppia_core_host)
+  seppia_add_test(cpu core_layout_pack tests/cpu/core_layout_pack.cpp seppia_core_host)
+  seppia_add_test(cpu weights_policy tests/cpu/weights_policy.cpp seppia_weights)
+  seppia_add_test(cpu gpu_profile tests/cpu/gpu_profile.cpp seppia_gpu_host)
+  seppia_add_test(cpu kv_math tests/cpu/kv_math.cpp seppia_core_host)
+  seppia_add_test(cpu tier_host tests/cpu/tier_host.cpp seppia_tier_host)
+  seppia_add_test(cpu edit_parser tests/cpu/edit_parser.cpp seppia_edit_host)
+  seppia_add_test(cpu model_name_map tests/cpu/model_name_map.cpp seppia_model_host)
+  seppia_add_test(cpu model_nvfp4_reorder tests/cpu/model_nvfp4_reorder.cpp seppia_model_host)
+  seppia_add_test(cpu text_pyjson tests/cpu/text_pyjson.cpp seppia_text)
+  seppia_add_test(cpu text_tokenizer tests/cpu/text_tokenizer.cpp seppia_text)
+  seppia_add_test(cpu text_stream tests/cpu/text_stream.cpp seppia_text)
+  seppia_add_test(cpu image_decode tests/cpu/image_decode.cpp seppia_image)
+  seppia_add_test(cpu engine_options tests/cpu/engine_options.cpp seppia_engine_host)
+  seppia_add_test(cpu engine_scheduler tests/cpu/engine_scheduler.cpp seppia_engine_host)
+  seppia_add_test(cpu serve_stats_http tests/cpu/serve_stats_http.cpp seppia_serve httplib::httplib nlohmann_json::nlohmann_json)
+
+  if(SEPPIA_ENABLE_CUDA)
+    seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_model_host)
+    seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_model_host)
+    seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp seppia_kernels_attn seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp seppia_kernels_attn seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_attn_prefill tests/l0/kernels_attn_prefill.cpp seppia_kernels_attn seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_head_sample tests/l0/kernels_head_sample.cpp seppia_kernels_head seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_draft_block tests/l0/kernels_draft_block.cpp seppia_kernels_draft seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_vision_vit tests/l0/kernels_vision_vit.cpp seppia_kernels_vision seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_bitlock tests/l0/kernels_bitlock.cpp seppia_kernels_dense seppia_kernels_moe seppia_kernels_attn seppia_gpu_cuda seppia_model_host)
+
+    seppia_add_test(l1 model_layer tests/l1/model_layer.cpp seppia_engine_cuda)
+    seppia_add_test(l1 model_reuse tests/l1/model_reuse.cpp seppia_engine_cuda)
+    seppia_add_test(l1 model_decode_graph tests/l1/model_decode_graph.cpp seppia_engine_cuda)
+    seppia_add_test(l1 model_prefill tests/l1/model_prefill.cpp seppia_engine_cuda)
+    seppia_add_test(l1 model_drafter tests/l1/model_drafter.cpp seppia_engine_cuda)
+    seppia_add_test(l1 model_vision tests/l1/model_vision.cpp seppia_engine_cuda)
+  endif()
+endif()

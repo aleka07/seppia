@@ -1,0 +1,159 @@
+#pragma once
+
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <limits>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+namespace seppia::parse {
+
+[[noreturn]] inline void fail(std::string_view key, std::string_view value, std::string_view why) {
+    std::string msg(key);
+    msg += '=';
+    msg += value;
+    msg += ": ";
+    msg += why;
+    throw std::invalid_argument(std::move(msg));
+}
+
+inline std::string ascii_lower(std::string_view text) {
+    std::string out(text);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+inline std::string_view trim_ascii(std::string_view text) noexcept {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+template <class T>
+T number(std::string_view key, std::string_view value, std::string_view text) {
+    const std::string_view trimmed = trim_ascii(text);
+    if (trimmed.empty()) fail(key, value, "empty number");
+    if constexpr (std::is_integral_v<T>) {
+        T parsed{};
+        const char* end = trimmed.data() + trimmed.size();
+        const auto [stop, err] = std::from_chars(trimmed.data(), end, parsed);
+        if (err != std::errc{} || stop != end) {
+            fail(key, value, "'" + std::string(trimmed) + "' is not a whole number");
+        }
+        return parsed;
+    } else {
+        const std::string buf(trimmed);
+        char* end = nullptr;
+        const double parsed = std::strtod(buf.c_str(), &end);
+        if (end != buf.c_str() + buf.size() || !std::isfinite(parsed)) {
+            fail(key, value, "'" + std::string(trimmed) + "' is not a finite number");
+        }
+        return static_cast<T>(parsed);
+    }
+}
+
+template <class T>
+T named(std::string_view key, std::string_view value,
+        std::span<const std::pair<std::string_view, T>> names,
+        std::optional<std::string_view> text = std::nullopt) {
+    const std::string_view needle = text.value_or(value);
+    std::string wanted = "must be one of";
+    for (const auto& [name, choice] : names) {
+        if (needle == name) return choice;
+        wanted += ' ';
+        wanted += name;
+    }
+    fail(key, value, wanted);
+}
+
+template <class T, std::size_t N>
+T named(std::string_view key, std::string_view value,
+        const std::array<std::pair<std::string_view, T>, N>& names,
+        std::optional<std::string_view> text = std::nullopt) {
+    return named<T>(key, value, std::span<const std::pair<std::string_view, T>>(names), text);
+}
+
+template <class T, std::size_t N>
+T named(std::string_view key, std::string_view value,
+        const std::pair<std::string_view, T> (&names)[N],
+        std::optional<std::string_view> text = std::nullopt) {
+    return named<T>(key, value, std::span<const std::pair<std::string_view, T>>(names), text);
+}
+
+template <class T>
+constexpr std::string_view name_of(
+    std::span<const std::pair<std::string_view, T>> names, T choice) noexcept {
+    for (const auto& [name, known] : names) {
+        if (known == choice) return name;
+    }
+    return "unknown";
+}
+
+template <class T, std::size_t N>
+constexpr std::string_view name_of(
+    const std::array<std::pair<std::string_view, T>, N>& names, T choice) noexcept {
+    return name_of<T>(std::span<const std::pair<std::string_view, T>>(names), choice);
+}
+
+template <class T, std::size_t N>
+constexpr std::string_view name_of(
+    const std::pair<std::string_view, T> (&names)[N], T choice) noexcept {
+    return name_of<T>(std::span<const std::pair<std::string_view, T>>(names), choice);
+}
+
+inline std::optional<std::size_t> try_bytes(std::string_view raw) {
+    const std::string lower = ascii_lower(trim_ascii(raw));
+    if (lower.empty()) return std::nullopt;
+
+    char* end = nullptr;
+    const double val = std::strtod(lower.c_str(), &end);
+    if (end == lower.c_str() || !std::isfinite(val) || val < 0.0) return std::nullopt;
+
+    const std::string_view suffix = trim_ascii(std::string_view(end));
+    std::size_t scale = 1;
+    if (suffix.empty() || suffix == "b") {
+        scale = 1;
+    } else if (suffix == "k" || suffix == "kb" || suffix == "kib") {
+        scale = std::size_t{1} << 10;
+    } else if (suffix == "m" || suffix == "mb" || suffix == "mib") {
+        scale = std::size_t{1} << 20;
+    } else if (suffix == "g" || suffix == "gb" || suffix == "gib") {
+        scale = std::size_t{1} << 30;
+    } else if (suffix == "t" || suffix == "tb" || suffix == "tib") {
+        scale = std::size_t{1} << 40;
+    } else {
+        return std::nullopt;
+    }
+
+    const double scaled = val * static_cast<double>(scale);
+    if (!std::isfinite(scaled) ||
+        scaled > static_cast<double>(std::numeric_limits<std::size_t>::max())) {
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(scaled);
+}
+
+inline std::size_t bytes(std::string_view key, std::string_view value) {
+    const std::optional<std::size_t> parsed = try_bytes(value);
+    if (!parsed) fail(key, value, "expected non-negative byte size (e.g. 512M, 24G, 1.5GiB)");
+    return *parsed;
+}
+
+inline std::size_t bytes(std::string_view value) { return bytes("bytes", value); }
+
+}  // namespace seppia::parse

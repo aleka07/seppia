@@ -1,0 +1,105 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace seppia::os {
+
+class MappedFile {
+  public:
+    MappedFile() noexcept = default;
+    explicit MappedFile(const std::filesystem::path& path);
+    ~MappedFile() noexcept;
+
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    MappedFile(MappedFile&& other) noexcept;
+    MappedFile& operator=(MappedFile&& other) noexcept;
+
+    const std::byte* data() const noexcept { return data_; }
+    std::size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    const std::filesystem::path& path() const noexcept { return path_; }
+
+    void advise_sequential() const noexcept;
+    void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
+
+  private:
+    void close() noexcept;
+
+    std::filesystem::path path_;
+    const std::byte* data_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+std::vector<std::byte> read_file(const std::filesystem::path& path);
+std::string read_text(const std::filesystem::path& path);
+
+void* alloc_hugepage(std::size_t bytes);
+void free_hugepage(void* ptr, std::size_t bytes) noexcept;
+
+std::size_t ram_total_bytes() noexcept;
+std::size_t ram_available_bytes() noexcept;
+
+bool is_tty(int fd) noexcept;
+bool is_tty_stdout() noexcept;
+int terminal_cols(int fd = 1) noexcept;
+
+std::string env_var(const char* name);
+void set_env(const char* name, const char* value);
+void unset_env(const char* name);
+
+}  // namespace seppia::os
+
+namespace seppia::env {
+
+inline std::string str(const char* name) { return os::env_var(name); }
+
+inline std::optional<int> integer(const char* name) {
+    const std::string v = os::env_var(name);
+    if (v.empty()) return std::nullopt;
+    char* end = nullptr;
+    const long parsed = std::strtol(v.c_str(), &end, 10);
+    if (end == v.c_str() || *end != '\0') return std::nullopt;
+    return static_cast<int>(parsed);
+}
+
+inline int integer_or(const char* name, int fallback) {
+    return integer(name).value_or(fallback);
+}
+
+inline std::optional<float> floating(const char* name) {
+    const std::string v = os::env_var(name);
+    if (v.empty()) return std::nullopt;
+    char* end = nullptr;
+    const float parsed = std::strtof(v.c_str(), &end);
+    if (end == v.c_str() || *end != '\0') return std::nullopt;
+    return parsed;
+}
+
+inline float floating_or(const char* name, float fallback) {
+    return floating(name).value_or(fallback);
+}
+
+inline std::optional<bool> flag(const char* name) {
+    const std::string v = os::env_var(name);
+    if (v.empty()) return std::nullopt;
+    if (v == "1" || v == "true" || v == "TRUE" || v == "on" || v == "ON" || v == "yes" || v == "YES") {
+        return true;
+    }
+    if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" || v == "no" || v == "NO") {
+        return false;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(v.c_str(), &end, 10);
+    if (end != v.c_str() && *end == '\0') return parsed != 0;
+    return std::nullopt;
+}
+
+}  // namespace seppia::env

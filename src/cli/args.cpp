@@ -1,0 +1,414 @@
+#include "cli/args.h"
+
+#include "core/host/parse.h"
+#include "engine/host/options.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <utility>
+
+namespace seppia::cli {
+namespace {
+
+bool parse_int_strict(const std::string& s, int* out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (errno != 0 || *end != '\0' || v < INT32_MIN || v > INT32_MAX) return false;
+    *out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_double_strict(const std::string& s, double* out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (errno == ERANGE || *end != '\0' || !std::isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+std::string upper_metavar(std::string_view name) {
+    if (name.starts_with("--")) name.remove_prefix(2);
+    std::string out(name);
+    for (char& ch : out) {
+        ch = ch == '-' ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+template <class Enum, std::size_t N>
+std::vector<std::string> enum_choices(const std::array<std::pair<std::string_view, Enum>, N>& table) {
+    std::vector<std::string> out;
+    out.reserve(N);
+    for (const auto& [name, val] : table) {
+        (void)val;
+        out.emplace_back(name);
+    }
+    return out;
+}
+
+}  // namespace
+
+ArgParser::ArgParser(std::string prog, std::string description)
+    : prog_(std::move(prog)), description_(std::move(description)) {}
+
+void ArgParser::positional(std::string metavar, std::string help, std::string* out, bool required) {
+    positionals_.push_back(Positional{std::move(metavar), std::move(help), out, required, false});
+}
+
+void ArgParser::flag(std::string name, std::string help, bool* out) {
+    args_.push_back(Arg{std::move(name), {}, std::move(help), out, {}, false, false});
+}
+
+void ArgParser::option(std::string name, std::string metavar, std::string help, std::string* out,
+                       std::vector<std::string> choices, bool required) {
+    if (metavar.empty()) metavar = upper_metavar(name);
+    args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, std::move(choices), required, false});
+}
+
+void ArgParser::option(std::string name, std::string metavar, std::string help, int* out, bool required) {
+    if (metavar.empty()) metavar = upper_metavar(name);
+    args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, {}, required, false});
+}
+
+void ArgParser::option(std::string name, std::string metavar, std::string help, double* out, bool required) {
+    if (metavar.empty()) metavar = upper_metavar(name);
+    args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, {}, required, false});
+}
+
+void ArgParser::exclusive(std::vector<std::string> names, bool required) {
+    groups_.push_back(Group{std::move(names), required});
+}
+
+const ArgParser::Arg* ArgParser::lookup(std::string_view name) const noexcept {
+    for (const Arg& a : args_) {
+        if (a.name == name) return &a;
+    }
+    return nullptr;
+}
+
+ArgParser::Arg* ArgParser::find(std::string_view name) {
+    for (Arg& a : args_) {
+        if (a.name == name) return &a;
+    }
+    std::vector<Arg*> matches;
+    for (Arg& a : args_) {
+        if (a.name.starts_with(name)) matches.push_back(&a);
+    }
+    if (matches.size() > 1) {
+        std::string list;
+        for (const Arg* a : matches) {
+            if (!list.empty()) list += ", ";
+            list += a->name;
+        }
+        throw ArgError("ambiguous option: " + std::string(name) + " could match " + list);
+    }
+    return matches.empty() ? nullptr : matches[0];
+}
+
+void ArgParser::store(Arg& arg, const std::string& value) {
+    std::visit(
+        [&](auto* ptr) {
+            using Ptr = std::decay_t<decltype(ptr)>;
+            if constexpr (std::is_same_v<Ptr, bool*>) {
+                *ptr = true;
+            } else if constexpr (std::is_same_v<Ptr, std::string*>) {
+                if (!arg.choices.empty() &&
+                    std::find(arg.choices.begin(), arg.choices.end(), value) == arg.choices.end()) {
+                    std::string list;
+                    for (const std::string& c : arg.choices) {
+                        if (!list.empty()) list += ", ";
+                        list += '\'';
+                        list += c;
+                        list += '\'';
+                    }
+                    throw ArgError("argument " + arg.name + ": invalid choice '" + value +
+                                   "' (choose from " + list + ")");
+                }
+                *ptr = value;
+            } else if constexpr (std::is_same_v<Ptr, int*>) {
+                if (!parse_int_strict(value, ptr)) {
+                    throw ArgError("argument " + arg.name + ": invalid int value '" + value + "'");
+                }
+            } else if constexpr (std::is_same_v<Ptr, double*>) {
+                if (!parse_double_strict(value, ptr)) {
+                    throw ArgError("argument " + arg.name + ": invalid float value '" + value + "'");
+                }
+            }
+        },
+        arg.target);
+}
+
+void ArgParser::parse_or_throw(int argc, char** argv) {
+    std::vector<std::string> unrecognized;
+    std::size_t next_pos = 0;
+    bool only_positionals = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string token = argv[i];
+        if (!only_positionals && (token == "-h" || token == "--help")) {
+            throw HelpRequested{};
+        }
+        if (!only_positionals && token == "--") {
+            only_positionals = true;
+            continue;
+        }
+        if (only_positionals || !token.starts_with("--")) {
+            if (next_pos < positionals_.size()) {
+                *positionals_[next_pos].out = token;
+                positionals_[next_pos].given = true;
+                ++next_pos;
+            } else {
+                unrecognized.push_back(token);
+            }
+            continue;
+        }
+
+        std::optional<std::string> inline_value;
+        if (const std::size_t eq = token.find('='); eq != std::string::npos) {
+            inline_value = token.substr(eq + 1);
+            token.resize(eq);
+        }
+        Arg* arg = find(token);
+        if (!arg) {
+            unrecognized.push_back(argv[i]);
+            continue;
+        }
+        if (is_flag(*arg)) {
+            if (inline_value.has_value()) {
+                throw ArgError("argument " + arg->name + ": ignored explicit argument '" + *inline_value + "'");
+            }
+            *std::get<bool*>(arg->target) = true;
+        } else if (inline_value.has_value()) {
+            store(*arg, *inline_value);
+        } else {
+            const bool missing_val =
+                i + 1 >= argc ||
+                (std::string_view(argv[i + 1]).starts_with("-") && std::string_view(argv[i + 1]).size() > 1 &&
+                 !std::isdigit(static_cast<unsigned char>(argv[i + 1][1])) && argv[i + 1][1] != '.');
+            if (missing_val) throw ArgError("argument " + arg->name + ": expected one argument");
+            store(*arg, argv[++i]);
+        }
+
+        for (const Group& g : groups_) {
+            if (std::find(g.names.begin(), g.names.end(), arg->name) == g.names.end()) continue;
+            for (const std::string& other : g.names) {
+                const Arg* o = lookup(other);
+                if (other != arg->name && o && o->given) {
+                    throw ArgError("argument " + arg->name + ": not allowed with argument " + other);
+                }
+            }
+        }
+        arg->given = true;
+    }
+
+    for (const Positional& p : positionals_) {
+        if (p.required && !p.given) {
+            throw ArgError("missing required positional argument: " + p.metavar);
+        }
+    }
+    std::string missing;
+    for (const Arg& a : args_) {
+        if (a.required && !a.given) {
+            if (!missing.empty()) missing += ", ";
+            missing += a.name;
+        }
+    }
+    if (!missing.empty()) throw ArgError("the following arguments are required: " + missing);
+
+    for (const Group& g : groups_) {
+        if (!g.required) continue;
+        const bool any_given = std::any_of(g.names.begin(), g.names.end(),
+                                           [&](const std::string& n) { return given(n); });
+        if (!any_given) {
+            std::string list;
+            for (const std::string& n : g.names) {
+                if (!list.empty()) list += ' ';
+                list += n;
+            }
+            throw ArgError("one of the arguments " + list + " is required");
+        }
+    }
+    if (!unrecognized.empty()) {
+        std::string list;
+        for (const std::string& u : unrecognized) {
+            if (!list.empty()) list += ' ';
+            list += u;
+        }
+        throw ArgError("unrecognized arguments: " + list);
+    }
+}
+
+void ArgParser::parse(int argc, char** argv) {
+    try {
+        parse_or_throw(argc, argv);
+    } catch (const HelpRequested&) {
+        std::cout << help();
+        std::exit(0);
+    } catch (const ArgError& e) {
+        std::cerr << usage() << prog_ << ": error: " << e.what() << "\n";
+        std::exit(2);
+    }
+}
+
+bool ArgParser::given(std::string_view name) const noexcept {
+    const Arg* a = lookup(name);
+    return a != nullptr && a->given;
+}
+
+std::string ArgParser::usage() const {
+    std::string out = "usage: " + prog_ + " [-h]";
+    std::vector<std::string> grouped;
+    for (const Group& g : groups_) {
+        grouped.insert(grouped.end(), g.names.begin(), g.names.end());
+    }
+    for (const Arg& a : args_) {
+        if (std::find(grouped.begin(), grouped.end(), a.name) != grouped.end()) continue;
+        const std::string body = is_flag(a) ? a.name : a.name + " " + a.metavar;
+        out += a.required ? (" " + body) : (" [" + body + "]");
+    }
+    for (const Group& g : groups_) {
+        std::string body;
+        for (const std::string& n : g.names) {
+            const Arg* a = lookup(n);
+            if (!body.empty()) body += " | ";
+            body += (a && !is_flag(*a)) ? (n + " " + a->metavar) : n;
+        }
+        out += g.required ? (" (" + body + ")") : (" [" + body + "]");
+    }
+    for (const Positional& p : positionals_) {
+        out += p.required ? (" " + p.metavar) : (" [" + p.metavar + "]");
+    }
+    out += '\n';
+    return out;
+}
+
+std::string ArgParser::help() const {
+    std::string out = usage() + "\n" + description_ + "\n";
+    if (!positionals_.empty()) {
+        out += "\npositional arguments:\n";
+        for (const Positional& p : positionals_) {
+            std::string left = "  " + p.metavar;
+            if (left.size() <= 22) left.resize(24, ' ');
+            else left += "\n" + std::string(24, ' ');
+            out += left + p.help + "\n";
+        }
+    }
+    out += "\noptions:\n  -h, --help            show this help message and exit\n";
+    for (const Arg& a : args_) {
+        std::string left = "  " + (is_flag(a) ? a.name : a.name + " " + a.metavar);
+        if (left.size() <= 22) left.resize(24, ' ');
+        else left += "\n" + std::string(24, ' ');
+        out += left + a.help + "\n";
+    }
+    return out;
+}
+
+void add_engine_flags(ArgParser& ap, EngineFlags& f) {
+    ap.positional("MODEL", "model checkpoint directory (Safetensors) or .gguf file", &f.model, false);
+    ap.option("--model-dir", "PATH", "model checkpoint path (alias for positional MODEL)", &f.model_dir);
+    ap.option("--profile", "{auto,3090,4090,5090,none}",
+              "GPU serving profile (default: auto)", &f.profile,
+              enum_choices(gpu::k_preset_names));
+    ap.option("--dense", "FMT", "dense weight format (bf16, fp8, int8, int4, q4_k, ...)", &f.dense,
+              enum_choices(weights::k_dense_names));
+    ap.option("--kv", "{bf16,fp8,int8,k8v4,int4,fp4}", "full-attention KV cache format", &f.kv,
+              enum_choices(kv::k_format_names));
+    ap.option("--ctx", "N|auto", "maximum context tokens or 'auto'", &f.ctx);
+    ap.option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
+    ap.option("--drafter", "{none,dspark,ngram}", "speculative drafter kind", &f.drafter,
+              enum_choices(draft::k_kind_names));
+    ap.flag("--spec", "shorthand for --drafter dspark", &f.spec);
+    ap.exclusive({"--drafter", "--spec"}, false);
+    ap.option("--drafter-path", "PATH", "explicit drafter weights path", &f.drafter_path);
+    ap.option("--min-confidence", "F", "minimum draft token probability threshold [0, 1]", &f.min_confidence);
+    ap.flag("--embed-host", "keep BF16 embedding table in pinned host memory", &f.embed_host);
+    ap.flag("--no-embed-host", "keep BF16 embedding table in VRAM", &f.no_embed_host);
+    ap.exclusive({"--embed-host", "--no-embed-host"}, false);
+    ap.flag("--vision", "enable vision tower", &f.vision);
+    ap.flag("--no-vision", "disable vision tower", &f.no_vision);
+    ap.exclusive({"--vision", "--no-vision"}, false);
+    ap.option("--vision-path", "PATH", "optional mmproj-*.gguf vision sidecar", &f.vision_path);
+    ap.option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
+    ap.option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides", &f.quant_override_dir);
+    ap.option("--ablate", "PATH", "ablation safetensors path", &f.ablate);
+    ap.option("--steer", "PATH", "steering vector safetensors path", &f.steer);
+    ap.option("--steer-scale", "F", "multiplier for steering alphas (default: 1.0)", &f.steer_scale);
+    ap.option("--kv-host-budget", "SIZE|auto|off", "pinned host-RAM KV parking budget", &f.kv_host_budget);
+    ap.option("--kv-disk-dir", "DIR", "NVMe disk KV parking directory", &f.kv_disk_dir);
+    ap.option("--kv-disk-budget", "SIZE", "NVMe disk KV parking budget", &f.kv_disk_budget);
+    ap.option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)", &f.min_park_tokens);
+    ap.flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
+    ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
+}
+
+Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
+    Options opt = options_from_env();
+
+    if (!f.model.empty()) opt.model_path = f.model;
+    if (ap.given("--model-dir")) opt.model_path = f.model_dir;
+
+    if (ap.given("--profile")) {
+        const auto p = gpu::parse(f.profile);
+        if (!p.has_value()) parse::fail("--profile", f.profile, "unknown profile");
+        opt.preset = *p;
+    }
+    if (ap.given("--dense")) {
+        const auto d = weights::parse_dense(f.dense);
+        if (!d.has_value()) parse::fail("--dense", f.dense, "unknown dense format");
+        opt.overrides.dense = *d;
+    }
+    if (ap.given("--kv")) {
+        const auto k = kv::parse(f.kv);
+        if (!k.has_value()) parse::fail("--kv", f.kv, "unknown KV format");
+        opt.overrides.kv = *k;
+    }
+    if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);
+    if (ap.given("--prefill-chunk")) opt.overrides.prefill_chunk_tokens = f.prefill_chunk;
+    if (ap.given("--drafter")) {
+        const auto d = draft::parse(f.drafter);
+        if (!d.has_value()) parse::fail("--drafter", f.drafter, "unknown drafter");
+        opt.overrides.drafter = *d;
+    } else if (f.spec) {
+        opt.overrides.drafter = draft::Kind::dspark;
+    }
+    if (ap.given("--drafter-path")) opt.drafter.weights_path = f.drafter_path;
+    if (ap.given("--min-confidence")) opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
+    if (f.embed_host) opt.overrides.is_embed_host = true;
+    if (f.no_embed_host) opt.overrides.is_embed_host = false;
+    if (f.vision) opt.overrides.has_vision = true;
+    if (f.no_vision) opt.overrides.has_vision = false;
+    if (ap.given("--vision-path")) opt.vision_path = f.vision_path;
+    if (ap.given("--layer-policy")) {
+        auto saved_dir = opt.weight_overrides.quant_override_dir;
+        opt.weight_overrides = weights::parse_overrides(f.layer_policy);
+        if (!opt.weight_overrides.quant_override_dir.has_value()) {
+            opt.weight_overrides.quant_override_dir = std::move(saved_dir);
+        }
+    }
+    if (ap.given("--quant-override-dir")) opt.weight_overrides.quant_override_dir = f.quant_override_dir;
+    if (ap.given("--ablate")) opt.edit.ablation_path = f.ablate;
+    if (ap.given("--steer")) opt.edit.steer_path = f.steer;
+    if (ap.given("--steer-scale")) opt.edit.steer_scale = static_cast<float>(f.steer_scale);
+    if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
+    if (ap.given("--kv-disk-dir")) opt.tier.disk_dir = f.kv_disk_dir;
+    if (ap.given("--kv-disk-budget")) opt.tier.disk_budget_bytes = parse::bytes("--kv-disk-budget", f.kv_disk_budget);
+    if (ap.given("--min-park-tokens")) opt.tier.min_park_tokens = f.min_park_tokens;
+    if (f.no_cuda_graphs) opt.use_cuda_graphs = false;
+    if (ap.given("--device")) opt.device_index = f.device;
+
+    validate_options(opt);
+    return opt;
+}
+
+}  // namespace seppia::cli

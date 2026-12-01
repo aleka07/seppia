@@ -1,0 +1,20 @@
+#include "cli/commands.h"
+
+#include <cstdio>
+#include <string_view>
+
+int main(int argc, char** argv) {
+    const std::string_view cmd = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
+    if (cmd == "serve") return seppia::cli::serve(argc - 1, argv + 1);
+    if (cmd == "bench") return seppia::cli::bench(argc - 1, argv + 1);
+    if (cmd == "validate") return seppia::cli::validate(argc - 1, argv + 1);
+
+    const bool is_help = cmd.empty() || cmd == "-h" || cmd == "--help";
+    std::fprintf(is_help ? stdout : stderr,
+                 "usage: seppia {serve,bench,validate} MODEL [options]\n\n"
+                 "  serve     OpenAI-compatible HTTP/SSE server + sepia chat UI\n"
+                 "  bench     prefill and decode speed benchmark\n"
+                 "  validate  check the engine against golden outputs\n\n"
+                 "seppia <command> --help lists all options for a command.\n");
+    return is_help ? 0 : 2;
+}

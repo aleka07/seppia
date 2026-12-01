@@ -1,0 +1,403 @@
+#include "model/host/nvfp4_reorder.h"
+
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using namespace seppia::model;
+
+void fail(const char* expr, int line) {
+    std::fprintf(stderr, "model_nvfp4_reorder:%d: assertion failed: %s\n", line, expr);
+    std::exit(EXIT_FAILURE);
+}
+
+#define CHECK(expr)                \
+    do {                           \
+        if (!(expr)) {             \
+            fail(#expr, __LINE__); \
+        }                          \
+    } while (false)
+
+void check_near(float got, float want, float tol, int line) {
+    if (std::isnan(got) || std::fabs(got - want) > tol) {
+        std::fprintf(stderr, "model_nvfp4_reorder:%d: got=%.8g want=%.8g tol=%.3g\n", line, got, want, tol);
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+void check_bits_eq(float a, float b, int line) {
+    const uint32_t ua = std::bit_cast<uint32_t>(a);
+    const uint32_t ub = std::bit_cast<uint32_t>(b);
+    if (ua != ub) {
+        std::fprintf(stderr, "model_nvfp4_reorder:%d: bit mismatch 0x%08x (%.8g) != 0x%08x (%.8g)\n",
+                     line, ua, a, ub, b);
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+void store_u16_le(uint8_t* dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>(v >> 8);
+}
+
+void store_u32_le(uint8_t* dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+constexpr uint16_t k_f16_1_0 = 0x3C00;
+constexpr uint16_t k_f16_0_5 = 0x3800;
+constexpr uint16_t k_f16_0_25 = 0x3400;
+constexpr uint16_t k_f16_0_125 = 0x3000;
+
+BlockNvfp4Ggml make_pattern_block(uint32_t seed) {
+    BlockNvfp4Ggml blk{};
+    const uint8_t sample_scales[8] = {0x00, 0x01, 0x07, 0x38, 0x40, 0x5A, 0x7E, 0x7F};
+    for (int sb = 0; sb < 4; ++sb) {
+        blk.d[sb] = sample_scales[(seed + static_cast<uint32_t>(sb)) & 7u];
+    }
+    for (int i = 0; i < 32; ++i) {
+        const uint8_t lo = static_cast<uint8_t>((seed * 3u + static_cast<uint32_t>(i)) & 0x0Fu);
+        const uint8_t hi = static_cast<uint8_t>((seed * 5u + static_cast<uint32_t>(i) + 7u) & 0x0Fu);
+        blk.qs[i] = static_cast<uint8_t>(lo | (hi << 4));
+    }
+    return blk;
+}
+
+void test_nvfp4_row_bit_exact() {
+    for (int cols : {64, 128, 1152, 2304}) {
+        const int nb = cols / 64;
+        std::vector<BlockNvfp4Ggml> blocks(static_cast<std::size_t>(nb));
+        for (int b = 0; b < nb; ++b) {
+            blocks[static_cast<std::size_t>(b)] = make_pattern_block(static_cast<uint32_t>(b * 13 + cols));
+        }
+
+        std::vector<uint8_t> native_codes(static_cast<std::size_t>(cols / 2));
+        std::vector<uint8_t> native_scales(static_cast<std::size_t>(cols / 16));
+        reorder_nvfp4_row(blocks.data(), cols, native_codes.data(), native_scales.data());
+
+        for (float factor : {1.0f, 0.125f, 3.75f}) {
+            std::vector<float> ref(static_cast<std::size_t>(cols));
+            std::vector<float> got(static_cast<std::size_t>(cols));
+            dequant_row_f32(weights::Storage::nvfp4_ggml, blocks.data(), cols, ref.data(), factor);
+            dequant_nvfp4_native_row_f32(native_codes.data(), native_scales.data(), cols, got.data(), factor);
+            for (int i = 0; i < cols; ++i) {
+                check_bits_eq(got[static_cast<std::size_t>(i)], ref[static_cast<std::size_t>(i)], __LINE__);
+            }
+        }
+    }
+}
+
+void test_nvfp4_gate_up_interleave_and_down() {
+    constexpr int k_experts = 3;
+    constexpr int k_inter = 4;
+    constexpr int k_hidden = 128;
+    constexpr int k_blocks_per_row = k_hidden / 64;
+    constexpr int k_rows_per_expert = 2 * k_inter;
+
+    std::vector<BlockNvfp4Ggml> src(static_cast<std::size_t>(k_experts * k_rows_per_expert * k_blocks_per_row));
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        src[i] = make_pattern_block(static_cast<uint32_t>(i + 1));
+    }
+
+    std::vector<uint8_t> codes(static_cast<std::size_t>(k_experts * k_rows_per_expert * (k_hidden / 2)));
+    std::vector<uint8_t> scales(static_cast<std::size_t>(k_experts * k_rows_per_expert * (k_hidden / 16)));
+    reorder_nvfp4_gate_up_experts(src.data(), k_experts, k_inter, k_hidden, codes.data(), scales.data());
+
+    const float expert_factors[k_experts] = {0.5f, 1.25f, 2.5f};
+    std::vector<float> resolved(k_experts, 0.0f);
+    resolve_nvfp4_factors(expert_factors, k_experts, resolved);
+    for (int e = 0; e < k_experts; ++e) check_bits_eq(resolved[static_cast<std::size_t>(e)], expert_factors[e], __LINE__);
+
+    std::vector<float> ref(k_hidden);
+    std::vector<float> got(k_hidden);
+    for (int e = 0; e < k_experts; ++e) {
+        for (int r = 0; r < k_inter; ++r) {
+            const std::size_t src_gate = static_cast<std::size_t>(e * k_rows_per_expert + r);
+            const std::size_t src_up = static_cast<std::size_t>(e * k_rows_per_expert + k_inter + r);
+            const std::size_t dst_gate = static_cast<std::size_t>(e * k_rows_per_expert + 2 * r);
+            const std::size_t dst_up = dst_gate + 1;
+
+            dequant_row_f32(weights::Storage::nvfp4_ggml, &src[src_gate * k_blocks_per_row], k_hidden,
+                            ref.data(), resolved[static_cast<std::size_t>(e)]);
+            dequant_nvfp4_native_row_f32(&codes[dst_gate * (k_hidden / 2)],
+                                         &scales[dst_gate * (k_hidden / 16)], k_hidden, got.data(),
+                                         resolved[static_cast<std::size_t>(e)]);
+            for (int c = 0; c < k_hidden; ++c) {
+                check_bits_eq(got[static_cast<std::size_t>(c)], ref[static_cast<std::size_t>(c)], __LINE__);
+            }
+
+            dequant_row_f32(weights::Storage::nvfp4_ggml, &src[src_up * k_blocks_per_row], k_hidden,
+                            ref.data(), resolved[static_cast<std::size_t>(e)]);
+            dequant_nvfp4_native_row_f32(&codes[dst_up * (k_hidden / 2)],
+                                         &scales[dst_up * (k_hidden / 16)], k_hidden, got.data(),
+                                         resolved[static_cast<std::size_t>(e)]);
+            for (int c = 0; c < k_hidden; ++c) {
+                check_bits_eq(got[static_cast<std::size_t>(c)], ref[static_cast<std::size_t>(c)], __LINE__);
+            }
+        }
+    }
+
+    // Down experts: straight row order.
+    std::vector<uint8_t> down_codes(codes.size());
+    std::vector<uint8_t> down_scales(scales.size());
+    reorder_nvfp4_down_experts(src.data(), k_experts, k_rows_per_expert, k_hidden, down_codes.data(),
+                               down_scales.data());
+    for (int row = 0; row < k_experts * k_rows_per_expert; ++row) {
+        dequant_row_f32(weights::Storage::nvfp4_ggml, &src[static_cast<std::size_t>(row * k_blocks_per_row)],
+                        k_hidden, ref.data(), 1.0f);
+        dequant_nvfp4_native_row_f32(&down_codes[static_cast<std::size_t>(row * (k_hidden / 2))],
+                                     &down_scales[static_cast<std::size_t>(row * (k_hidden / 16))], k_hidden,
+                                     got.data(), 1.0f);
+        for (int c = 0; c < k_hidden; ++c) {
+            check_bits_eq(got[static_cast<std::size_t>(c)], ref[static_cast<std::size_t>(c)], __LINE__);
+        }
+    }
+
+    // Factor resolution: empty -> 1.0, scalar -> broadcast.
+    resolve_nvfp4_factors({}, k_experts, resolved);
+    for (float v : resolved) check_bits_eq(v, 1.0f, __LINE__);
+    const float scalar[1] = {0.75f};
+    resolve_nvfp4_factors(scalar, k_experts, resolved);
+    for (float v : resolved) check_bits_eq(v, 0.75f, __LINE__);
+}
+
+void test_dequant_q4_0() {
+    uint8_t blk[18]{};
+    store_u16_le(blk, k_f16_0_5);
+    for (int j = 0; j < 16; ++j) {
+        blk[2 + j] = static_cast<uint8_t>(j | ((15 - j) << 4));
+    }
+    float out[32]{};
+    dequant_row_f32(weights::Storage::q4_0, blk, 32, out);
+    for (int j = 0; j < 16; ++j) {
+        check_near(out[j], static_cast<float>(j - 8) * 0.5f, 0.0f, __LINE__);
+        check_near(out[j + 16], static_cast<float>((15 - j) - 8) * 0.5f, 0.0f, __LINE__);
+    }
+}
+
+void test_dequant_q5_0() {
+    uint8_t blk[22]{};
+    store_u16_le(blk, k_f16_0_25);
+    const uint32_t qh = 0xA5A55A5Au;
+    store_u32_le(blk + 2, qh);
+    for (int j = 0; j < 16; ++j) {
+        blk[6 + j] = static_cast<uint8_t>((j & 0x0F) | (((j + 3) & 0x0F) << 4));
+    }
+    float out[32]{};
+    dequant_row_f32(weights::Storage::q5_0, blk, 32, out);
+    for (int j = 0; j < 16; ++j) {
+        const int h0 = static_cast<int>((qh >> j) & 1u) << 4;
+        const int h1 = static_cast<int>((qh >> (j + 16)) & 1u) << 4;
+        check_near(out[j], static_cast<float>((j | h0) - 16) * 0.25f, 0.0f, __LINE__);
+        check_near(out[j + 16], static_cast<float>((((j + 3) & 0x0F) | h1) - 16) * 0.25f, 0.0f, __LINE__);
+    }
+}
+
+void test_dequant_q8_0() {
+    uint8_t blk[34]{};
+    store_u16_le(blk, k_f16_0_125);
+    for (int j = 0; j < 32; ++j) {
+        blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(j * 7 - 110));
+    }
+    float out[32]{};
+    dequant_row_f32(weights::Storage::q8_0, blk, 32, out);
+    for (int j = 0; j < 32; ++j) {
+        check_near(out[j], static_cast<float>(j * 7 - 110) * 0.125f, 0.0f, __LINE__);
+    }
+}
+
+void pack_k4_scales(uint8_t scales[12], const uint8_t sc[8], const uint8_t mn[8]) {
+    std::memset(scales, 0, 12);
+    for (int j = 0; j < 4; ++j) {
+        scales[j] = static_cast<uint8_t>((sc[j] & 63u) | ((sc[j + 4] >> 4) << 6));
+        scales[j + 4] = static_cast<uint8_t>((mn[j] & 63u) | ((mn[j + 4] >> 4) << 6));
+        scales[j + 8] = static_cast<uint8_t>((sc[j + 4] & 0x0Fu) | ((mn[j + 4] & 0x0Fu) << 4));
+    }
+}
+
+void test_dequant_q4_k() {
+    uint8_t blk[144]{};
+    store_u16_le(blk + 0, k_f16_0_5);
+    store_u16_le(blk + 2, k_f16_0_25);
+    const uint8_t sc[8] = {1, 5, 12, 63, 17, 33, 48, 62};
+    const uint8_t mn[8] = {2, 0, 15, 31, 18, 41, 55, 60};
+    pack_k4_scales(blk + 4, sc, mn);
+    for (int i = 0; i < 128; ++i) {
+        blk[16 + i] = static_cast<uint8_t>((i & 0x0F) | (((15 - (i & 0x0F)) & 0x0F) << 4));
+    }
+    float out[256]{};
+    dequant_row_f32(weights::Storage::q4_k, blk, 256, out);
+    for (int g = 0; g < 4; ++g) {
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t byte = blk[16 + g * 32 + l];
+            const float want_lo = (0.5f * sc[2 * g]) * static_cast<float>(byte & 0x0Fu) - (0.25f * mn[2 * g]);
+            const float want_hi = (0.5f * sc[2 * g + 1]) * static_cast<float>(byte >> 4) - (0.25f * mn[2 * g + 1]);
+            check_near(out[g * 64 + l], want_lo, 0.0f, __LINE__);
+            check_near(out[g * 64 + 32 + l], want_hi, 0.0f, __LINE__);
+        }
+    }
+}
+
+void test_dequant_q5_k() {
+    uint8_t blk[176]{};
+    store_u16_le(blk + 0, k_f16_0_5);
+    store_u16_le(blk + 2, k_f16_0_25);
+    const uint8_t sc[8] = {3, 7, 19, 44, 21, 37, 50, 61};
+    const uint8_t mn[8] = {1, 4, 9, 16, 25, 36, 49, 63};
+    pack_k4_scales(blk + 4, sc, mn);
+    for (int l = 0; l < 32; ++l) blk[16 + l] = static_cast<uint8_t>((l * 37 + 11) & 0xFFu);
+    for (int i = 0; i < 128; ++i) blk[48 + i] = static_cast<uint8_t>((i * 5 + 3) & 0xFFu);
+
+    float out[256]{};
+    dequant_row_f32(weights::Storage::q5_k, blk, 256, out);
+    for (int g = 0; g < 4; ++g) {
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t byte = blk[48 + g * 32 + l];
+            const int hi0 = ((blk[16 + l] >> (2 * g)) & 1u) ? 16 : 0;
+            const int hi1 = ((blk[16 + l] >> (2 * g + 1)) & 1u) ? 16 : 0;
+            const float want_lo = (0.5f * sc[2 * g]) * static_cast<float>((byte & 0x0Fu) + hi0) - (0.25f * mn[2 * g]);
+            const float want_hi = (0.5f * sc[2 * g + 1]) * static_cast<float>((byte >> 4) + hi1) - (0.25f * mn[2 * g + 1]);
+            check_near(out[g * 64 + l], want_lo, 0.0f, __LINE__);
+            check_near(out[g * 64 + 32 + l], want_hi, 0.0f, __LINE__);
+        }
+    }
+}
+
+void test_dequant_q6_k() {
+    uint8_t blk[210]{};
+    for (int i = 0; i < 128; ++i) blk[i] = static_cast<uint8_t>((i * 17 + 5) & 0xFFu);
+    for (int i = 0; i < 64; ++i) blk[128 + i] = static_cast<uint8_t>((i * 29 + 3) & 0xFFu);
+    for (int i = 0; i < 16; ++i) blk[192 + i] = static_cast<uint8_t>(static_cast<int8_t>(i - 8));
+    store_u16_le(blk + 208, k_f16_0_25);
+
+    float out[256]{};
+    dequant_row_f32(weights::Storage::q6_k, blk, 256, out);
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* ql = blk + half * 64;
+        const uint8_t* qh = blk + 128 + half * 32;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192 + half * 8);
+        for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int q1 = static_cast<int>((ql[l] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            const int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            check_near(out[half * 128 + l + 0], 0.25f * sc[is + 0] * q1, 0.0f, __LINE__);
+            check_near(out[half * 128 + l + 32], 0.25f * sc[is + 2] * q2, 0.0f, __LINE__);
+            check_near(out[half * 128 + l + 64], 0.25f * sc[is + 4] * q3, 0.0f, __LINE__);
+            check_near(out[half * 128 + l + 96], 0.25f * sc[is + 6] * q4, 0.0f, __LINE__);
+        }
+    }
+}
+
+void test_dequant_iq4_nl_and_xs() {
+    uint8_t nl[18]{};
+    store_u16_le(nl, k_f16_0_5);
+    for (int j = 0; j < 16; ++j) {
+        nl[2 + j] = static_cast<uint8_t>(j | ((15 - j) << 4));
+    }
+    float out_nl[32]{};
+    dequant_row_f32(weights::Storage::iq4_nl, nl, 32, out_nl);
+    for (int j = 0; j < 16; ++j) {
+        check_near(out_nl[j], 0.5f * k_iq4nl_values[static_cast<std::size_t>(j)], 0.0f, __LINE__);
+        check_near(out_nl[j + 16], 0.5f * k_iq4nl_values[static_cast<std::size_t>(15 - j)], 0.0f, __LINE__);
+    }
+
+    uint8_t xs[136]{};
+    store_u16_le(xs, k_f16_0_25);
+    const int ls_vals[8] = {0, 15, 31, 32, 33, 47, 55, 63};
+    uint16_t sh = 0;
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint8_t lo = static_cast<uint8_t>(ls_vals[ib] & 0x0F);
+        const uint8_t hi = static_cast<uint8_t>((ls_vals[ib] >> 4) & 0x03);
+        xs[4 + ib / 2] |= static_cast<uint8_t>(lo << (4 * (ib % 2)));
+        sh |= static_cast<uint16_t>(hi << (2 * ib));
+    }
+    store_u16_le(xs + 2, sh);
+    for (int i = 0; i < 128; ++i) {
+        xs[8 + i] = static_cast<uint8_t>((i & 0x0F) | (((i + 5) & 0x0F) << 4));
+    }
+    float out_xs[256]{};
+    dequant_row_f32(weights::Storage::iq4_xs, xs, 256, out_xs);
+    for (int ib = 0; ib < 8; ++ib) {
+        const float dl = 0.25f * static_cast<float>(ls_vals[ib] - 32);
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = xs[8 + ib * 16 + j];
+            check_near(out_xs[ib * 32 + j], dl * k_iq4nl_values[q & 0x0Fu], 0.0f, __LINE__);
+            check_near(out_xs[ib * 32 + j + 16], dl * k_iq4nl_values[q >> 4], 0.0f, __LINE__);
+        }
+    }
+}
+
+void test_dequant_mxfp4() {
+    // 2 consecutive 17-byte blocks exercise odd-address unaligned block boundary.
+    uint8_t raw[34]{};
+    raw[0] = 127;  // scale = 2^0 = 1.0 -> e8m0_half = 0.5
+    raw[17] = 128; // scale = 2^1 = 2.0 -> e8m0_half = 1.0
+    for (int j = 0; j < 16; ++j) {
+        raw[1 + j] = static_cast<uint8_t>(j | ((15 - j) << 4));
+        raw[18 + j] = static_cast<uint8_t>(((j + 4) & 0x0F) | (((j + 9) & 0x0F) << 4));
+    }
+    float out[64]{};
+    dequant_row_f32(weights::Storage::mxfp4, raw, 64, out);
+    for (int j = 0; j < 16; ++j) {
+        check_near(out[j], k_mxfp4_values[static_cast<std::size_t>(j)] * 0.5f, 0.0f, __LINE__);
+        check_near(out[j + 16], k_mxfp4_values[static_cast<std::size_t>(15 - j)] * 0.5f, 0.0f, __LINE__);
+        check_near(out[32 + j], k_mxfp4_values[static_cast<std::size_t>((j + 4) & 0x0F)] * 1.0f, 0.0f, __LINE__);
+        check_near(out[32 + j + 16], k_mxfp4_values[static_cast<std::size_t>((j + 9) & 0x0F)] * 1.0f, 0.0f, __LINE__);
+    }
+    check_near(e8m0_to_f32_half(0), std::ldexp(1.0f, -128), 0.0f, __LINE__);
+    check_near(e8m0_to_f32_half(1), std::ldexp(1.0f, -127), 0.0f, __LINE__);
+    check_near(e8m0_to_f32_half(2), std::ldexp(1.0f, -126), 0.0f, __LINE__);
+    check_near(f16_to_f32(k_f16_1_0), 1.0f, 0.0f, __LINE__);
+}
+
+void test_error_paths() {
+    auto expect_invalid = [](auto&& fn, int line) {
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        fail("expected std::invalid_argument", line);
+    };
+    uint8_t buf[64]{};
+    float out[64]{};
+    expect_invalid([&] { dequant_row_f32(weights::Storage::q4_0, nullptr, 32, out); }, __LINE__);
+    expect_invalid([&] { dequant_row_f32(weights::Storage::q4_0, buf, 30, out); }, __LINE__);
+    expect_invalid([&] { dequant_row_f32(weights::Storage::q4_k, buf, 128, out); }, __LINE__);
+    expect_invalid([&] { dequant_row_f32(weights::Storage::bf16, buf, 32, out); }, __LINE__);
+    expect_invalid([&] { reorder_nvfp4_row(buf, 32, buf, buf); }, __LINE__);
+    expect_invalid([&] { reorder_nvfp4_row(nullptr, 64, buf, buf); }, __LINE__);
+    float bad_scales[2] = {1.0f, 2.0f};
+    float dst_factors[3]{};
+    expect_invalid([&] { resolve_nvfp4_factors(bad_scales, 3, dst_factors); }, __LINE__);
+}
+
+}  // namespace
+
+int main() {
+    test_nvfp4_row_bit_exact();
+    test_nvfp4_gate_up_interleave_and_down();
+    test_dequant_q4_0();
+    test_dequant_q5_0();
+    test_dequant_q8_0();
+    test_dequant_q4_k();
+    test_dequant_q5_k();
+    test_dequant_q6_k();
+    test_dequant_iq4_nl_and_xs();
+    test_dequant_mxfp4();
+    test_error_paths();
+    std::puts("model_nvfp4_reorder: PASS");
+    return EXIT_SUCCESS;
+}

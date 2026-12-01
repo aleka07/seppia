@@ -1,0 +1,349 @@
+#include "core/host/gguf.h"
+#include "text/chat.h"
+#include "text/tokenizer.h"
+#include "text/unicode.h"
+#include "test_support.h"
+
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace seppia::text;
+using Json = nlohmann::json;
+
+constexpr std::string_view k_split_pattern =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+std::array<std::string, 256> byte_symbols() {
+  std::array<std::string, 256> out;
+  std::int32_t next = 256;
+  for (int b = 0; b < 256; ++b) {
+    const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    out[static_cast<std::size_t>(b)] = unicode::codepoint_to_utf8(visible ? b : next++);
+  }
+  return out;
+}
+
+std::string to_byte_level(std::string_view raw, const std::array<std::string, 256>& syms) {
+  std::string out;
+  for (const char c : raw) out += syms[static_cast<unsigned char>(c)];
+  return out;
+}
+
+struct SyntheticVocab {
+  std::vector<std::string> tokens;
+  std::vector<std::int32_t> token_types;
+  std::vector<std::string> merges;
+  std::int32_t bos_id = -1;
+  std::int32_t eos_id = -1;
+  std::string hf_json;
+  std::string chat_template;
+};
+
+SyntheticVocab build_synthetic_vocab() {
+  SyntheticVocab v;
+  const auto syms = byte_symbols();
+  Json vocab_obj = Json::object();
+
+  for (int b = 0; b < 256; ++b) {
+    vocab_obj[syms[static_cast<std::size_t>(b)]] = b;
+    v.tokens.push_back(syms[static_cast<std::size_t>(b)]);
+    v.token_types.push_back(1);
+  }
+
+  const auto add_merge = [&](std::string_view left_raw, std::string_view right_raw) {
+    const std::string l = to_byte_level(left_raw, syms);
+    const std::string r = to_byte_level(right_raw, syms);
+    const std::string merged = l + r;
+    const auto id = static_cast<std::int32_t>(v.tokens.size());
+    vocab_obj[merged] = id;
+    v.tokens.push_back(merged);
+    v.token_types.push_back(1);
+    v.merges.push_back(l + " " + r);
+  };
+
+  add_merge("H", "e");
+  add_merge("He", "l");
+  add_merge("Hel", "l");
+  add_merge("Hell", "o");
+  add_merge(" ", "w");
+  add_merge(" w", "o");
+  add_merge(" wo", "r");
+  add_merge(" wor", "l");
+  add_merge(" worl", "d");
+  add_merge("'", "m");
+  add_merge(" ", " ");
+
+  Json added_arr = Json::array();
+  const auto add_special = [&](std::string_view content, std::int32_t gguf_type, bool special) {
+    const auto id = static_cast<std::int32_t>(v.tokens.size());
+    v.tokens.push_back(std::string(content));
+    v.token_types.push_back(gguf_type);
+    added_arr.push_back({{"id", id},
+                         {"content", std::string(content)},
+                         {"single_word", false},
+                         {"lstrip", false},
+                         {"rstrip", false},
+                         {"normalized", false},
+                         {"special", special}});
+    return id;
+  };
+
+  v.bos_id = add_special(k_message_system, 3, true);
+  v.eos_id = add_special(k_endoftext, 3, true);
+  add_special(k_message_user, 3, true);
+  add_special(k_message_model, 3, true);
+  add_special(k_message_tool, 3, true);
+  add_special(k_content_text, 3, true);
+  add_special(k_content_thinking, 3, true);
+  add_special(k_content_image, 3, true);
+  add_special(k_content_invoke_tool_json, 3, true);
+  add_special(k_content_invoke_tool_text, 3, true);
+  add_special(k_content_tool_error, 3, true);
+  add_special(k_end_message, 3, true);
+  add_special(k_end_sampling, 3, true);
+  add_special(k_image_placeholder, 5, true);
+  add_special("<|custom_user_tok|>", 4, false);
+  add_special("<|custom_user_tok_long|>", 4, false);
+
+  Json root = {
+      {"normalizer", nullptr},
+      {"pre_tokenizer",
+       {{"type", "Sequence"},
+        {"pretokenizers",
+         Json::array({{{"type", "Split"},
+                       {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                       {"behavior", "Isolated"},
+                       {"invert", false}},
+                      {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}}})}}},
+      {"decoder", {{"type", "ByteLevel"}}},
+      {"added_tokens", added_arr},
+      {"model",
+       {{"type", "BPE"},
+        {"ignore_merges", true},
+        {"byte_fallback", false},
+        {"dropout", nullptr},
+        {"vocab", vocab_obj},
+        {"merges", v.merges}}},
+  };
+  v.hf_json = root.dump();
+  v.chat_template =
+      "{%- for m in messages -%}"
+      "{%- if m.role == 'system' -%}<|message_system|><|content_text|>{{ m.content }}<|end_message|>"
+      "{%- elif m.role == 'user' -%}<|message_user|><|content_text|>{{ m.content }}<|end_message|>"
+      "{%- elif m.role == 'assistant' -%}"
+      "{%- if m.reasoning_content -%}<|message_model|><|content_thinking|>{{ m.reasoning_content }}<|end_message|>{%- endif -%}"
+      "{%- if m.content -%}<|message_model|><|content_text|>{{ m.content }}<|end_message|>{%- endif -%}"
+      "{%- endif -%}"
+      "{%- endfor -%}";
+  return v;
+}
+
+class GgufWriter {
+ public:
+  void u32(std::uint32_t v) { append(&v, sizeof(v)); }
+  void i32(std::int32_t v) { append(&v, sizeof(v)); }
+  void u64(std::uint64_t v) { append(&v, sizeof(v)); }
+
+  void str(std::string_view s) {
+    u64(s.size());
+    append(s.data(), s.size());
+  }
+
+  void kv_string(std::string_view key, std::string_view val) {
+    str(key);
+    u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::string));
+    str(val);
+    ++kv_count_;
+  }
+
+  void kv_u32(std::string_view key, std::uint32_t val) {
+    str(key);
+    u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::uint32));
+    u32(val);
+    ++kv_count_;
+  }
+
+  void kv_string_array(std::string_view key, const std::vector<std::string>& vals) {
+    str(key);
+    u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::array));
+    u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::string));
+    u64(vals.size());
+    for (const auto& s : vals) str(s);
+    ++kv_count_;
+  }
+
+  void kv_i32_array(std::string_view key, const std::vector<std::int32_t>& vals) {
+    str(key);
+    u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::array));
+    u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::int32));
+    u64(vals.size());
+    for (const std::int32_t x : vals) i32(x);
+    ++kv_count_;
+  }
+
+  void write_file(const std::filesystem::path& path) const {
+    std::vector<std::uint8_t> header;
+    const auto put = [&](const void* p, std::size_t n) {
+      const auto* b = static_cast<const std::uint8_t*>(p);
+      header.insert(header.end(), b, b + n);
+    };
+    const char magic[4] = {'G', 'G', 'U', 'F'};
+    const std::uint32_t version = 3;
+    const std::uint64_t tensor_count = 0;
+    put(magic, 4);
+    put(&version, 4);
+    put(&tensor_count, 8);
+    put(&kv_count_, 8);
+
+    std::ofstream out(path, std::ios::binary);
+    SEPPIA_TEST_CHECK(out.good());
+    out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    out.write(reinterpret_cast<const char*>(body_.data()), static_cast<std::streamsize>(body_.size()));
+    const std::size_t total = header.size() + body_.size();
+    const std::size_t pad = (32 - (total % 32)) % 32;
+    for (std::size_t i = 0; i < pad; ++i) out.put('\0');
+    SEPPIA_TEST_CHECK(out.good());
+  }
+
+ private:
+  void append(const void* p, std::size_t n) {
+    const auto* b = static_cast<const std::uint8_t*>(p);
+    body_.insert(body_.end(), b, b + n);
+  }
+
+  std::uint64_t kv_count_ = 0;
+  std::vector<std::uint8_t> body_;
+};
+
+}  // namespace
+
+int main() {
+  return seppia::test::run("text_tokenizer", [] {
+    const SyntheticVocab sv = build_synthetic_vocab();
+    const Tokenizer hf_tok = Tokenizer::from_json(sv.hf_json);
+
+    seppia::test::TempDir tmp("seppia_tok_test");
+    const auto gguf_path = tmp.child("synthetic.gguf");
+    {
+      GgufWriter w;
+      w.kv_string("tokenizer.ggml.model", "gpt2");
+      w.kv_string("tokenizer.ggml.pre", "o200k");
+      w.kv_u32("tokenizer.ggml.bos_token_id", static_cast<std::uint32_t>(sv.bos_id));
+      w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<std::uint32_t>(sv.eos_id));
+      w.kv_string_array("tokenizer.ggml.tokens", sv.tokens);
+      w.kv_i32_array("tokenizer.ggml.token_type", sv.token_types);
+      w.kv_string_array("tokenizer.ggml.merges", sv.merges);
+      w.kv_string("tokenizer.chat_template", sv.chat_template);
+      w.write_file(gguf_path);
+    }
+
+    const seppia::gguf::File gfile(gguf_path);
+    const Tokenizer gguf_tok = Tokenizer::from_gguf(gfile);
+    const Tokenizer gguf_via_load = Tokenizer::load(gguf_path);
+
+    SEPPIA_TEST_EQ(gguf_tok.vocab_size(), hf_tok.vocab_size());
+    SEPPIA_TEST_EQ(gguf_tok.added_tokens().size(), hf_tok.added_tokens().size());
+    SEPPIA_TEST_CHECK(gguf_tok.bos_token_id().has_value());
+    SEPPIA_TEST_EQ(*gguf_tok.bos_token_id(), sv.bos_id);
+    SEPPIA_TEST_CHECK(gguf_tok.eos_token_id().has_value());
+    SEPPIA_TEST_EQ(*gguf_tok.eos_token_id(), sv.eos_id);
+    SEPPIA_TEST_EQ(gguf_tok.pre_tokenizer(), std::string_view("o200k"));
+
+    const auto custom_id = gguf_tok.token_id("<|custom_user_tok|>");
+    const auto custom_long_id = gguf_tok.token_id("<|custom_user_tok_long|>");
+    const auto unused_id = gguf_tok.token_id(k_image_placeholder);
+    SEPPIA_TEST_CHECK(custom_id.has_value() && custom_long_id.has_value() && unused_id.has_value());
+    SEPPIA_TEST_CHECK(gguf_tok.is_added(*custom_id) && !gguf_tok.is_special(*custom_id));
+    SEPPIA_TEST_CHECK(gguf_tok.is_added(*unused_id) && gguf_tok.is_special(*unused_id));
+
+    const std::vector<std::string> samples = {
+        "",
+        "Hello world",
+        "  Hello world! I'm 123456789.",
+        "café 中文 😀👍🏽",
+        "<|message_user|><|content_text|>Hello world<|end_message|><|endoftext|>",
+        "<|custom_user_tok_long|><|custom_user_tok|>Hello",
+        "a<|unused_200054|>b",
+    };
+
+    for (const std::string& s : samples) {
+      const auto hf_sp = hf_tok.encode(s, true);
+      const auto gg_sp = gguf_tok.encode(s, true);
+      const auto ld_sp = gguf_via_load.encode(s, true);
+      SEPPIA_TEST_CHECK(hf_sp == gg_sp);
+      SEPPIA_TEST_CHECK(hf_sp == ld_sp);
+      SEPPIA_TEST_EQ(gguf_tok.decode(gg_sp), s);
+      SEPPIA_TEST_EQ(gguf_tok.decode_lossy(gg_sp), s);
+
+      const auto hf_pl = hf_tok.encode(s, false);
+      const auto gg_pl = gguf_tok.encode(s, false);
+      SEPPIA_TEST_CHECK(hf_pl == gg_pl);
+      SEPPIA_TEST_EQ(gguf_tok.decode(gg_pl), s);
+    }
+
+    const auto merged_hello = gguf_tok.encode("Hello world", false);
+    SEPPIA_TEST_EQ(merged_hello.size(), std::size_t{2});
+
+    const auto lm_ids = gguf_tok.encode("<|custom_user_tok_long|>", true);
+    SEPPIA_TEST_EQ(lm_ids.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(lm_ids[0], *custom_long_id);
+
+    std::vector<int32_t> b_ids;
+    std::vector<TokenBoundary> boundaries;
+    const std::string b_text = "Hello<|end_message|> world<|endoftext|>";
+    gguf_tok.encode_special(b_text, b_ids, &boundaries, 10);
+    SEPPIA_TEST_EQ(boundaries.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(boundaries[0].byte, std::size_t{10 + 5 + k_end_message.size()});
+    SEPPIA_TEST_EQ(boundaries[1].byte, std::size_t{10 + b_text.size()});
+    SEPPIA_TEST_EQ(boundaries[1].tokens, b_ids.size());
+
+    SEPPIA_TEST_CHECK(gguf_tok.token_bytes(-1).empty());
+    SEPPIA_TEST_CHECK(gguf_tok.token_bytes(1 << 20).empty());
+    SEPPIA_TEST_CHECK(gguf_tok.token_bytes_view(-1).empty());
+    SEPPIA_TEST_CHECK(!gguf_tok.token_id("<|missing|>").has_value());
+
+    const ChatFormat gguf_fmt = ChatFormat::from_gguf(gfile);
+    const ChatFormat load_fmt = ChatFormat::load(gguf_path);
+    const nlohmann::ordered_json msgs = {
+        {{"role", "developer"}, {"content", "Be concise."}},
+        {{"role", "user"}, {"content", "Hello world"}},
+        {{"role", "assistant"}, {"reasoning", "think"}, {"content", "Hi"}},
+        {{"role", "user"}, {"content", "Again"}},
+    };
+    ChatOptions opts;
+    opts.enable_thinking = false;
+    const RenderedPrompt p1 = gguf_fmt.render(msgs, nullptr, opts);
+    const RenderedPrompt p2 = load_fmt.render(msgs, nullptr, opts);
+    SEPPIA_TEST_EQ(p1.text, p2.text);
+    SEPPIA_TEST_CHECK(p1.ids == p2.ids);
+    SEPPIA_TEST_CHECK(p1.prefill_ids == gguf_fmt.no_thinking_prefill());
+    SEPPIA_TEST_CHECK(p1.text.find("<|message_system|><|content_text|>Be concise.<|end_message|>") != std::string::npos);
+    SEPPIA_TEST_CHECK(p1.text.find("<|message_model|><|content_thinking|>think<|end_message|>") != std::string::npos);
+    SEPPIA_TEST_CHECK(p1.text.ends_with("<|message_model|><|content_text|>"));
+
+    const RenderedPrompt p_warm = gguf_fmt.render(msgs, nullptr, opts);
+    SEPPIA_TEST_EQ(p_warm.text, p1.text);
+    SEPPIA_TEST_CHECK(p_warm.ids == p1.ids);
+
+    const auto bad_gguf = tmp.child("bad.gguf");
+    {
+      GgufWriter w;
+      w.kv_string("tokenizer.ggml.model", "gpt2");
+      w.write_file(bad_gguf);
+    }
+    const seppia::gguf::File bad_file(bad_gguf);
+    SEPPIA_TEST_THROWS(Tokenizer::from_gguf(bad_file), std::invalid_argument);
+    SEPPIA_TEST_THROWS(ChatFormat::from_gguf(bad_file), std::invalid_argument);
+  });
+}

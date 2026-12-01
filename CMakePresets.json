@@ -1,0 +1,140 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "cpu-tests",
+      "displayName": "CPU-only libraries and tests (zero CUDA)",
+      "binaryDir": "${sourceDir}/build-cpu",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SEPPIA_ENABLE_CUDA": "OFF",
+        "SEPPIA_BUILD_TESTS": "ON",
+        "SEPPIA_BUILD_CLI": "OFF"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "RTX 3090 + RTX 4090 + RTX 5090 (sm_86, sm_89, sm_120) with tests",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SEPPIA_ENABLE_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
+        "SEPPIA_BUILD_TESTS": "ON",
+        "SEPPIA_BUILD_CLI": "ON"
+      }
+    },
+    {
+      "name": "sm86",
+      "inherits": "dev",
+      "displayName": "RTX 3090 (sm_86)",
+      "binaryDir": "${sourceDir}/build/sm86",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "86"
+      }
+    },
+    {
+      "name": "sm89",
+      "inherits": "dev",
+      "displayName": "RTX 4090 (sm_89)",
+      "binaryDir": "${sourceDir}/build/sm89",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89"
+      }
+    },
+    {
+      "name": "sm120",
+      "inherits": "dev",
+      "displayName": "RTX 5090 (sm_120 / sm_120a)",
+      "binaryDir": "${sourceDir}/build/sm120",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "120"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "dev",
+      "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "SEPPIA_BUILD_TESTS": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "cpu-tests",
+      "configurePreset": "cpu-tests"
+    },
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "sm86",
+      "configurePreset": "sm86"
+    },
+    {
+      "name": "sm89",
+      "configurePreset": "sm89"
+    },
+    {
+      "name": "sm120",
+      "configurePreset": "sm120"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "cpu-tests",
+      "configurePreset": "cpu-tests",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "cpu-tests",
+      "steps": [
+        { "type": "configure", "name": "cpu-tests" },
+        { "type": "build", "name": "cpu-tests" },
+        { "type": "test", "name": "cpu-tests" }
+      ]
+    },
+    {
+      "name": "dev",
+      "steps": [
+        { "type": "configure", "name": "dev" },
+        { "type": "build", "name": "dev" },
+        { "type": "test", "name": "dev" }
+      ]
+    }
+  ]
+}

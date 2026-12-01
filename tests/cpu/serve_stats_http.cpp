@@ -1,0 +1,350 @@
+#include "engine/host/fake.h"
+#include "serve/http.h"
+#include "text/chat.h"
+#include "test_support.h"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using Json = nlohmann::json;
+
+std::string utf8_encode(int cp) {
+    std::string out;
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+text::ChatFormat make_test_chat_format() {
+    constexpr const char* k_regex =
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+    Json vocab = Json::object();
+    int next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+        const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        const int cp = visible ? b : next_cp++;
+        vocab[utf8_encode(cp)] = b;
+    }
+
+    const std::vector<std::string> specials = {
+        std::string(text::k_message_model),
+        std::string(text::k_message_user),
+        std::string(text::k_message_system),
+        std::string(text::k_message_tool),
+        std::string(text::k_content_text),
+        std::string(text::k_content_thinking),
+        std::string(text::k_content_image),
+        std::string(text::k_image_placeholder),
+        std::string(text::k_content_invoke_tool_json),
+        std::string(text::k_content_invoke_tool_text),
+        std::string(text::k_content_tool_error),
+        std::string(text::k_end_message),
+        std::string(text::k_end_sampling),
+        std::string(text::k_endoftext),
+    };
+
+    Json added = Json::array();
+    int id = 256;
+    for (const std::string& tok : specials) {
+        added.push_back(Json{{"id", id++}, {"content", tok}, {"special", true}});
+    }
+
+    Json root = {
+        {"version", "1.0"},
+        {"normalizer", nullptr},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           Json::array({
+               {{"type", "Split"},
+                {"pattern", {{"Regex", k_regex}}},
+                {"behavior", "Isolated"},
+                {"invert", false}},
+               {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+           })}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"added_tokens", added},
+        {"model",
+         {{"type", "BPE"},
+          {"ignore_merges", true},
+          {"byte_fallback", false},
+          {"dropout", nullptr},
+          {"vocab", vocab},
+          {"merges", Json::array()}}},
+    };
+
+    text::Tokenizer tok = text::Tokenizer::from_json(root.dump());
+    const std::string tmpl =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'user' -%}"
+        "<|message_user|><|content_text|>{{ m.content }}<|end_message|>"
+        "{%- elif m.role == 'assistant' -%}"
+        "<|message_model|><|content_text|>{{ m.content }}<|end_message|>"
+        "{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "{%- if not enable_thinking -%}<|message_model|><|content_text|>{%- endif -%}"
+        "{%- endif -%}";
+    return text::ChatFormat::from_parts(std::move(tok), tmpl);
+}
+
+void test_http_endpoints_and_completions() {
+    const text::ChatFormat fmt = make_test_chat_format();
+
+    FakeConfig cfg;
+    cfg.model_id = "inkling-2-mini-test";
+    cfg.max_ctx_tokens = 32768;
+    cfg.has_vision = false;
+    cfg.initial_stats.gpu_name = "NVIDIA GeForce RTX 4090";
+    cfg.initial_stats.gpu_cc = 89;
+    cfg.initial_stats.gpu_sms = 128;
+    cfg.initial_stats.precision_name = "int8+nvfp4+k8v4";
+    cfg.initial_stats.dense_summary = "int8";
+    cfg.initial_stats.kv_format = kv::Format::k8v4;
+    cfg.initial_stats.drafter = draft::Kind::dspark;
+    cfg.initial_stats.drafter_min_confidence = 0.8f;
+    cfg.responder = [&](const Prompt&) {
+        std::string reply;
+        reply.append(text::k_message_model).append(text::k_content_thinking);
+        reply.append("step 1").append(text::k_end_message);
+        reply.append(text::k_message_model).append(text::k_content_text);
+        reply.append("Hello from seppia!").append(text::k_end_message).append(text::k_end_sampling);
+        return fmt.tokenizer().encode(reply, true);
+    };
+
+    FakeEngine engine(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.max_queue = 2;
+    serve::Server server(engine, fmt, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    SEPPIA_TEST_CHECK(server.port() > 0);
+    server.start();
+
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+
+    {
+        const auto res = cli.Get("/");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        SEPPIA_TEST_CHECK(res->get_header_value("Content-Type").find("text/html") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("<title>seppia</title>") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("Sepia officinalis") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("/v1/stats") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("system-prompt") == std::string::npos);
+    }
+
+    {
+        const auto res = cli.Get("/health");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const Json j = Json::parse(res->body);
+        SEPPIA_TEST_EQ(j.at("status").get<std::string>(), std::string("ok"));
+        SEPPIA_TEST_EQ(j.at("model").get<std::string>(), std::string("inkling-2-mini-test"));
+        SEPPIA_TEST_EQ(j.at("max_queue").get<int>(), 2);
+    }
+
+    {
+        const auto res = cli.Get("/v1/models");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const Json j = Json::parse(res->body);
+        SEPPIA_TEST_EQ(j.at("object").get<std::string>(), std::string("list"));
+        SEPPIA_TEST_EQ(j.at("data").size(), std::size_t{1});
+        SEPPIA_TEST_EQ(j.at("data")[0].at("id").get<std::string>(), std::string("inkling-2-mini-test"));
+    }
+
+    {
+        const auto res = cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const Json j = Json::parse(res->body);
+        SEPPIA_TEST_EQ(j.at("model").get<std::string>(), std::string("inkling-2-mini-test"));
+        SEPPIA_TEST_EQ(j.at("gpu").at("name").get<std::string>(), std::string("NVIDIA GeForce RTX 4090"));
+        SEPPIA_TEST_EQ(j.at("precision").get<std::string>(), std::string("int8+nvfp4+k8v4"));
+        SEPPIA_TEST_EQ(j.at("kv").at("format").get<std::string>(), std::string("k8v4"));
+        SEPPIA_TEST_EQ(j.at("kv").at("max_tokens").get<int>(), 32768);
+        SEPPIA_TEST_EQ(j.at("drafter").at("kind").get<std::string>(), std::string("dspark"));
+        SEPPIA_TEST_EQ(j.at("queue").at("max_queue").get<int>(), 2);
+        SEPPIA_TEST_CHECK(!j.at("has_vision").get<bool>());
+    }
+
+    {
+        const Json req_body = {
+            {"model", "inkling-2-mini-test"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+            {"stream", false},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const Json j = Json::parse(res->body);
+        SEPPIA_TEST_EQ(j.at("object").get<std::string>(), std::string("chat.completion"));
+        const Json& msg = j.at("choices")[0].at("message");
+        SEPPIA_TEST_EQ(msg.at("reasoning_content").get<std::string>(), std::string("step 1"));
+        SEPPIA_TEST_EQ(msg.at("content").get<std::string>(), std::string("Hello from seppia!"));
+        SEPPIA_TEST_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), std::string("stop"));
+        SEPPIA_TEST_CHECK(j.at("usage").at("completion_tokens").get<int>() > 0);
+
+        const auto st_res = cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(st_res != nullptr);
+        const Json sj = Json::parse(st_res->body);
+        SEPPIA_TEST_CHECK(sj.at("last_request").at("generated_tokens").get<int>() > 0);
+        SEPPIA_TEST_CHECK(sj.at("kv").at("used_tokens").get<int>() > 0);
+    }
+
+    {
+        const Json req_body = {
+            {"model", "inkling-2-mini-test"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "stream please"}}})},
+            {"stream", true},
+            {"stream_options", {{"include_usage", true}}},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        SEPPIA_TEST_CHECK(res->get_header_value("Content-Type").find("text/event-stream") != std::string::npos);
+
+        std::string reasoning;
+        std::string content;
+        bool saw_done = false;
+        bool saw_usage = false;
+        std::string finish;
+
+        std::size_t pos = 0;
+        while (pos < res->body.size()) {
+            const std::size_t nl = res->body.find('\n', pos);
+            const std::string line = res->body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = nl == std::string::npos ? res->body.size() : nl + 1;
+            if (!line.starts_with("data: ")) continue;
+            const std::string payload = line.substr(6);
+            if (payload == "[DONE]") {
+                saw_done = true;
+                break;
+            }
+            const Json chunk = Json::parse(payload);
+            if (chunk.contains("usage") && !chunk["usage"].is_null()) saw_usage = true;
+            if (chunk.at("choices").empty()) continue;
+            const Json& c0 = chunk.at("choices")[0];
+            if (!c0.at("finish_reason").is_null()) finish = c0.at("finish_reason").get<std::string>();
+            const Json& d = c0.at("delta");
+            if (d.contains("reasoning_content") && d["reasoning_content"].is_string()) {
+                reasoning += d["reasoning_content"].get<std::string>();
+            }
+            if (d.contains("content") && d["content"].is_string()) {
+                content += d["content"].get<std::string>();
+            }
+        }
+        SEPPIA_TEST_CHECK(saw_done);
+        SEPPIA_TEST_CHECK(saw_usage);
+        SEPPIA_TEST_EQ(reasoning, std::string("step 1"));
+        SEPPIA_TEST_EQ(content, std::string("Hello from seppia!"));
+        SEPPIA_TEST_EQ(finish, std::string("stop"));
+    }
+
+    {
+        const auto res = cli.Post("/v1/chat/completions", "{bad json", "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 400);
+        const Json j = Json::parse(res->body);
+        SEPPIA_TEST_EQ(j.at("error").at("type").get<std::string>(), std::string("invalid_request_error"));
+    }
+
+    server.stop();
+}
+
+void test_queue_full_503() {
+    const text::ChatFormat fmt = make_test_chat_format();
+    std::mutex mu;
+    std::condition_variable cv;
+    bool started = false;
+    bool release = false;
+
+    FakeConfig cfg;
+    cfg.model_id = "inkling-2-mini-busy";
+    cfg.responder = [&](const Prompt&) {
+        {
+            std::unique_lock lk(mu);
+            started = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        }
+        std::string reply;
+        reply.append(text::k_message_model).append(text::k_content_text);
+        reply.append("ok").append(text::k_end_message).append(text::k_end_sampling);
+        return fmt.tokenizer().encode(reply, true);
+    };
+
+    FakeEngine engine(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.max_queue = 0;
+    serve::Server server(engine, fmt, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    const Json req_body = {
+        {"model", "inkling-2-mini-busy"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hold"}}})},
+        {"stream", false},
+    };
+    const std::string payload = req_body.dump();
+
+    std::thread first([&] {
+        httplib::Client c1("127.0.0.1", server.port());
+        c1.set_read_timeout(5, 0);
+        const auto r1 = c1.Post("/v1/chat/completions", payload, "application/json");
+        SEPPIA_TEST_CHECK(r1 != nullptr);
+        SEPPIA_TEST_EQ(r1->status, 200);
+    });
+
+    {
+        std::unique_lock lk(mu);
+        cv.wait(lk, [&] { return started; });
+    }
+
+    httplib::Client c2("127.0.0.1", server.port());
+    c2.set_read_timeout(5, 0);
+    const auto r2 = c2.Post("/v1/chat/completions", payload, "application/json");
+    SEPPIA_TEST_CHECK(r2 != nullptr);
+    SEPPIA_TEST_EQ(r2->status, 503);
+    SEPPIA_TEST_EQ(r2->get_header_value("Retry-After"), std::string("1"));
+
+    {
+        std::lock_guard lk(mu);
+        release = true;
+    }
+    cv.notify_all();
+    first.join();
+    server.stop();
+}
+
+}  // namespace
+
+int main() {
+    return seppia::test::run("serve_stats_http", [] {
+        test_http_endpoints_and_completions();
+        test_queue_full_503();
+    });
+}

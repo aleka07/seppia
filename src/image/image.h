@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace seppia::image {
+
+inline constexpr int k_tile_px = 40;
+inline constexpr int k_max_tokens = 10609;
+
+struct Limits {
+  int max_tokens = 4096;
+  int max_side_px = 16384;
+  std::int64_t max_pixels = std::int64_t(1) << 26;
+};
+
+struct Error : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+struct Image {
+  int width_px = 0;
+  int height_px = 0;
+  int source_width_px = 0;
+  int source_height_px = 0;
+  std::vector<std::uint8_t> rgb;
+  std::uint64_t hash = 0;
+
+  [[nodiscard]] int rows() const noexcept { return (height_px + k_tile_px - 1) / k_tile_px; }
+  [[nodiscard]] int cols() const noexcept { return (width_px + k_tile_px - 1) / k_tile_px; }
+  [[nodiscard]] int tokens() const noexcept { return rows() * cols(); }
+};
+
+[[nodiscard]] int tokens(int height_px, int width_px) noexcept;
+
+[[nodiscard]] std::pair<int, int> fit(int height_px, int width_px, int max_tokens);
+
+[[nodiscard]] std::string decode_base64(std::string_view text);
+
+[[nodiscard]] Image decode(std::span<const std::uint8_t> bytes, const Limits& limits = {});
+
+[[nodiscard]] Image decode_data_uri(std::string_view uri, const Limits& limits = {});
+
+[[nodiscard]] std::vector<std::uint8_t> reduce(std::span<const std::uint8_t> rgb, int height_px, int width_px,
+                                               int out_height_px, int out_width_px);
+
+[[nodiscard]] std::uint64_t hash_pixels(int width_px, int height_px, std::span<const std::uint8_t> rgb) noexcept;
+
+[[nodiscard]] std::int32_t token_id(std::uint64_t hash, int index) noexcept;
+
+}  // namespace seppia::image

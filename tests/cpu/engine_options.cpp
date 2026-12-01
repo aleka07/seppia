@@ -1,0 +1,241 @@
+#include "core/host/os.h"
+#include "engine/host/options.h"
+#include "test_support.h"
+
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+
+class ScopedEnv {
+  public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const std::string prev = os::env_var(name);
+        if (!prev.empty()) {
+            had_prev_ = true;
+            prev_ = prev;
+        }
+        if (value != nullptr) {
+            os::set_env(name, value);
+        } else {
+            os::unset_env(name);
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_prev_) {
+            os::set_env(name_.c_str(), prev_.c_str());
+        } else {
+            os::unset_env(name_.c_str());
+        }
+    }
+
+  private:
+    std::string name_;
+    std::string prev_;
+    bool had_prev_ = false;
+};
+
+gpu::Facts make_4090_facts() {
+    gpu::Facts f{};
+    const char* name = "NVIDIA GeForce RTX 4090";
+    for (std::size_t i = 0; name[i] != '\0'; ++i) f.name[i] = name[i];
+    f.cc_major = 8;
+    f.cc_minor = 9;
+    f.sms = 128;
+    f.vram_bytes = std::size_t{24} << 30;
+    f.has_fp8 = true;
+    f.has_l2_evict_first = true;
+    f.has_coop_launch = true;
+    return f;
+}
+
+gpu::Facts make_3090_facts() {
+    gpu::Facts f{};
+    const char* name = "NVIDIA GeForce RTX 3090";
+    for (std::size_t i = 0; name[i] != '\0'; ++i) f.name[i] = name[i];
+    f.cc_major = 8;
+    f.cc_minor = 6;
+    f.sms = 82;
+    f.vram_bytes = std::size_t{24} << 30;
+    f.has_fp8 = false;
+    f.has_l2_evict_first = true;
+    f.has_coop_launch = true;
+    return f;
+}
+
+gpu::Facts make_5090_facts() {
+    gpu::Facts f{};
+    const char* name = "NVIDIA GeForce RTX 5090";
+    for (std::size_t i = 0; name[i] != '\0'; ++i) f.name[i] = name[i];
+    f.cc_major = 12;
+    f.cc_minor = 0;
+    f.sms = 170;
+    f.vram_bytes = std::size_t{32} << 30;
+    f.has_fp8 = true;
+    f.has_pdl = true;
+    f.has_l2_evict_first = true;
+    f.has_coop_launch = true;
+    f.has_graph_conditionals = true;
+    f.has_block_scaled_mma = true;
+    return f;
+}
+
+void test_ctx_and_budget_parsers() {
+    const auto a = parse_ctx_limit("auto");
+    SEPPIA_TEST_CHECK(a.mode == gpu::CtxMode::auto_fit);
+    SEPPIA_TEST_EQ(a.tokens, 512000);
+
+    const auto a2 = parse_ctx_limit("auto:131072");
+    SEPPIA_TEST_CHECK(a2.mode == gpu::CtxMode::auto_fit);
+    SEPPIA_TEST_EQ(a2.tokens, 131072);
+
+    const auto f = parse_ctx_limit("65536");
+    SEPPIA_TEST_CHECK(f.mode == gpu::CtxMode::fixed);
+    SEPPIA_TEST_EQ(f.tokens, 65536);
+
+    SEPPIA_TEST_THROWS(parse_ctx_limit("0"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(parse_ctx_limit("-16"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(parse_ctx_limit("auto:0"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(parse_ctx_limit("bogus"), std::invalid_argument);
+
+    tier::Settings t{};
+    parse_host_budget("off", t);
+    SEPPIA_TEST_CHECK(t.host_mode == tier::HostMode::disabled);
+    SEPPIA_TEST_EQ(t.host_budget_bytes, std::size_t{0});
+
+    parse_host_budget("auto", t);
+    SEPPIA_TEST_CHECK(t.host_mode == tier::HostMode::auto_size);
+
+    parse_host_budget("16G", t);
+    SEPPIA_TEST_CHECK(t.host_mode == tier::HostMode::fixed_bytes);
+    SEPPIA_TEST_EQ(t.host_budget_bytes, std::size_t{16} << 30);
+
+    parse_host_budget("0", t);
+    SEPPIA_TEST_CHECK(t.host_mode == tier::HostMode::disabled);
+
+    SEPPIA_TEST_THROWS(parse_host_budget("not-a-size", t), std::invalid_argument);
+}
+
+void test_env_parsing() {
+    ScopedEnv e_model("SEPPIA_MODEL", "/tmp/inkling-test");
+    ScopedEnv e_vision_path("SEPPIA_VISION_PATH", "/tmp/mmproj.gguf");
+    ScopedEnv e_dev("SEPPIA_DEVICE", "1");
+    ScopedEnv e_profile("SEPPIA_PROFILE", "4090");
+    ScopedEnv e_dense("SEPPIA_DENSE", "int8");
+    ScopedEnv e_kv("SEPPIA_KV", "k8v4");
+    ScopedEnv e_ctx("SEPPIA_CTX", "auto:262144");
+    ScopedEnv e_chunk("SEPPIA_PREFILL_CHUNK", "1024");
+    ScopedEnv e_drafter("SEPPIA_DRAFTER", "dspark");
+    ScopedEnv e_conf("SEPPIA_MIN_CONFIDENCE", "0.75");
+    ScopedEnv e_embed("SEPPIA_EMBED_HOST", "true");
+    ScopedEnv e_vis("SEPPIA_VISION", "false");
+    ScopedEnv e_steer("SEPPIA_STEER_SCALE", "1.5");
+    ScopedEnv e_host("SEPPIA_KV_HOST_BUDGET", "8G");
+    ScopedEnv e_disk_dir("SEPPIA_KV_DISK_DIR", "/tmp/kv-disk");
+    ScopedEnv e_disk_b("SEPPIA_KV_DISK_BUDGET", "64G");
+    ScopedEnv e_park("SEPPIA_MIN_PARK_TOKENS", "512");
+    ScopedEnv e_graphs("SEPPIA_CUDA_GRAPHS", "0");
+
+    const Options opt = options_from_env();
+    SEPPIA_TEST_EQ(opt.model_path.string(), std::string("/tmp/inkling-test"));
+    SEPPIA_TEST_CHECK(opt.vision_path.has_value());
+    SEPPIA_TEST_EQ(opt.vision_path->string(), std::string("/tmp/mmproj.gguf"));
+    SEPPIA_TEST_EQ(opt.device_index, 1);
+    SEPPIA_TEST_CHECK(opt.preset == gpu::Preset::rtx_4090);
+    SEPPIA_TEST_CHECK(opt.overrides.dense == weights::DenseFormat::int8);
+    SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::k8v4);
+    SEPPIA_TEST_CHECK(opt.overrides.ctx.has_value());
+    SEPPIA_TEST_CHECK(opt.overrides.ctx->mode == gpu::CtxMode::auto_fit);
+    SEPPIA_TEST_EQ(opt.overrides.ctx->tokens, 262144);
+    SEPPIA_TEST_EQ(opt.overrides.prefill_chunk_tokens.value_or(0), 1024);
+    SEPPIA_TEST_CHECK(opt.overrides.drafter == draft::Kind::dspark);
+    SEPPIA_TEST_NEAR(opt.drafter.min_confidence, 0.75, 1e-6);
+    SEPPIA_TEST_CHECK(opt.overrides.is_embed_host == true);
+    SEPPIA_TEST_CHECK(opt.overrides.has_vision == false);
+    SEPPIA_TEST_NEAR(opt.edit.steer_scale, 1.5, 1e-6);
+    SEPPIA_TEST_CHECK(opt.tier.host_mode == tier::HostMode::fixed_bytes);
+    SEPPIA_TEST_EQ(opt.tier.host_budget_bytes, std::size_t{8} << 30);
+    SEPPIA_TEST_CHECK(opt.tier.disk_dir.has_value());
+    SEPPIA_TEST_EQ(opt.tier.disk_dir->string(), std::string("/tmp/kv-disk"));
+    SEPPIA_TEST_EQ(opt.tier.disk_budget_bytes.value_or(0), std::size_t{64} << 30);
+    SEPPIA_TEST_EQ(opt.tier.min_park_tokens, 512);
+    SEPPIA_TEST_CHECK(!opt.use_cuda_graphs);
+
+    ScopedEnv e_bad("SEPPIA_PROFILE", "bogus");
+    SEPPIA_TEST_THROWS(options_from_env(), std::invalid_argument);
+}
+
+void test_validation_and_resolve() {
+    {
+        Options bad;
+        bad.device_index = -1;
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+    {
+        Options bad;
+        bad.drafter.min_confidence = 1.5f;
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+    {
+        Options bad;
+        bad.drafter.max_tokens = 0;
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+    {
+        Options bad;
+        bad.tier.host_mode = tier::HostMode::fixed_bytes;
+        bad.tier.host_budget_bytes = 0;
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+    {
+        Options bad;
+        bad.edit.steer_scale = std::numeric_limits<float>::quiet_NaN();
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+
+    const gpu::Facts f4090 = make_4090_facts();
+    const gpu::Facts f3090 = make_3090_facts();
+    const gpu::Facts f5090 = make_5090_facts();
+
+    {
+        Options none_opt;
+        none_opt.preset = gpu::Preset::none;
+        const ResolvedOptions res = resolve_options(none_opt, f4090);
+        SEPPIA_TEST_CHECK(res.profile.has_vision);
+        SEPPIA_TEST_CHECK(res.profile.precision.dense == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(res.profile.precision.kv == kv::Format::fp8);
+    }
+    {
+        Options none_3090;
+        none_3090.preset = gpu::Preset::none;
+        none_3090.overrides.has_vision = false;
+        const ResolvedOptions res = resolve_options(none_3090, f3090);
+        SEPPIA_TEST_CHECK(!res.profile.has_vision);
+        SEPPIA_TEST_CHECK(res.profile.precision.kv == kv::Format::int8);
+    }
+    {
+        Options auto_5090;
+        auto_5090.preset = gpu::Preset::auto_pick;
+        const ResolvedOptions res = resolve_options(auto_5090, f5090);
+        SEPPIA_TEST_CHECK(res.profile.has_vision);
+        SEPPIA_TEST_CHECK(res.profile.precision.dense == weights::DenseFormat::fp8);
+        SEPPIA_TEST_CHECK(res.profile.precision.kv == kv::Format::fp8);
+        SEPPIA_TEST_CHECK(res.weight_policy.wproj[0] == weights::DenseFormat::fp8);
+    }
+}
+
+}  // namespace
+
+int main() {
+    return seppia::test::run("engine_options", [] {
+        test_ctx_and_budget_parsers();
+        test_env_parsing();
+        test_validation_and_resolve();
+    });
+}

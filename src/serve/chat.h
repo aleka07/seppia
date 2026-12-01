@@ -1,0 +1,58 @@
+#pragma once
+
+#include "engine/host/scheduler.h"
+#include "seppia/engine.h"
+#include "serve/openai.h"
+#include "text/chat.h"
+
+#include <cstdint>
+#include <string>
+
+namespace httplib {
+struct Request;
+struct Response;
+}  // namespace httplib
+
+namespace seppia::serve {
+
+struct ServerOptions {
+    int max_queue = 4;
+    int max_model_len = 0;
+    std::string model_id;
+    Sampling sampling{};
+    ImageOptions images{};
+};
+
+class ChatService {
+  public:
+    ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOptions options = {});
+    ~ChatService();
+
+    ChatService(const ChatService&) = delete;
+    ChatService& operator=(const ChatService&) = delete;
+
+    const std::string& model_id() const noexcept { return model_id_; }
+    int max_model_len() const noexcept { return max_model_len_; }
+    Scheduler& scheduler() noexcept { return scheduler_; }
+
+    Json model_card() const;
+    Json health_json() const;
+    Json live_stats_json() const;
+
+    void handle_completions(const httplib::Request& req, httplib::Response& res);
+    void close();
+
+  private:
+    void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
+
+    Engine& engine_;
+    const text::ChatFormat& fmt_;
+    const std::string model_id_;
+    const int max_model_len_;
+    const Sampling sampling_defaults_;
+    const ImageOptions image_options_;
+    const int64_t created_;
+    Scheduler scheduler_;
+};
+
+}  // namespace seppia::serve
