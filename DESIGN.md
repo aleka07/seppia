@@ -2,7 +2,7 @@
 
 **Seppia** is a standalone, zero-Python C++20/CUDA inference engine built from scratch for **Inkling-2-Mini** (and drop-in fine-tunes such as **Caveling-2-Mini**), single-stream, engineered to hit hardware ceilings on 24–32 GB NVIDIA GPUs (**RTX 3090 `sm_86`**, **RTX 4090 `sm_89`**, **RTX 5090 `sm_120a`**).
 
-It loads both **Hugging Face Safetensors** directories and **community GGUF v3** files (`seppia serve MODEL`), serves an OpenAI-compatible HTTP/SSE API with a built-in sepia chat UI and live stats (`GET /`, `GET /v1/stats`), and enforces `DESIGN-RULES.md`. All public symbols live in namespace `seppia`.
+It loads both **Hugging Face Safetensors** directories and **community GGUF v3** files (`seppia serve MODEL`), serves an OpenAI-compatible HTTP/SSE API with a built-in sepia chat UI and live stats (`GET /`, `GET /v1/stats`), and enforces [docs/CODING_STYLE.md](docs/CODING_STYLE.md). All public symbols live in namespace `seppia`.
 
 ---
 

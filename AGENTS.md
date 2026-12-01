@@ -2,7 +2,7 @@
 
 ## Coding Style & Performance Engineering
 
-Before editing `src/`, `include/`, or `tests/`, follow both core engineering guides (plus [DESIGN.md](DESIGN.md) and [DESIGN-RULES.md](DESIGN-RULES.md)):
+Before editing `src/`, `include/`, or `tests/`, follow both core engineering guides (plus [DESIGN.md](DESIGN.md)):
 - **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — C++20/CUDA architecture, zero-stutter naming (`namespace = noun`, 1–2 word verb, units last, `k_...` constants), RAII GPU resources, three-tier assertions, and 3-category comment/unslop discipline.
 - **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — runtime `[seppia:perf]` telemetry, static `perf_lint` CI rules, and Nsight Systems profiling.
 
