@@ -1,10 +1,14 @@
 # `seppia` Agent Instructions
 
-Read [DESIGN.md](DESIGN.md), [DESIGN-RULES.md](DESIGN-RULES.md), and [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md) before touching any code.
+## Coding Style & Performance Engineering
+
+Before editing `src/`, `include/`, or `tests/`, follow both core engineering guides (plus [DESIGN.md](DESIGN.md) and [DESIGN-RULES.md](DESIGN-RULES.md)):
+- **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — C++20/CUDA architecture, zero-stutter naming (`namespace = noun`, 1–2 word verb, units last, `k_...` constants), RAII GPU resources, three-tier assertions, and 3-category comment/unslop discipline.
+- **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — runtime `[seppia:perf]` telemetry, static `perf_lint` CI rules, and Nsight Systems profiling.
 
 ## Performance Engineering & Verification Tools
 
-Every PR touching `src/` or `include/` must pass CPU tests, verify runtime `[seppia:perf]` telemetry on GPU, and pass static perf-lint. See [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md) for full details.
+Every PR touching `src/` or `include/` must pass CPU tests, verify runtime `[seppia:perf]` telemetry on GPU, and pass static perf-lint.
 
 ### 1. Static Perf-Lint (`scripts/perf_lint.py`)
 
@@ -15,7 +19,7 @@ python3 scripts/perf_lint.py --report
 # Strict CI gate — fails (exit 1) on any NEW un-annotated violation
 python3 scripts/perf_lint.py --strict
 
-# Update baseline after fixing existing debt
+# Update baseline after fixing existing debt (target: 0 entries in seppia!)
 python3 scripts/perf_lint.py --update-baseline
 ```
 
@@ -33,7 +37,7 @@ python3 scripts/perf_lint.py --update-baseline
 Printed automatically to `stderr` at the end of every generation request:
 
 ```text
-[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.2/tok prefill=0.04s decode=0.88s ttft=0.05s total=0.92s
+[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s
 ```
 
 **Red flags to investigate immediately:**

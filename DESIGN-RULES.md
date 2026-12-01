@@ -52,9 +52,9 @@ plus six clean seams and one public engine boundary. Modeled on `tela` (`DESIGN-
 - Architecture-specific sources needing `sm_120a` live in `*_120a.cu` isolated object libraries.
 - Every kernel has an FP64/FP32 CPU oracle test + bit-lock hash per `seppia::Precision`.
 
-## 7. Comments
-- Prefix `[Agent]`; one plain-English comment above a tricky part saying why and how.
-- No narration of obvious lines, no parameter essays, no rotting benchmark numbers or lab IDs.
+## 7. Comments & Coding Style
+- Follow [docs/CODING_STYLE.md](docs/CODING_STYLE.md) (`TIGER_STYLE` bounds/units/assertions, zero-stutter `namespace = noun` + 1–2 word verb naming, `k_...` constants, RAII GPU resources).
+- Delete every comment that restates C++ or drifts from code. Keep ONLY three verified categories (1–3 lines): (1) mandatory hardware/PTX/compiler invariants, (2) non-obvious math or model contracts, and (3) `// perf-lint-ok: <reason>` guards. No `[Agent]` prefix boilerplate, no benchmark numbers, and no lab IDs.
 
 ## 8. Tests & before merge
 - Split `core_host` (100% CUDA-free) from `core_cuda` so CPU tests compile and pass without a GPU.
