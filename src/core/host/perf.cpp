@@ -1,4 +1,3 @@
-// [Agent] Structured [seppia:perf] telemetry output for every generation request (ported 1:1 from tela).
 #include "core/host/perf.h"
 
 #include <cstdio>
@@ -11,16 +10,6 @@ std::string format_gate(const Gate& g) {
     if (!g.seen) return "N/A";
     if (!g.off) return "ON";
     return std::string("OFF(") + (g.reason ? g.reason : "unknown") + ")";
-}
-
-const char* reuse_name(ReuseMode m) noexcept {
-    switch (m) {
-        case ReuseMode::none: return "none";
-        case ReuseMode::extend: return "extend";
-        case ReuseMode::checkpoint: return "checkpoint";
-        case ReuseMode::parked: return "parked";
-    }
-    return "unknown";
 }
 
 void write_stderr(std::string_view line) {
@@ -37,34 +26,38 @@ State& state() {
 }
 
 void State::reset() {
-    decode_graph = spec_graph = l2_hints = prefill_gemm_pin = sliding_l2_split = {};
+    decode_graph = spec_graph = l2_hints = prefill_gemm_pin = sliding_l2_split = moe_mma = {};
     std::lock_guard<std::mutex> lk(notes_mu);
     notes.clear();
 }
 
 void State::note(const char* tag, const char* reason) {
     std::lock_guard<std::mutex> lk(notes_mu);
-    auto& entry = notes[tag];
+    auto& entry = notes[tag ? tag : "unknown"];
     ++entry.first;
-    if (!entry.second) entry.second = reason;
+    if (entry.second.empty() && reason && *reason) entry.second = reason;
 }
 
-void State::emit(KvFormat kv_fmt, const GenerateStats& stats) const {
-    const double accept = stats.spec_rounds > 0
-                              ? static_cast<double>(stats.spec_accepted) / static_cast<double>(stats.spec_rounds)
+void State::emit(const Summary& s) const {
+    const double accept = s.spec_rounds > 0
+                              ? static_cast<double>(s.spec_accepted_tokens) / static_cast<double>(s.spec_rounds)
                               : 0.0;
-    const double total_s = stats.prefill_seconds + stats.decode_seconds;
+    const double total_s = s.prefill_s + s.decode_s;
+    const char* kv_ptr = s.kv_format.empty() ? "" : s.kv_format.data();
+    const char* reuse_ptr = s.reuse_mode.empty() ? "" : s.reuse_mode.data();
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
         "[seppia:perf] decode_graph=%s spec_graph=%s l2_hints=%s prefill_gemm_pin=%s sliding_l2_split=%s "
-        "kv_format=%.*s reuse=%s reused=%d prefilled=%d generated=%d accept=%.2f/rnd "
+        "moe_mma=%s kv_format=%.*s reuse=%.*s reused=%d prefilled=%d generated=%d accept=%.2f/rnd "
         "prefill=%.3fs decode=%.3fs ttft=%.3fs total=%.3fs",
         format_gate(decode_graph).c_str(), format_gate(spec_graph).c_str(), format_gate(l2_hints).c_str(),
         format_gate(prefill_gemm_pin).c_str(), format_gate(sliding_l2_split).c_str(),
-        static_cast<int>(kv_format_name(kv_fmt).size()), kv_format_name(kv_fmt).data(),
-        reuse_name(stats.reuse), stats.reused_tokens, stats.prompt_tokens - stats.reused_tokens,
-        stats.generated_tokens, accept, stats.prefill_seconds, stats.decode_seconds, stats.ttft_seconds, total_s);
+        format_gate(moe_mma).c_str(),
+        static_cast<int>(s.kv_format.size()), kv_ptr,
+        static_cast<int>(s.reuse_mode.size()), reuse_ptr,
+        s.reused_tokens, s.prompt_tokens - s.reused_tokens,
+        s.generated_tokens, accept, s.prefill_s, s.decode_s, s.ttft_s, total_s);
     write_stderr(buf);
 
     std::string warns;
@@ -78,6 +71,7 @@ void State::emit(KvFormat kv_fmt, const GenerateStats& stats) const {
         {"l2_hints", &l2_hints},
         {"prefill_gemm_pin", &prefill_gemm_pin},
         {"sliding_l2_split", &sliding_l2_split},
+        {"moe_mma", &moe_mma},
     };
     for (const auto& [name, g] : gates) {
         if (g->warn_off) {
@@ -87,8 +81,8 @@ void State::emit(KvFormat kv_fmt, const GenerateStats& stats) const {
     {
         std::lock_guard<std::mutex> lk(notes_mu);
         for (const auto& [tag, info] : notes) {
-            add_warn(std::string(tag) + "(x" + std::to_string(info.first) + ": " +
-                     (info.second ? info.second : "fallback") + ")");
+            add_warn(tag + "(x" + std::to_string(info.first) + ": " +
+                     (info.second.empty() ? std::string("fallback") : info.second) + ")");
         }
     }
     if (!warns.empty()) write_stderr("[seppia:perf:warn] " + warns);

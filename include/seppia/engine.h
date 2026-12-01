@@ -1,17 +1,15 @@
 #pragma once
 
-// [Agent] Public engine boundary used by src/cli/, src/serve/, and tests.
-// EngineOptions composes every seam's settings with ZERO duplicated fields or defaults:
-// profile-owned knobs live in ProfileOverrides; non-profile seam knobs live in their seam structs.
-
-#include "seppia/activation_edit.h"
-#include "seppia/drafter.h"
-#include "seppia/gpu_profile.h"
-#include "seppia/kv_format.h"
-#include "seppia/kv_tier.h"
+#include "seppia/draft.h"
+#include "seppia/edit.h"
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "seppia/tier.h"
 #include "seppia/types.h"
-#include "seppia/weight_format.h"
+#include "seppia/weights_policy.h"
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -21,22 +19,32 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace seppia {
 
+// Portable lock-free cancellation handle checked between prefill chunks and decode steps.
+struct CancelToken {
+    const std::atomic<bool>* flag = nullptr;
+
+    bool is_requested() const noexcept {
+        return flag != nullptr && flag->load(std::memory_order_relaxed);
+    }
+};
+
 struct Sampling {
     float temperature = 1.0f;
     float top_p = 1.0f;
-    std::optional<int> top_k;          // nullopt = disabled
+    std::optional<int> top_k;
     std::optional<uint64_t> seed;
-    std::span<const int32_t> forced;   // teacher-forced benchmark replay tokens
+    std::span<const int32_t> forced;
 };
 
 struct PromptImage {
-    int pos = 0;
-    int height = 0;
-    int width = 0;
+    int token_pos = 0;
+    int height_px = 0;
+    int width_px = 0;
     std::shared_ptr<const std::vector<uint8_t>> rgb;
 };
 
@@ -52,73 +60,103 @@ enum class ReuseMode : uint8_t {
     parked,
 };
 
+inline constexpr auto k_reuse_names = std::to_array<std::pair<std::string_view, ReuseMode>>({
+    {"none", ReuseMode::none},
+    {"extend", ReuseMode::extend},
+    {"checkpoint", ReuseMode::checkpoint},
+    {"parked", ReuseMode::parked},
+});
+
+constexpr std::string_view name_of(ReuseMode m) noexcept { return lookup_name(k_reuse_names, m); }
+
+enum class FinishReason : uint8_t {
+    stop,
+    length,
+    ctx_limit,
+    cancelled,
+};
+
+inline constexpr auto k_finish_names = std::to_array<std::pair<std::string_view, FinishReason>>({
+    {"stop", FinishReason::stop},
+    {"length", FinishReason::length},
+    {"ctx_limit", FinishReason::ctx_limit},
+    {"cancelled", FinishReason::cancelled},
+});
+
+constexpr std::string_view name_of(FinishReason r) noexcept { return lookup_name(k_finish_names, r); }
+
 struct GenerateStats {
     int prompt_tokens = 0;
     int reused_tokens = 0;
     int generated_tokens = 0;
-    double prefill_seconds = 0.0;
-    double decode_seconds = 0.0;
-    double ttft_seconds = 0.0;
+    double prefill_s = 0.0;
+    double decode_s = 0.0;
+    double ttft_s = 0.0;
     int spec_rounds = 0;
-    int spec_accepted = 0;
+    int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
+    FinishReason finish = FinishReason::stop;
 };
 
-// [Agent] Snapshot exposed by GET /v1/stats and the locked startup ochre banner.
-// Zero CUDA types so src/serve/ stays 100% CUDA-free.
 struct LiveStats {
     std::string model_id;
     std::string gpu_name;
-    int gpu_sm = 0;
-    size_t vram_used_bytes = 0;
-    size_t vram_total_bytes = 0;
-    double ready_seconds = 0.0;
-    std::string dense_summary;   // e.g. "int8", "bf16", or "mixed (0-5,18-23:int8 6-17:bf16)"
-    KvFormat kv_format = KvFormat::int8;
-    size_t kv_bytes = 0;
-    int max_ctx = 0;
-    int used_ctx = 0;
-    int prefill_chunk = 0;
-    DrafterKind drafter = DrafterKind::none;
-    float drafter_threshold = 0.0f;
+    int gpu_cc = 0;
+    int gpu_sms = 0;
+    std::size_t vram_used_bytes = 0;
+    std::size_t vram_total_bytes = 0;
+    double ready_s = 0.0;
+    std::string precision_name;
+    std::string dense_summary;
+    kv::Format kv_format = kv::Format::int8;
+    std::size_t kv_bytes = 0;
+    int max_ctx_tokens = 0;
+    int used_ctx_tokens = 0;
+    int prefill_chunk_tokens = 0;
+    draft::Kind drafter = draft::Kind::none;
+    float drafter_min_confidence = 0.0f;
+    edit::Kind edit_kind = edit::Kind::none;
     bool has_vision = false;
-    TierStats parking{};
+    tier::Stats parking{};
     GenerateStats last_request{};
 };
 
-// [Agent] Complete engine configuration with zero duplicate fields:
-//   - profile + overrides: GPU-selected defaults (dense, kv, ctx, prefill_chunk, drafter, embed_host, vision, paths)
-//   - layer_policy: optional per-layer / GPTQ overrides layered on top of profile.dense
-//   - drafter / kv_tier / edits: non-profile seam knobs owned strictly by those seams
-struct EngineOptions {
-    std::filesystem::path model_path;                   // HF safetensors dir OR standalone .gguf
-    std::optional<std::filesystem::path> mmproj_path;   // optional mmproj-*.gguf vision sidecar
-    ProfileKind profile = ProfileKind::auto_pick;
-    ProfileOverrides overrides{};
-    LayerPolicyOverrides layer_policy{};
-    DrafterSettings drafter{};
-    TierSettings kv_tier{};
-    EditSettings edits{};
+struct Options {
+    std::filesystem::path model_path;
+    std::optional<std::filesystem::path> vision_path;  // optional mmproj-*.gguf sidecar
+    int device_index = 0;
+    bool use_cuda_graphs = true;
+    gpu::Preset preset = gpu::Preset::auto_pick;
+    gpu::Overrides overrides{};
+    weights::LayerOverrides weight_overrides{};
+    draft::Settings drafter{};
+    tier::Settings tier{};
+    edit::Settings edit{};
 };
 
-// [Agent] Public runtime boundary implemented by SeppiaEngine (GPU) and FakeEngine (CPU tests).
+// Public runtime boundary implemented by LiveEngine (CUDA) and FakeEngine (CPU tests).
+// - live_stats() is safe to call concurrently with generate() (e.g. from GET /v1/stats).
+// - generate() is single-caller / non-reentrant (serialized by Scheduler).
+// - on_tokens may be empty; returning false terminates early with FinishReason::cancelled.
+// - CancelToken::flag (if non-null) must outlive generate().
+// - generate() finishes all reads of caller-owned host spans (Prompt, Sampling::forced) before
+//   returning (including on cancellation or exception).
 class Engine {
   public:
     virtual ~Engine() = default;
 
     virtual std::string_view model_id() const noexcept = 0;
-    virtual int max_ctx() const noexcept = 0;
+    virtual int max_ctx_tokens() const noexcept = 0;
     virtual bool has_vision() const noexcept = 0;
     virtual LiveStats live_stats() const = 0;
 
-    // One request at a time. Emits sampled tokens via on_tokens; stops on stop_ids,
-    // max_new_tokens, or when on_tokens returns false (cancellation).
     virtual GenerateStats generate(
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens) = 0;
+        const std::function<bool(std::span<const int32_t>)>& on_tokens,
+        CancelToken cancel = {}) = 0;
 };
 
-std::unique_ptr<Engine> open_engine(const EngineOptions& options);
+std::unique_ptr<Engine> open_engine(const Options& options);
 
 }  // namespace seppia

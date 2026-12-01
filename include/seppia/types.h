@@ -1,54 +1,69 @@
 #pragma once
 
-// [Agent] Shared leaf vocabulary for public seam headers: opaque CUDA stream handle,
-// const-correct device memory spans, and Inkling-2-Mini compile-time model constants.
-// Contains zero CUDA headers so every seam compiles cleanly on CPU-only builds.
-
+#include <array>
 #include <cstddef>
-#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 
 struct CUstream_st;
 
 namespace seppia {
 
-using StreamHandle = CUstream_st*;
+using Stream = CUstream_st*;
 
-// [Agent] Inkling-2-Mini (`inkling2_loop`) compile-time architecture constants.
-inline constexpr int kPhysicalLayers = 24;
-inline constexpr int kLoopStart = 6;
-inline constexpr int kLoopEnd = 18;
-inline constexpr int kLoopPasses = 3;
-inline constexpr int kTotalVisits = 48;
-inline constexpr int kKvFullVisits = 8;
-inline constexpr int kKvSlidingVisits = 40;
-inline constexpr int kHidden = 2304;
-inline constexpr int kQueryHeads = 24;
-inline constexpr int kKvHeads = 8;
-inline constexpr int kKvHeadDim = 128;
-inline constexpr int kInter = 1152;
-inline constexpr int kExperts = 128;
-inline constexpr int kTopK = 8;
-inline constexpr int kVocabPadded = 201024;
-inline constexpr int kVocabUnpadded = 200058;
+// Contiguous or 2D-strided device memory span.
+// stride_bytes == 0 means tightly packed (equivalent to stride_bytes == row_bytes).
+// packed_bytes() returns payload bytes copied across `rows`, ignoring inter-row stride padding.
+template <class Ptr>
+struct BasicDeviceSpan {
+    Ptr ptr = nullptr;
+    std::size_t row_bytes = 0;
+    std::size_t stride_bytes = 0;
+    std::size_t rows = 0;
 
-// [Agent] Contiguous or 2D-strided mutable device region (used for restore targets).
-struct DeviceSpan {
-    void* ptr = nullptr;
-    size_t bytes = 0;
-    size_t stride = 0;
-    size_t count = 1;
+    constexpr std::size_t effective_stride_bytes() const noexcept {
+        return stride_bytes == 0 ? row_bytes : stride_bytes;
+    }
 
-    constexpr size_t total_bytes() const noexcept { return bytes * count; }
+    constexpr std::size_t packed_bytes() const noexcept { return row_bytes * rows; }
+
+    template <class OtherPtr>
+        requires(std::is_same_v<Ptr, const void*> && std::is_same_v<OtherPtr, void*>)
+    constexpr BasicDeviceSpan(BasicDeviceSpan<OtherPtr> other) noexcept
+        : ptr(other.ptr),
+          row_bytes(other.row_bytes),
+          stride_bytes(other.stride_bytes),
+          rows(other.rows) {}
+
+    constexpr BasicDeviceSpan() noexcept = default;
+    constexpr BasicDeviceSpan(Ptr p, std::size_t rb, std::size_t sb = 0, std::size_t r = 1) noexcept
+        : ptr(p), row_bytes(rb), stride_bytes(sb), rows(r) {}
 };
 
-// [Agent] Read-only counterpart of DeviceSpan (used for park sources & checkpoint views).
-struct ConstDeviceSpan {
-    const void* ptr = nullptr;
-    size_t bytes = 0;
-    size_t stride = 0;
-    size_t count = 1;
+using DeviceSpan = BasicDeviceSpan<void*>;
+using ConstDeviceSpan = BasicDeviceSpan<const void*>;
 
-    constexpr size_t total_bytes() const noexcept { return bytes * count; }
-};
+static_assert(std::is_trivially_copyable_v<DeviceSpan>);
+static_assert(std::is_trivially_copyable_v<ConstDeviceSpan>);
+
+template <class Enum, std::size_t N>
+constexpr std::string_view lookup_name(
+    const std::array<std::pair<std::string_view, Enum>, N>& table, Enum val) noexcept {
+    for (const auto& [name, entry] : table) {
+        if (entry == val) return name;
+    }
+    return "unknown";
+}
+
+template <class Enum, std::size_t N>
+constexpr std::optional<Enum> lookup_value(
+    const std::array<std::pair<std::string_view, Enum>, N>& table, std::string_view key) noexcept {
+    for (const auto& [name, entry] : table) {
+        if (name == key) return entry;
+    }
+    return std::nullopt;
+}
 
 }  // namespace seppia

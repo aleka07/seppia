@@ -13,31 +13,30 @@ Every PR touching `src/` or `include/` must pass CPU tests, verify runtime `[sep
 ### 1. Static Perf-Lint (`scripts/perf_lint.py`)
 
 ```bash
-# Inspect all known performance debt (exits 0)
+# CI gate (default & --strict) — fails (exit 1) on ANY violation (zero baseline, zero exemptions)
+python3 scripts/perf_lint.py
+
+# Full breakdown by rule and file (exits 0)
 python3 scripts/perf_lint.py --report
-
-# Strict CI gate — fails (exit 1) on any NEW un-annotated violation
-python3 scripts/perf_lint.py --strict
-
-# Update baseline after fixing existing debt (target: 0 entries in seppia!)
-python3 scripts/perf_lint.py --update-baseline
 ```
 
-**Red flags (blocked by `--strict` unless justified with `// perf-lint: allow (<reason>)` or `// perf-lint-ok: <reason>`):**
-- `cudaDeviceSynchronize()` anywhere in `src/`.
-- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in `src/model/`, `src/kernels/`, `src/draft/`, `src/kv_tier/`, or `src/edit/`.
-- Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/prefill/gemm.cpp` or `src/kernels/draft/gemm.cpp`.
-- Uncached `std::getenv()` inside `src/model/`, `src/kernels/`, `src/draft/`, `src/kv_tier/`, `src/gpu/`, or `src/core/`.
-- Mutable static `__device__` global mailboxes in `src/kernels/` (use caller-owned Arena workspace pointers instead).
-- Unbounded `Pinned` / `cudaHostRegister` allocations without checking available host RAM.
-- Unlogged fast-path fallbacks (graph bypass, non-fused path, pageable copy) without `perf::state().note(...)`.
+**Red flags (blocked unless refactored into `core/cuda` semantic helpers; reserve `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers):**
+- `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
+- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/model/`, `src/kernels/`, `src/draft/`, `src/tier/`, `src/edit/`, or `src/engine/cuda/`.
+- Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
+- Uncached `getenv()` / `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/` and `src/engine/host/options.cpp`.
+- Mutable `__device__` global mailboxes (`static __device__`, `__device__ static`, or anonymous-namespace `__device__` arrays) in `src/kernels/` (use caller-owned Arena workspace pointers instead).
+- Unbounded `PinnedHost` / `MappedHost` / `cudaHostRegister` / `cudaHostAlloc` / `cudaMallocHost` allocations without checking `ram_available_bytes` / `ram_total_bytes` / `budget`.
+
+**Review requirement (enforced by runtime `[seppia:perf]` + code review):**
+- Never add silent fast-path fallbacks (graph bypass, non-fused path, pageable copy) without `perf::state().note(...)`.
 
 ### 2. Runtime Fast-Path Telemetry (`[seppia:perf]`)
 
 Printed automatically to `stderr` at the end of every generation request:
 
 ```text
-[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s
+[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s
 ```
 
 **Red flags to investigate immediately:**

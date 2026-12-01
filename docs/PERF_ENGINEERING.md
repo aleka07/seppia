@@ -13,14 +13,14 @@
 Every generation request writes one structured summary line to `stderr`:
 
 ```text
-[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.2/tok prefill=0.04s decode=0.88s ttft=0.05s total=0.92s
+[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s
 ```
 
 ### Fields
 
 | Field | Meaning |
 |---|---|
-| `decode_graph`, `spec_graph`, `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
+| `decode_graph`, `spec_graph`, `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
 | `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`). |
 | `reuse`, `reused`, `prefilled` | Prefix cache hit mode (`extend`, `checkpoint`, `parked`, `none`) and token counts. |
 | `generated`, `accept` | Output tokens and average accepted tokens per speculative round. |
@@ -46,39 +46,30 @@ When `<nvtx3/nvToolsExt.h>` is present at build time (standard CUDA Toolkit, hea
 
 ## 2. Static Perf-Lint (`scripts/perf_lint.py`)
 
-Stdlib-only Python static analyzer scanning `src/` and `include/` in < 0.2 s.
+Stdlib-only Python static analyzer scanning `src/` and `include/` in < 0.2 s with **zero baseline file and zero file-level exemptions** (ported 1:1 from `tela` PR #6).
 
 ```bash
-# List all findings with file:line (exits 0)
+# CI gate (default & --strict): fail (exit 1) on ANY violation
+python3 scripts/perf_lint.py
+
+# Full breakdown by rule & file (exits 0)
 python3 scripts/perf_lint.py --report
-
-# CI gate: fail (exit 1) on any NEW un-baselined, un-annotated violation
-python3 scripts/perf_lint.py --strict
-
-# Refresh baseline after fixing debt (target: 0 entries in seppia!)
-python3 scripts/perf_lint.py --update-baseline
 ```
 
 ### Rules Checked
 
-- `device-sync`: `cudaDeviceSynchronize()` anywhere in `src/`.
-- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in runtime hot-path files (`src/model/`, `src/kernels/`, `src/draft/`, `src/kv_tier/`, `src/edit/`).
-- `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside cached GEMM plan modules.
-- `hot-getenv`: uncached `std::getenv()` below `src/cli/` and `src/engine/options.cpp`.
-- `static-device-mailbox`: mutable static `__device__` global arrays in `src/kernels/` (must come from caller-owned Arena workspace).
-- `unbounded-pin`: `Pinned` / `cudaHostRegister` without checking host memory budget.
-- `silent-fallback`: unlogged fast-path bypasses without nearby `perf::state()`.
+- `device-sync`: `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
+- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/model/`, `src/kernels/`, `src/draft/`, `src/tier/`, `src/edit/`, `src/engine/cuda/`).
+- `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
+- `hot-getenv`: uncached `getenv()` / `std::getenv()` anywhere outside `src/cli/` and `src/engine/host/options.cpp`.
+- `static-device-mailbox`: mutable `__device__` global arrays in `src/kernels/` (must come from caller-owned Arena workspace).
+- `unbounded-pin`: `PinnedHost` / `MappedHost` / `cudaHostRegister` / `cudaHostAlloc` / `cudaMallocHost` without checking host memory budget (`ram_available_bytes` / `ram_total_bytes` / `budget`).
 
-### Annotating Justified Exceptions
+### Zero-Pragma Cold-Path Helpers
 
-If a flagged line is genuinely required (for example, a one-time init sync or intentional transient vision workspace release), place a reason on the same line or the line directly above it:
+Do not annotate routine cold-path syncs or pinned allocations with inline `// perf-lint-ok:` pragmas. Use `src/core/cuda/` semantic helpers (`cuda::sync_download`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`, `cuda::try_pin`). Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (`core/cuda/heap.cpp` VMM teardown and `cli/bench.cpp` timing fence).
 
-```cpp
-CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint: allow (final host download before return)
-// or: // perf-lint-ok: transient vision scratch released between requests to save 850 MiB VRAM
-```
-
-GitHub Actions runs `python3 scripts/perf_lint.py --strict` automatically on every PR touching `src/` or `include/` via `.github/workflows/perf-lint.yml`.
+GitHub Actions runs `python3 scripts/perf_lint.py` automatically on every PR touching `src/` or `include/` via `.github/workflows/perf-lint.yml`.
 
 ---
 

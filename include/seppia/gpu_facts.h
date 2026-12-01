@@ -1,0 +1,71 @@
+#pragma once
+
+// Kernel-safe hardware facts and kernel-path enums (zero <filesystem>, <string>, <vector>, or <memory>
+// so every .cu TU stays fast). Host-only profile selection lives in include/seppia/gpu.h.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+namespace seppia::gpu {
+
+// Trivially copyable device facts collected once at startup by gpu::read() (declared in gpu.h).
+// - has_clusters: true only when multi-CTA clusters (size >= 2) are runtime-verified (false on sm_86, sm_89, and consumer sm_120).
+// - has_graph_conditionals: true for SWITCH nodes only when CUDART, runtime, and driver are all >= 12080 (CUDA 12.8).
+// - has_block_scaled_mma: true only when exact cc() == 120 (sm_120a SASS) AND SEPPIA_HAS_SM120A was compiled in.
+struct Facts {
+    std::array<char, 128> name{};
+    int cc_major = 0;
+    int cc_minor = 0;
+    int sms = 0;
+    int smem_per_sm_bytes = 0;
+    int smem_block_bytes = 0;
+    int smem_block_optin_bytes = 0;
+    int sm_clock_khz = 0;
+    int cuda_runtime_version = 0;
+    int cuda_driver_version = 0;
+    std::size_t l2_bytes = 0;
+    std::size_t vram_bytes = 0;
+    std::size_t mem_bw_gbps = 0;
+    bool has_fp8 = false;
+    bool has_clusters = false;
+    bool has_pdl = false;
+    bool has_l2_evict_first = false;
+    bool has_coop_launch = false;
+    bool has_graph_conditionals = false;
+    bool has_block_scaled_mma = false;
+
+    constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }
+};
+
+// Hardware-feature-named kernel paths (never GPU marketing names or hardcoded algo IDs).
+enum class AttnPath : uint8_t { atomic_reduce, cluster_reduce };
+enum class DenseM1Path : uint8_t { cuda_core, tensor_core };
+enum class MoeDownPath : uint8_t { fused_persistent, split_k };
+enum class MoeMmaPath : uint8_t { bf16_dequant, block_scaled_120a };
+enum class PrefillGemmPath : uint8_t { heuristic, pinned_algo };
+enum class SlidingPrefillPath : uint8_t { whole_chunk, split_1024_l2 };
+enum class GatesRouterPath : uint8_t { coop_grid, non_coop, cluster_reduce };
+enum class L2HintMode : uint8_t { off, evict_first };
+enum class PdlMode : uint8_t { off, on };
+
+struct Paths {
+    AttnPath attn = AttnPath::atomic_reduce;
+    DenseM1Path dense_m1 = DenseM1Path::cuda_core;
+    MoeDownPath moe_down_nvfp4 = MoeDownPath::split_k;
+    MoeDownPath moe_down_mxfp8 = MoeDownPath::fused_persistent;
+    MoeMmaPath moe_mma = MoeMmaPath::bf16_dequant;
+    PrefillGemmPath prefill_gemm = PrefillGemmPath::heuristic;
+    SlidingPrefillPath sliding_prefill = SlidingPrefillPath::whole_chunk;
+    GatesRouterPath gates_router = GatesRouterPath::non_coop;
+    L2HintMode l2_hints = L2HintMode::off;
+    PdlMode pdl = PdlMode::off;
+
+    constexpr bool operator==(const Paths&) const noexcept = default;
+};
+
+static_assert(std::is_trivially_copyable_v<Facts>);
+static_assert(std::is_trivially_copyable_v<Paths>);
+
+}  // namespace seppia::gpu

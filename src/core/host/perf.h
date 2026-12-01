@@ -1,12 +1,10 @@
 #pragma once
 
-// [Agent] Zero-overhead per-request fast-path telemetry ([seppia:perf]) and optional NVTX3
-// stage ranges, ported 1:1 from tela (src/core/perf.h). 100% CUDA-free (lives in core/host).
-
-#include "seppia/engine.h"
+// Model- and seam-agnostic fast-path telemetry & NVTX3 RAII range (zero includes from include/seppia/).
 
 #include <cstddef>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -14,7 +12,6 @@
 #if defined(__has_include)
 #if __has_include(<nvtx3/nvToolsExt.h>)
 #define SEPPIA_HAS_NVTX 1
-#define NVTX_AS_SYSTEM_HEADER
 #include <nvtx3/nvToolsExt.h>
 #endif
 #endif
@@ -27,6 +24,7 @@ struct Gate {
     bool warn_off = false;
     const char* reason = nullptr;
 
+    // off_reason must have static storage duration (string literal).
     void hit(bool active, const char* off_reason = nullptr, bool is_warn = true) noexcept {
         seen = true;
         if (!active && (!off || (is_warn && !warn_off))) {
@@ -37,18 +35,32 @@ struct Gate {
     }
 };
 
+struct Summary {
+    std::string_view kv_format = "unknown";
+    std::string_view reuse_mode = "none";
+    int prompt_tokens = 0;
+    int reused_tokens = 0;
+    int generated_tokens = 0;
+    int spec_rounds = 0;
+    int spec_accepted_tokens = 0;
+    double prefill_s = 0.0;
+    double decode_s = 0.0;
+    double ttft_s = 0.0;
+};
+
 struct State {
     Gate decode_graph;
     Gate spec_graph;
     Gate l2_hints;
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
+    Gate moe_mma;
     mutable std::mutex notes_mu;
-    std::unordered_map<std::string_view, std::pair<std::size_t, const char*>> notes;
+    std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
 
     void reset();
-    void note(const char* tag, const char* reason);  // fallback-only audit note (zero cost on fast path)
-    void emit(KvFormat kv_fmt, const GenerateStats& stats) const;
+    void note(const char* tag, const char* reason);
+    void emit(const Summary& summary) const;
 };
 
 State& state();
