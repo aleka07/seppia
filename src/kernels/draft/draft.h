@@ -1,0 +1,254 @@
+#pragma once
+
+#include "seppia/arch.h"
+#include "seppia/gpu_facts.h"
+#include "seppia/types.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+namespace seppia::kernels::draft {
+
+inline constexpr int k_hidden = arch::k_hidden;
+inline constexpr int k_q_heads = arch::k_q_heads;
+inline constexpr int k_kv_heads = arch::k_kv_heads;
+inline constexpr int k_head_dim = arch::k_head_dim;
+inline constexpr int k_q_dim = k_q_heads * k_head_dim;
+inline constexpr int k_kv_dim = k_kv_heads * k_head_dim;
+inline constexpr int k_qkv_rows = k_q_dim + 2 * k_kv_dim;
+inline constexpr int k_block_tokens = 8;
+inline constexpr int k_gamma = k_block_tokens - 1;
+inline constexpr int k_rank = 256;
+inline constexpr int k_rnn_in = 2 * k_rank + 2 * k_hidden;
+inline constexpr int k_rnn_out = 3 * k_rank;
+inline constexpr int k_window = 1024;
+inline constexpr int k_candidates = 1024;
+inline constexpr int k_layers = 3;
+inline constexpr int k_attn_tile = 16;
+inline constexpr int k_attn_max_chunks = 128;
+inline constexpr int k_attn_min_tiles = 2;
+inline constexpr int k_topk_slices = 32;
+inline constexpr int k_residual_span = 256 * 4;
+inline constexpr float k_rope_theta = 1e6f;
+inline constexpr float k_eps = 1e-6f;
+
+inline constexpr std::size_t k_topk_row_ws_bytes =
+    (256 + 256 + 2 * k_topk_slices) * sizeof(uint32_t) +
+    std::size_t{2} * k_topk_slices * k_candidates * (sizeof(float) + sizeof(int32_t));
+
+struct WorkspaceBytes {
+    std::size_t scratch_bytes = 0;
+    std::size_t counter_bytes = 0;
+};
+
+struct Workspace {
+    float* attn_scratch = nullptr;
+    float* accept_scratch = nullptr;
+    void* topk_state = nullptr;
+    void* blas_scratch = nullptr;
+    std::size_t blas_scratch_bytes = 0;
+};
+
+struct Params {
+    int32_t anchor = 0;
+    int32_t pos = 0;
+    float temperature = 0.0f;
+    int32_t start = 0;
+    uint64_t seed = 0;
+    uint64_t draws = 0;
+    int32_t commit_rows = 0;
+    int32_t round_start = 0;
+    const uint16_t* commit_taps_bf16 = nullptr;
+};
+
+struct RoundInputs {
+    const uint16_t* taps_bf16[3] = {};
+    int widths[3] = {};
+    int num_widths = 0;
+    const int32_t* width_dev = nullptr;
+    const int32_t* accepted_dev = nullptr;
+    const int32_t* next_greedy_dev = nullptr;
+    const int32_t* next_sampled_dev = nullptr;
+};
+
+struct CtxLayers {
+    const uint16_t* ctx_norm_bf16[k_layers] = {};
+    const uint16_t* k_norm_ctx_bf16[k_layers] = {};
+    void* k_cache[k_layers] = {};
+    void* v_cache[k_layers] = {};
+    bool is_fp8[k_layers] = {};
+    int32_t* ctx_pos[k_layers] = {};
+    int ring_slots[k_layers] = {};
+};
+
+struct AcceptResult {
+    int32_t accepted = 0;
+    int32_t next = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<WorkspaceBytes>);
+static_assert(std::is_trivially_copyable_v<Workspace>);
+static_assert(std::is_trivially_copyable_v<Params>);
+static_assert(std::is_trivially_copyable_v<RoundInputs>);
+static_assert(std::is_trivially_copyable_v<CtxLayers>);
+static_assert(std::is_trivially_copyable_v<AcceptResult>);
+
+constexpr int attention_tiles_per_chunk(int num_keys) noexcept {
+    if (num_keys <= 0) return k_attn_min_tiles;
+    const int denom = k_attn_tile * k_attn_max_chunks;
+    const int needed = (num_keys + denom - 1) / denom;
+    return needed > k_attn_min_tiles ? needed : k_attn_min_tiles;
+}
+
+constexpr int attention_chunks(int num_keys) noexcept {
+    if (num_keys <= 0) return 0;
+    const int chunk_keys = k_attn_tile * attention_tiles_per_chunk(num_keys);
+    return (num_keys + chunk_keys - 1) / chunk_keys;
+}
+
+constexpr std::size_t attention_workspace_floats(int num_keys) noexcept {
+    const int queries_per_kv = (k_q_heads / k_kv_heads) * k_block_tokens;
+    return static_cast<std::size_t>(attention_chunks(num_keys)) * k_kv_heads * queries_per_kv *
+           (k_head_dim + 2);
+}
+
+constexpr std::size_t attention_workspace_bytes(int num_keys) noexcept {
+    return attention_workspace_floats(num_keys) * sizeof(float);
+}
+
+constexpr std::size_t topk_workspace_bytes(int rows) noexcept {
+    return rows > 0 ? static_cast<std::size_t>(rows) * k_topk_row_ws_bytes : 0;
+}
+
+constexpr std::size_t sampled_accept_workspace_floats(int vocab_elems) noexcept {
+    return vocab_elems > 0
+               ? static_cast<std::size_t>((vocab_elems + k_residual_span - 1) / k_residual_span)
+               : 0;
+}
+
+constexpr std::size_t sampled_accept_workspace_bytes(int vocab_elems) noexcept {
+    return sampled_accept_workspace_floats(vocab_elems) * sizeof(float);
+}
+
+constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
+                                         int max_nkeys, int vocab_elems,
+                                         int topk_rows = k_gamma) noexcept {
+    (void)facts;
+    (void)paths;
+    auto align256 = [](std::size_t n) constexpr noexcept -> std::size_t {
+        return n == 0 ? 0 : ((n + 255) / 256) * 256;
+    };
+    const int nkeys = max_nkeys > (k_window + k_block_tokens) ? max_nkeys : (k_window + k_block_tokens);
+    return WorkspaceBytes{
+        .scratch_bytes = align256(attention_workspace_bytes(nkeys)) +
+                         align256(sampled_accept_workspace_bytes(vocab_elems)),
+        .counter_bytes = align256(topk_workspace_bytes(topk_rows)),
+    };
+}
+
+inline Workspace bind_workspace(void* scratch_ptr, void* counter_ptr, int max_nkeys,
+                                void* blas_scratch = nullptr,
+                                std::size_t blas_scratch_bytes = 0) noexcept {
+    const int nkeys = max_nkeys > (k_window + k_block_tokens) ? max_nkeys : (k_window + k_block_tokens);
+    const std::size_t attn_bytes = ((attention_workspace_bytes(nkeys) + 255) / 256) * 256;
+    auto* base = static_cast<std::byte*>(scratch_ptr);
+    return Workspace{
+        .attn_scratch = reinterpret_cast<float*>(base),
+        .accept_scratch = base != nullptr ? reinterpret_cast<float*>(base + attn_bytes) : nullptr,
+        .topk_state = counter_ptr,
+        .blas_scratch = blas_scratch,
+        .blas_scratch_bytes = blas_scratch_bytes,
+    };
+}
+
+void set_inputs(Params* p, int32_t anchor, int32_t pos, float temperature, Stream stream);
+void set_commit_start(Params* p, int32_t start, Stream stream);
+void set_seed(Params* p, uint64_t seed, Stream stream);
+void set_commit(Params* p, const uint16_t* taps_bf16, int rows, int32_t start, Stream stream);
+
+void mix_rmsnorm(const uint16_t* taps_bf16, int rows, const uint16_t* alpha_bf16,
+                 const uint16_t* weight_bf16, uint16_t* out_bf16, Stream stream,
+                 bool enable_pdl = false);
+
+void ctx_kv_store(const uint16_t* kv_bf16, int rows, const Params* p, int row0, int keep_from,
+                  const uint16_t* k_norm_bf16, void* k_cache, void* v_cache, bool is_fp8,
+                  int ring_slots, int32_t* ctx_pos, Stream stream, bool enable_pdl = false);
+
+void commit_mix(const Params* p, const uint16_t* alpha_bf16, const CtxLayers& layers,
+                const uint16_t* f_norm_bf16, uint16_t* xin_bf16, uint16_t* f_rnn_bf16,
+                Stream stream, bool enable_pdl = false);
+
+void commit_store(const float* kv_f32, const Params* p, const CtxLayers& layers, Stream stream,
+                  bool enable_pdl = false);
+
+void embed_block(const uint16_t* embed_bf16, const float* embed_norm_f32,
+                 const uint16_t* mask_embed_bf16, const uint16_t* in_norm_bf16, const Params* p,
+                 uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks, Stream stream,
+                 bool enable_pdl = false);
+
+void round_begin(Params* p, const RoundInputs& in, const uint16_t* alpha_bf16,
+                 const CtxLayers& layers, const uint16_t* f_norm_bf16, const uint16_t* embed_bf16,
+                 const float* embed_norm_f32, const uint16_t* mask_embed_bf16,
+                 const uint16_t* in_norm_bf16, uint16_t* xin_bf16, uint16_t* f_rnn_bf16,
+                 uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks, Stream stream,
+                 bool enable_pdl = false);
+
+void qkv_rope(const float* qkv_f32, const uint16_t* q_norm_bf16, const uint16_t* k_norm_bf16,
+              const Params* p, uint16_t* q_out_bf16, void* k_cache, void* v_cache, bool is_fp8,
+              bool is_local, int ctx_slots, Stream stream, bool enable_pdl = false);
+
+void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_cache, int num_keys,
+                     const int32_t* ctx_pos, bool is_fp8, const Params* p, float* attn_scratch,
+                     uint16_t* out_bf16, Stream stream, bool enable_pdl = false);
+
+void add_rmsnorm(uint16_t* res_bf16, const float* delta_f32, const uint16_t* weight_bf16,
+                 uint16_t* xn_bf16, int rows, Stream stream, bool enable_pdl = false);
+
+void silu_mul(const float* gu_f32, int rows, int inter_cols, uint16_t* out_bf16, Stream stream,
+              bool enable_pdl = false);
+
+void fill_f32(float* dst, std::size_t elems, float value, Stream stream);
+
+void bf16_gemm(const uint16_t* a_bf16, int rows, const uint16_t* w_bf16, int out_cols, int in_cols,
+               uint16_t* c_bf16, void* blas_workspace, std::size_t blas_workspace_bytes,
+               Stream stream);
+
+void topk_candidates(const float* base_f32, int rows, int cols, const int32_t* row_to_token,
+                     float* cand_val, int32_t* cand_idx, int32_t* cand_row, void* topk_state,
+                     Stream stream, bool enable_pdl = false);
+
+void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16_t* f_rnn_bf16,
+                float* part_f32, Stream stream, bool enable_pdl = false);
+
+void markov_step(int step, const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
+                 const uint16_t* w1_rows_bf16, const uint16_t* w1_anchor_bf16,
+                 const float* part_f32, const uint64_t* picks, const int32_t* cand_row,
+                 const Params* p, uint16_t* state_bf16, uint16_t* latent_bf16, Stream stream,
+                 bool enable_pdl = false);
+
+void markov_logits(int step, const void* fold_w, const float* fold_scales,
+                   const uint16_t* fold_b_bf16, const float* cand_val, const int32_t* cand_idx,
+                   const uint16_t* latent_bf16, const Params* p, float* cand_logits,
+                   uint64_t* picks, Stream stream, bool enable_pdl = false);
+
+void markov_finish(const int32_t* cand_idx, const float* cand_logits, const uint64_t* picks,
+                   int32_t* prev_cand, float* draft_logits, int logits_stride_elems,
+                   int32_t* tokens, float* confidences, float* qstats, Params* p, Stream stream,
+                   bool enable_pdl = false);
+
+void fold_head(const void* unembed, const float* unembed_scales, int rows,
+               const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,
+               uint16_t* fold_b_bf16, Stream stream);
+
+void greedy_accept(const int32_t* target_tokens, const int32_t* draft_tokens, int num_drafts,
+                   AcceptResult* out, Stream stream);
+
+void sampled_accept(const float* target_probs, const float* draft_logits, int vocab_elems,
+                    int logits_stride_elems, const int32_t* draft_tokens, int num_drafts,
+                    float temperature, const float* qstats, const float* uniforms,
+                    float* accept_scratch, float* residual_out, AcceptResult* out, Stream stream,
+                    bool enable_pdl = false);
+
+}  // namespace seppia::kernels::draft

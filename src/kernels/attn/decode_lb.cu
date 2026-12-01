@@ -1,0 +1,620 @@
+#include "kernels/attn/kv_codec.cuh"
+
+#include <algorithm>
+#include <cstdint>
+
+namespace seppia::kernels::attn::detail {
+namespace {
+
+struct LbParams {
+    const float* proj;
+    int64_t cap;
+    const float* q_scale;
+    const float* r_scale;
+    const float* rel_proj;
+    const float* k_conv;
+    const float* v_conv;
+    float* conv_k;
+    float* conv_v;
+    char* k_cache;
+    char* v_cache;
+    char* aux_cache;
+    const int64_t* pos;
+    uint32_t* counters;
+    float* part;
+    __nv_bfloat16* out;
+    uint32_t zero_opaque;
+};
+
+template <int M, class Codec>
+struct LbSmem {
+    static constexpr int k_rows = k_gqa * M;
+    static constexpr int k_nrp = ((k_rows + 7) / 8) * 8;
+    static constexpr int k_ntn = k_nrp / 8;
+
+    static constexpr int k_q = 0;
+    static constexpr int k_qs = k_q + 4 * M * k_gqa * k_d;
+    static constexpr int k_rel = k_qs + 4 * k_gqa * k_d;
+    static constexpr int k_rs = k_rel + 4 * M * k_gqa * k_rel_dim;
+    static constexpr int k_st = k_rs + 4 * k_gqa * k_rel_dim;
+    static constexpr int k_x = k_st + 4 * 3 * 2 * k_d;
+    static constexpr int k_w = k_x + 4 * M * 2 * k_d;
+    static constexpr int k_dyn = k_w + 4 * 2 * 4 * k_d;
+    static constexpr int k_nkf = k_dyn + 4 * M * 2 * 4;
+    static constexpr int k_stage_end = k_nkf + 4 * 2 * M * k_d;
+
+    static constexpr int k_red = 0;
+    static constexpr int k_red_end = 4 * 4 * k_nrp * k_d;
+    static constexpr int k_u_end = ((k_stage_end > k_red_end ? k_stage_end : k_red_end) + 15) & ~15;
+
+    static constexpr int k_qh = k_u_end;
+    static constexpr int k_qhs = k_d + 8;
+    static constexpr int k_reld = k_qh + 2 * k_nrp * k_qhs;
+    static constexpr int k_qsum = k_reld + 4 * k_nrp * k_rel_dim;
+    static constexpr int k_sink = k_qsum + 4 * k_nrp;
+    static constexpr int k_ml = ((k_sink + 4 * k_rows) + 15) & ~15;
+    static constexpr int k_nst = k_ml + 8 * k_nw * k_nrp;
+    static constexpr int k_kimg = k_nst + 4 * 3 * 2 * k_d;
+    static constexpr int k_vimg = k_kimg + static_cast<int>(Codec::k_key_block_bytes);
+    static constexpr int k_pw = k_vimg + static_cast<int>(Codec::k_val_block_bytes);
+    static constexpr int k_pws = 24;
+    static constexpr int k_end = k_pw + 2 * k_nw * k_nrp * k_pws;
+    static constexpr std::size_t k_bytes = static_cast<std::size_t>(k_end);
+};
+
+template <int M, class Codec>
+constexpr int lb_min_blocks() {
+    return (M > 2 || sizeof(typename Codec::BlockRegs) > 100) ? 1 : 2;
+}
+
+template <int M, class Codec, l2::Evict Evict>
+__global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_kernel(const LbParams p) {
+    using L = LbSmem<M, Codec>;
+    using Regs = typename Codec::BlockRegs;
+    constexpr int k_rows = L::k_rows;
+    constexpr int k_nrp = L::k_nrp;
+    constexpr int k_ntn = L::k_ntn;
+
+    extern __shared__ __align__(16) char smc[];
+    auto f32 = [&](int off) { return reinterpret_cast<float*>(smc + off); };
+
+    const int g = blockIdx.y;
+    const int rank = blockIdx.x;
+    const int cs = gridDim.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int t4 = lane & 3;
+    const bool owner = (rank == 0);
+    const uint64_t pol = l2::policy<Evict>();
+
+    for (int i = tid; i < k_gqa * k_d / 4; i += k_nt) {
+        cp_ca16(f32(L::k_qs) + 4 * i, p.q_scale + g * k_gqa * k_d + 4 * i);
+    }
+    for (int i = tid; i < k_gqa * k_rel_dim / 4; i += k_nt) {
+        cp_ca16(f32(L::k_rs) + 4 * i, p.r_scale + g * k_gqa * k_rel_dim + 4 * i);
+    }
+    if (owner) {
+        for (int i = tid; i < 2 * k_d; i += k_nt) {
+            const int kv = i / k_d;
+            const int q = i % k_d;
+            cp_ca16(f32(L::k_w) + 4 * i,
+                    (kv ? p.v_conv : p.k_conv) + (q / (k_d / 4)) * k_conv_c + g * k_d + 4 * (q % (k_d / 4)));
+        }
+    }
+
+    const int p0 = static_cast<int>(pdl_load_dep_i64(p.pos));
+    if (p0 + M > p.cap) return;
+
+    pdl_wait_fenced(p.zero_opaque);
+
+    for (int i = tid; i < M * k_gqa * k_d / 4; i += k_nt) {
+        cp_ca16(f32(L::k_q) + 4 * i,
+                p.proj + static_cast<std::size_t>(i / (k_gqa * k_d / 4)) * k_proj_cols_full +
+                    g * k_gqa * k_d + 4 * (i % (k_gqa * k_d / 4)));
+    }
+    for (int i = tid; i < M * k_gqa * k_rel_dim / 4; i += k_nt) {
+        cp_ca16(f32(L::k_rel) + 4 * i,
+                p.proj + static_cast<std::size_t>(i / (k_gqa * k_rel_dim / 4)) * k_proj_cols_full +
+                    k_off_rel + g * k_gqa * k_rel_dim + 4 * (i % (k_gqa * k_rel_dim / 4)));
+    }
+    for (int i = tid; i < k_rows; i += k_nt) {
+        cp_ca4(f32(L::k_sink) + i,
+               p.proj + static_cast<std::size_t>(i / k_gqa) * k_proj_cols_full + k_off_sink +
+                   g * k_gqa + (i % k_gqa));
+    }
+    if (owner) {
+        for (int i = tid; i < 3 * 2 * k_d / 4; i += k_nt) {
+            const int j = i / (2 * k_d / 4);
+            const int kv = (i / (k_d / 4)) % 2;
+            const int q = i % (k_d / 4);
+            cp_ca16(f32(L::k_st) + 4 * i, (kv ? p.conv_v : p.conv_k) + j * k_conv_c + g * k_d + 4 * q);
+        }
+        for (int i = tid; i < M * 2 * k_d / 4; i += k_nt) {
+            const int m = i / (2 * k_d / 4);
+            const int kv = (i / (k_d / 4)) % 2;
+            const int q = i % (k_d / 4);
+            cp_ca16(f32(L::k_x) + 4 * i,
+                    p.proj + static_cast<std::size_t>(m) * k_proj_cols_full +
+                        (kv ? k_off_v : k_off_k) + g * k_d + 4 * q);
+        }
+        for (int i = tid; i < M * 2; i += k_nt) {
+            cp_ca16(f32(L::k_dyn) + 4 * i,
+                    p.proj + static_cast<std::size_t>(i / 2) * k_proj_cols_full +
+                        ((i % 2) ? k_off_vdyn : k_off_kdyn) + g * 4);
+        }
+    }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+
+    const int nb = (p0 + k_lb_blk - 1) / k_lb_blk;
+    const int stride = cs * k_nw;
+    int b = rank * k_nw + warp;
+    Regs cur, nxt;
+    auto blk_k = [&](int bi) { return p.k_cache + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_key_block_bytes; };
+    auto blk_v = [&](int bi) { return p.v_cache + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_val_block_bytes; };
+    if (b < nb) cur.template load<true, Evict>(blk_k(b), blk_v(b), lane, pol);
+
+    auto tau_of = [&](int t) { return log_scale_tau(p0 + t, true); };
+    auto* const qh = reinterpret_cast<__half*>(smc + L::k_qh);
+    for (int row = warp; row < k_nrp; row += k_nw) {
+        float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (row < k_rows) {
+            q_post(x, reinterpret_cast<const float4*>(f32(L::k_q) + row * k_d)[lane],
+                   reinterpret_cast<const float4*>(f32(L::k_qs) + (row % k_gqa) * k_d)[lane],
+                   tau_of(row / k_gqa), true);
+        }
+        rotate_row(x, lane);
+        const float qs = store_f16_row(x, qh + row * L::k_qhs, lane);
+        if (lane == 0) f32(L::k_qsum)[row] = qs;
+    }
+    for (int rr = warp * 2 + (lane >> 4); rr < k_nrp; rr += 2 * k_nw) {
+        const int c = lane & 15;
+        const int row = min(rr, k_rows - 1);
+        const float y = rel_post(f32(L::k_rel)[row * k_rel_dim + c] *
+                                     f32(L::k_rs)[(row % k_gqa) * k_rel_dim + c],
+                                 tau_of(row / k_gqa), true);
+        f32(L::k_reld)[rr * k_rel_dim + c] = rr < k_rows ? y : 0.0f;
+    }
+
+    char* const kimg = smc + L::k_kimg;
+    char* const vimg = smc + L::k_vimg;
+    if (owner) {
+        float* nkf = f32(L::k_nkf);
+        owner_conv<M, true>(f32(L::k_st), f32(L::k_x), f32(L::k_w), f32(L::k_dyn), nkf,
+                            f32(L::k_nst), tid);
+        __syncthreads();
+        for (int pr = warp; pr < 2 * M; pr += k_nw) {
+            const int kv = pr / M;
+            const int m = pr % M;
+            const float4 xv = reinterpret_cast<const float4*>(nkf + pr * k_d)[lane];
+            const float f = kv_norm_factor(
+                warp_reduce_sum(xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w), kv == 1);
+            const float y[4] = {round_bf16(xv.x * f), round_bf16(xv.y * f),
+                                round_bf16(xv.z * f), round_bf16(xv.w * f)};
+            if (kv == 0) {
+                Codec::pack_k_warp(y, lane, m, kimg, nullptr);
+            } else {
+                Codec::pack_v_warp(y, lane, m, vimg);
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t qb[k_ntn == 1 ? 8 : 1][2];
+    if constexpr (k_ntn == 1) {
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            qb[ks][0] = *reinterpret_cast<const uint32_t*>(qh + gid * L::k_qhs + 16 * ks + 2 * t4);
+            qb[ks][1] = *reinterpret_cast<const uint32_t*>(qh + gid * L::k_qhs + 16 * ks + 2 * t4 + 8);
+        }
+    }
+    auto qfrag = [&](int nn, int ks, int h) {
+        if constexpr (k_ntn == 1) return qb[ks][h];
+        return *reinterpret_cast<const uint32_t*>(qh + (8 * nn + gid) * L::k_qhs + 16 * ks + 2 * t4 + 8 * h);
+    };
+
+    LbSoft<k_ntn> st;
+    st.init([&](int row) { return koff_of<Codec>(f32(L::k_qsum)[row]); }, lane);
+    auto* const pw = reinterpret_cast<__half*>(smc + L::k_pw) + warp * k_nrp * L::k_pws;
+
+    auto consume = [&](const Regs& r, int kbase, bool own) {
+        const bool near = own || (p0 - kbase - (k_lb_blk - 1) < k_rel_extent);
+        attend_lb_block<Codec, k_ntn>(
+            r, qfrag,
+            [&](int key, int row, float sc) {
+                const int t = row / k_gqa;
+                const int d = own ? (t - key) : (p0 + t - (kbase + key));
+                const bool ok = row < k_rows && (own ? (key <= t) : (kbase + key < p0));
+                if (near && ok && d < k_rel_extent) {
+                    const float* rl = f32(L::k_reld) + row * k_rel_dim;
+                    float bsum = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < k_rel_dim; ++k) {
+                        bsum = fmaf(rl[k], __ldg(p.rel_proj + k * k_rel_extent + d), bsum);
+                    }
+                    sc = fmaf(round_bf16(bsum), k_log2e, sc);
+                }
+                return ok ? sc : -INFINITY;
+            },
+            st, pw, L::k_pws, lane);
+    };
+
+    if (owner && warp == k_nw - 1) {
+        Regs own;
+        own.template load<false, Evict>(kimg, vimg, lane, pol);
+        consume(own, 0, true);
+    }
+
+#pragma unroll 1
+    for (; b < nb; b += stride) {
+        if (b + stride < nb) {
+            nxt.template load<true, Evict>(blk_k(b + stride), blk_v(b + stride), lane, pol);
+        }
+        consume(cur, b * k_lb_blk, false);
+        cur = nxt;
+    }
+
+#pragma unroll
+    for (int nn = 0; nn < k_ntn; ++nn)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float l = st.l[nn][h];
+#pragma unroll
+            for (int o = 4; o < 32; o <<= 1) l += __shfl_xor_sync(0xFFFFFFFFu, l, o);
+            st.l[nn][h] = l;
+        }
+    auto* const ml = reinterpret_cast<float2*>(smc + L::k_ml);
+    if (gid == 0) {
+#pragma unroll
+        for (int nn = 0; nn < k_ntn; ++nn)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                ml[warp * k_nrp + 8 * nn + 2 * t4 + h] = make_float2(st.m[nn][h], st.l[nn][h]);
+            }
+    }
+    __syncthreads();
+
+    float bm[k_ntn][2], bl[k_ntn][2];
+#pragma unroll
+    for (int nn = 0; nn < k_ntn; ++nn) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = 8 * nn + 2 * t4 + h;
+            float mx = k_neg_init;
+#pragma unroll
+            for (int w = 0; w < k_nw; ++w) mx = fmaxf(mx, ml[w * k_nrp + row].x);
+            float l = 0.0f;
+#pragma unroll
+            for (int w = 0; w < k_nw; ++w) l += ml[w * k_nrp + row].y * exp2f(ml[w * k_nrp + row].x - mx);
+            bm[nn][h] = mx;
+            bl[nn][h] = l;
+            const float f = exp2f(st.m[nn][h] - mx);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                st.acc[dt][nn][h] = voff_add<Codec>(st.acc[dt][nn][h], st.l[nn][h]) * f;
+                st.acc[dt][nn][h + 2] = voff_add<Codec>(st.acc[dt][nn][h + 2], st.l[nn][h]) * f;
+            }
+        }
+    }
+
+    float* const red = f32(L::k_red);
+    auto red_at = [&](int buf, int nn, int v, int dt) {
+        const int row = 8 * nn + 2 * t4 + (v & 1);
+        const int dim = 16 * dt + gid + (v >> 1) * 8;
+        return red + (buf * k_nrp + row) * k_d + dim;
+    };
+#pragma unroll
+    for (int h = k_nw / 2; h >= 1; h >>= 1) {
+        if (warp >= h && warp < 2 * h) {
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+                for (int nn = 0; nn < k_ntn; ++nn)
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) *red_at(warp - h, nn, v, dt) = st.acc[dt][nn][v];
+        }
+        __syncthreads();
+        if (warp < h) {
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+                for (int nn = 0; nn < k_ntn; ++nn)
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) st.acc[dt][nn][v] += *red_at(warp, nn, v, dt);
+        }
+        __syncthreads();
+    }
+
+    if (owner) {
+        for (int m = warp; m < M; m += k_nw) {
+            const int pos = p0 + m;
+            Codec::copy_k_slot(kimg, m, blk_k(pos / k_lb_blk), pos % k_lb_blk, lane);
+            Codec::copy_v_slot(vimg, m, blk_v(pos / k_lb_blk), pos % k_lb_blk, lane);
+        }
+        for (int idx = tid; idx < 3 * 2 * k_d; idx += k_nt) {
+            const int i = idx / (2 * k_d);
+            const int kv = (idx / k_d) % 2;
+            const int ch = idx % k_d;
+            (kv ? p.conv_v : p.conv_k)[i * k_conv_c + g * k_d + ch] = f32(L::k_nst)[idx];
+        }
+    }
+
+    if (cs == 1) {
+        if (warp == 0) {
+#pragma unroll
+            for (int nn = 0; nn < k_ntn; ++nn) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = 8 * nn + 2 * t4 + h;
+                    if (row < k_rows) {
+                        const float sink = f32(L::k_sink)[row] * k_log2e;
+                        const float mx = fmaxf(sink, bm[nn][h]);
+                        const float f = exp2f(bm[nn][h] - mx);
+                        const float inv_l = 1.0f / (exp2f(sink - mx) + bl[nn][h] * f);
+#pragma unroll
+                        for (int dt = 0; dt < 8; ++dt) {
+                            red[row * k_d + 16 * dt + gid] = st.acc[dt][nn][h] * f * inv_l;
+                            red[row * k_d + 16 * dt + gid + 8] = st.acc[dt][nn][h + 2] * f * inv_l;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (int row = warp; row < k_rows; row += k_nw) {
+            float x[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) x[e] = red[row * k_d + 4 * lane + e];
+            const std::size_t h = static_cast<std::size_t>(row / k_gqa) * k_hq + g * k_gqa + (row % k_gqa);
+            write_lb_row<Codec>(
+                x, p.out + h * k_d,
+                [&](int dim) {
+                    return __ldcg(p.proj + static_cast<std::size_t>(row / k_gqa) * k_proj_cols_full +
+                                  k_off_gate + (g * k_gqa + (row % k_gqa)) * k_d + dim);
+                },
+                lane);
+        }
+        pdl_launch_dependents();
+        return;
+    }
+
+    float* part = p.part + static_cast<std::size_t>(g * cs + rank) * k_rows * k_pstr;
+    if (warp == 0) {
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+            for (int nn = 0; nn < k_ntn; ++nn)
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const int row = 8 * nn + 2 * t4 + (v & 1);
+                    const int dim = 16 * dt + gid + (v >> 1) * 8;
+                    if (row < k_rows) __stcg(part + row * k_pstr + dim, st.acc[dt][nn][v]);
+                }
+        if (gid == 0) {
+#pragma unroll
+            for (int nn = 0; nn < k_ntn; ++nn)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = 8 * nn + 2 * t4 + h;
+                    if (row < k_rows) {
+                        __stcg(reinterpret_cast<float2*>(part + row * k_pstr + k_d),
+                               make_float2(bm[nn][h], bl[nn][h]));
+                    }
+                }
+        }
+    }
+
+    __shared__ uint32_t s_last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_last = (atomicAdd(p.counters + 1 + g, 1u) == static_cast<uint32_t>(cs - 1)) ? 1u : 0u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    if (tid == 0) p.counters[1 + g] = 0u;
+    __syncthreads();
+    pdl_launch_dependents();
+
+    for (int i = tid; i < k_rows * k_d; i += k_nt) {
+        const int row = i / k_d;
+        const int dim = i % k_d;
+        const float* src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
+        const float sink = f32(L::k_sink)[row] * k_log2e;
+        float mx = sink;
+        for (int q = 0; q < cs; ++q) mx = fmaxf(mx, __ldcg(src + q * k_rows * k_pstr + k_d));
+        float l = exp2f(sink - mx);
+        float a = 0.0f;
+        for (int q = 0; q < cs; ++q) {
+            const float2 ql = __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d));
+            const float f = exp2f(ql.x - mx);
+            l += ql.y * f;
+            a += __ldcg(src + q * k_rows * k_pstr + dim) * f;
+        }
+        red[row * k_d + dim] = a / l;
+    }
+    __syncthreads();
+    for (int row = warp; row < k_rows; row += k_nw) {
+        float x[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) x[e] = red[row * k_d + 4 * lane + e];
+        const std::size_t h = static_cast<std::size_t>(row / k_gqa) * k_hq + g * k_gqa + (row % k_gqa);
+        write_lb_row<Codec>(
+            x, p.out + h * k_d,
+            [&](int dim) {
+                return __ldcg(p.proj + static_cast<std::size_t>(row / k_gqa) * k_proj_cols_full +
+                              k_off_gate + (g * k_gqa + (row % k_gqa)) * k_d + dim);
+            },
+            lane);
+    }
+}
+
+template <class Codec>
+__global__ void __launch_bounds__(k_nt) pack_lb_kernel(const __nv_bfloat16* __restrict__ k,
+                                                       const __nv_bfloat16* __restrict__ v,
+                                                       int tokens, int64_t pos0,
+                                                       char* __restrict__ kc,
+                                                       char* __restrict__ vc,
+                                                       char* __restrict__ auxc) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int item = blockIdx.x * k_nw + warp;
+    if (item >= tokens * k_hkv) return;
+    const int t = item / k_hkv;
+    const int g = item % k_hkv;
+    const int64_t pos = pos0 + t;
+    const int64_t bi = pos / k_lb_blk;
+    const int slot = static_cast<int>(pos % k_lb_blk);
+
+    const std::size_t src_off = (static_cast<std::size_t>(t) * k_hkv + g) * k_d + 4 * lane;
+    float yk[4], yv[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        yk[e] = __bfloat162float(k[src_off + e]);
+        yv[e] = __bfloat162float(v[src_off + e]);
+    }
+    char* const k_blk = kc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_key_block_bytes;
+    char* const v_blk = vc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_val_block_bytes;
+    char* const a_blk = (Codec::k_aux_block_bytes > 0 && auxc != nullptr)
+                            ? (auxc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_aux_block_bytes)
+                            : nullptr;
+    Codec::pack_k_warp(yk, lane, slot, k_blk, a_blk);
+    Codec::pack_v_warp(yv, lane, slot, v_blk);
+}
+
+__global__ void __launch_bounds__(256) pack_bf16_kernel(const uint4* __restrict__ k,
+                                                        const uint4* __restrict__ v,
+                                                        int tokens, int64_t pos0,
+                                                        uint4* __restrict__ kc,
+                                                        uint4* __restrict__ vc) {
+    constexpr int k_vecs_per_tok = (k_hkv * k_d) / 8;
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(tokens) * k_vecs_per_tok;
+    if (idx >= total) return;
+    const std::size_t dst = static_cast<std::size_t>(pos0) * k_vecs_per_tok + idx;
+    kc[dst] = k[idx];
+    vc[dst] = v[idx];
+}
+
+__global__ void __launch_bounds__(256) pack_fp8_kernel(const uint4* __restrict__ k,
+                                                       const uint4* __restrict__ v,
+                                                       int tokens, int64_t pos0,
+                                                       uint2* __restrict__ kc,
+                                                       uint2* __restrict__ vc) {
+    constexpr int k_vecs_per_tok = (k_hkv * k_d) / 8;
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(tokens) * k_vecs_per_tok;
+    if (idx >= total) return;
+    float fk[8], fv[8];
+    unpack_bf16x8(k[idx], fk);
+    unpack_bf16x8(v[idx], fv);
+    const std::size_t dst = static_cast<std::size_t>(pos0) * k_vecs_per_tok + idx;
+    kc[dst] = make_uint2(
+        static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fk[0], fk[1])) |
+            (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fk[2], fk[3])) << 16),
+        static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fk[4], fk[5])) |
+            (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fk[6], fk[7])) << 16));
+    vc[dst] = make_uint2(
+        static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fv[0], fv[1])) |
+            (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fv[2], fv[3])) << 16),
+        static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fv[4], fv[5])) |
+            (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fv[6], fv[7])) << 16));
+}
+
+template <int M, class Codec, l2::Evict Evict>
+void launch_lb_impl(const LbParams& p, const gpu::Facts& facts, bool use_pdl, cudaStream_t stream) {
+    auto fn = lb_decode_kernel<M, Codec, Evict>;
+    constexpr std::size_t k_smem = LbSmem<M, Codec>::k_bytes;
+    static const int per_sm_cached = [&] {
+        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(k_smem)));
+        int per_sm = 1;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, k_nt, k_smem));
+        return std::max(1, per_sm);
+    }();
+    const int cs = std::max(1, std::min(k_max_splits,
+                                        (facts.sms > 0 ? facts.sms : 80) * per_sm_cached / k_hkv));
+    cudaLaunchAttribute attrs[2]{};
+    const cudaLaunchConfig_t cfg = make_attn_launch_config(k_smem, stream, attrs, cs, false, use_pdl);
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, p));
+}
+
+template <class Codec, l2::Evict Evict>
+void launch_lb_m(int m, const LbParams& p, const gpu::Facts& facts, bool use_pdl, cudaStream_t stream) {
+    switch (m) {
+        case 1: launch_lb_impl<1, Codec, Evict>(p, facts, use_pdl, stream); break;
+        case 2: launch_lb_impl<2, Codec, Evict>(p, facts, use_pdl, stream); break;
+        case 3: launch_lb_impl<3, Codec, Evict>(p, facts, use_pdl, stream); break;
+        case 4: launch_lb_impl<4, Codec, Evict>(p, facts, use_pdl, stream); break;
+        case 5: launch_lb_impl<5, Codec, Evict>(p, facts, use_pdl, stream); break;
+        case 6: launch_lb_impl<6, Codec, Evict>(p, facts, use_pdl, stream); break;
+        case 7: launch_lb_impl<7, Codec, Evict>(p, facts, use_pdl, stream); break;
+        case 8: launch_lb_impl<8, Codec, Evict>(p, facts, use_pdl, stream); break;
+        default: SEPPIA_CHECK(false, "attn::decode_lb: m must be in 1..8");
+    }
+}
+
+}  // namespace
+
+void decode_lb(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    SEPPIA_CHECK(args.log_scaling, "attn::decode_lb requires log_scaling=true");
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+
+    LbParams p{};
+    p.proj = args.proj;
+    p.cap = args.cache_rows;
+    p.q_scale = args.q_scale;
+    p.r_scale = args.r_scale;
+    p.rel_proj = args.rel_proj;
+    p.k_conv = args.k_conv;
+    p.v_conv = args.v_conv;
+    p.conv_k = args.conv_k_state;
+    p.conv_v = args.conv_v_state;
+    p.k_cache = static_cast<char*>(args.k_cache);
+    p.v_cache = static_cast<char*>(args.v_cache);
+    p.aux_cache = static_cast<char*>(args.aux_cache);
+    p.pos = args.pos;
+    p.counters = args.workspace.counters;
+    p.part = static_cast<float*>(args.workspace.scratch);
+    p.out = static_cast<__nv_bfloat16*>(args.out);
+    p.zero_opaque = 0u;
+
+    dispatch_lb_format(args.format, [&](auto codec_tag) {
+        using Codec = decltype(codec_tag);
+        if (use_l2) launch_lb_m<Codec, l2::Evict::first>(args.m, p, facts, use_pdl, stream);
+        else launch_lb_m<Codec, l2::Evict::none>(args.m, p, facts, use_pdl, stream);
+    });
+}
+
+void pack_kv_impl(const PackKv& args, Stream stream) {
+    if (args.tokens <= 0) return;
+    if (args.format == kv::Format::bf16) {
+        const std::size_t total = static_cast<std::size_t>(args.tokens) * (k_hkv * k_d / 8);
+        pack_bf16_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+            static_cast<const uint4*>(args.k), static_cast<const uint4*>(args.v), args.tokens,
+            args.pos0, static_cast<uint4*>(args.k_cache), static_cast<uint4*>(args.v_cache));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (args.format == kv::Format::fp8) {
+        const std::size_t total = static_cast<std::size_t>(args.tokens) * (k_hkv * k_d / 8);
+        pack_fp8_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+            static_cast<const uint4*>(args.k), static_cast<const uint4*>(args.v), args.tokens,
+            args.pos0, static_cast<uint2*>(args.k_cache), static_cast<uint2*>(args.v_cache));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    dispatch_lb_format(args.format, [&](auto codec_tag) {
+        using Codec = decltype(codec_tag);
+        const int blocks = (args.tokens * k_hkv + k_nw - 1) / k_nw;
+        pack_lb_kernel<Codec><<<blocks, k_nt, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(args.k), static_cast<const __nv_bfloat16*>(args.v),
+            args.tokens, args.pos0, static_cast<char*>(args.k_cache),
+            static_cast<char*>(args.v_cache), static_cast<char*>(args.aux_cache));
+        CUDA_CHECK(cudaGetLastError());
+    });
+}
+
+}  // namespace seppia::kernels::attn::detail

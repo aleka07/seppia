@@ -1,0 +1,134 @@
+#pragma once
+
+#include "seppia/arch.h"
+#include "seppia/gpu_facts.h"
+#include "seppia/kv.h"
+#include "seppia/types.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace seppia::kernels::attn {
+
+inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_max_splits = 16;
+inline constexpr int k_gqa = arch::k_q_heads / arch::k_kv_heads;
+inline constexpr int k_window = 1024;
+inline constexpr int k_rel_dim = 16;
+inline constexpr int k_rel_extent = 1024;
+inline constexpr int k_proj_cols_sliding = 8600;
+inline constexpr int k_proj_cols_full = 8664;
+inline constexpr int k_prefill_key_tile = 64;
+inline constexpr int k_prefill_max_tiles = 64;
+inline constexpr int k_prefill_block_rows = 128;
+
+struct WorkspaceBytes {
+    std::size_t scratch_bytes = 0;
+    std::size_t counter_bytes = 0;
+};
+
+struct Workspace {
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
+    uint32_t* counters = nullptr;
+    std::size_t counter_bytes = 0;
+};
+
+WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
+                               int max_m, int max_ctx_tokens, kv::Format format);
+
+struct Decode {
+    const float* proj = nullptr;
+    int m = 1;
+    const float* q_scale = nullptr;
+    const float* r_scale = nullptr;
+    const float* rel_proj = nullptr;
+    const float* k_conv = nullptr;
+    const float* v_conv = nullptr;
+    float* conv_k_state = nullptr;
+    float* conv_v_state = nullptr;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    void* aux_cache = nullptr;
+    kv::Format format = kv::Format::bf16;
+    int64_t cache_rows = 0;
+    int64_t* kpos = nullptr;
+    const int64_t* pos = nullptr;
+    int window = 0;
+    bool log_scaling = false;
+    Workspace workspace{};
+    void* out = nullptr;
+};
+
+void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+struct PackKv {
+    kv::Format format = kv::Format::int8;
+    const void* k = nullptr;
+    const void* v = nullptr;
+    int tokens = 0;
+    int64_t pos0 = 0;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    void* aux_cache = nullptr;
+};
+
+void pack_kv(const PackKv& args, Stream stream);
+
+void pack_kv(const kv::CacheView& cache, int full_visit_idx, const void* k_bf16,
+             const void* v_bf16, int tokens, int64_t pos0, Stream stream);
+
+struct Prefill {
+    const void* q = nullptr;
+    const void* k = nullptr;
+    const void* v = nullptr;
+    const void* aux = nullptr;
+    kv::Format format = kv::Format::bf16;
+    const int* kpos = nullptr;
+    const void* bounds = nullptr;
+    int kv_len = 0;
+    int tokens = 0;
+    int pos0 = 0;
+    int window = 0;
+    const void* rel = nullptr;
+    const void* proj = nullptr;
+    int proj_ld = 0;
+    void* out = nullptr;
+};
+
+void prefill(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+struct Prep {
+    const void* proj = nullptr;
+    int proj_ld = 0;
+    int tokens = 0;
+    int pos0 = 0;
+    bool full = false;
+    const float* q_scale = nullptr;
+    const float* r_scale = nullptr;
+    const float* k_conv = nullptr;
+    const float* v_conv = nullptr;
+    const float* conv_k_state = nullptr;
+    const float* conv_v_state = nullptr;
+    void* q_out = nullptr;
+    void* rel_out = nullptr;
+    void* k_out = nullptr;
+    void* v_out = nullptr;
+    bool out_fp8 = false;
+};
+
+void prep(const Prep& args, Stream stream);
+
+void rel_logits(const void* rel_bf16, const float* rel_proj, int tokens, void* out_bf16,
+                Stream stream);
+
+void ring_gather(const void* k_ring_bf16, const void* v_ring_bf16, const int64_t* ring_pos,
+                 int pos0, int tokens, void* k_rows_bf16, void* v_rows_bf16, int* kpos,
+                 int kpos_rows, Stream stream);
+
+void ring_update(const void* k_rows_bf16, const void* v_rows_bf16, int pos0, int tokens,
+                 void* k_ring_bf16, void* v_ring_bf16, int64_t* ring_pos, Stream stream);
+
+void key_tile_bounds(const int* kpos, int kv_len, void* bounds_int4, Stream stream);
+
+}  // namespace seppia::kernels::attn

@@ -1,0 +1,157 @@
+#pragma once
+
+#include "seppia/arch.h"
+#include "seppia/edit_visit.h"
+#include "seppia/gpu_facts.h"
+#include "seppia/types.h"
+#include "seppia/weights.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace seppia::kernels::dense {
+
+inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_max_mix_blocks = 5;
+inline constexpr int k_max_mix_queries = 4;
+inline constexpr int k_max_gates = 3;
+inline constexpr int k_gate_rank = 64;
+
+struct WorkspaceBytes {
+    std::size_t scratch_bytes = 0;
+    std::size_t counter_bytes = 0;
+};
+
+struct Workspace {
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
+    uint32_t* counters = nullptr;
+    std::size_t counter_bytes = 0;
+};
+
+WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths, int max_m);
+
+void proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments, int nseg,
+          float* out, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
+               float* conv_state, float* out, float* conv_hist, const gpu::Facts& facts,
+               const gpu::Paths& paths, Stream stream);
+
+void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const gpu::Facts& facts,
+          const gpu::Paths& paths, Stream stream);
+
+void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
+          const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
+
+void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, float* out_scales,
+                       Stream stream);
+
+void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, float* out_scales,
+                        Stream stream);
+
+struct MixRowCopy {
+    const float* src = nullptr;
+    int64_t src_stride = 0;
+    float* dst = nullptr;
+    int64_t dst_stride = 0;
+    int cols = 0;
+};
+
+struct Mix {
+    const float* const* blocks = nullptr;
+    int nblocks = 0;
+    const float* base = nullptr;
+    const float* write = nullptr;
+    edit::Visit visit{};
+    float* partial_out = nullptr;
+    const float* queries = nullptr;
+    int queries_count = 1;
+    const float* norm_w = nullptr;
+    void* out_bf16 = nullptr;
+    float* out_f32 = nullptr;
+    void* new_bf16 = nullptr;
+    int64_t new_bf16_stride = 0;
+    void* out_copy = nullptr;
+    int64_t out_copy_stride = 0;
+    MixRowCopy copies[2]{};
+    int m = 1;
+};
+
+void mix(const Mix& args, const gpu::Paths& paths, Stream stream);
+
+void mix_pair(const Mix& primary, const Mix& msg, const gpu::Paths& paths, Stream stream);
+
+void embed(const int64_t* tokens, int m, const void* table_bf16, const float* norm_w, float* out,
+           const gpu::Paths& paths, Stream stream);
+
+void embed(const int64_t* tokens, int m, const weights::Dense& table, const float* norm_w,
+           float* out, const gpu::Paths& paths, Stream stream);
+
+struct Gates {
+    const float* h = nullptr;
+    bool h_shared = false;
+    const float* msg = nullptr;
+    int num_gates = 1;
+    int m = 1;
+    const void* w_down = nullptr;
+    const void* w_forget = nullptr;
+    const void* w_gain = nullptr;
+    const float* norm_w = nullptr;
+    void* out_bf16 = nullptr;
+    float* out_f32 = nullptr;
+    Workspace workspace{};
+};
+
+void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+struct Router {
+    const void* x_bf16 = nullptr;
+    int m = 1;
+    const void* w_bf16 = nullptr;
+    const float* bias = nullptr;
+    int* idx = nullptr;
+    float* wts = nullptr;
+    Workspace workspace{};
+};
+
+void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+struct GateRows {
+    const float* h[k_max_gates]{};
+    const float* msg[k_max_gates]{};
+};
+
+void rms_norm(const float* x, const float* norm_w, int rows, int cols, void* out_bf16,
+              float* out_f32, Stream stream);
+
+void static_conv(const void* x_bf16, int ld, int tokens, int cols, const float* w,
+                 const float* state, float* out, Stream stream);
+
+void conv_state_update(float* state, const void* x_bf16, int ld, int tokens, int cols,
+                       Stream stream);
+
+void gate_inputs(const GateRows& rows, int num_gates, int tokens, void* gin_bf16, Stream stream);
+
+void gate_apply(const float* h, const float* msg, const float* f, const float* g,
+                const float* norm_w, int tokens, void* out_bf16, Stream stream);
+
+void block_residual_prefill(const Mix& args, Stream stream);
+
+void split_qkv(const void* proj_bf16, int proj_ld, int tokens, void* q_bf16, void* k_bf16,
+               void* v_bf16, Stream stream);
+
+void add_bias_copy(const float* src, const float* bias, int rows, int cols, int src_ld, int dst_ld,
+                   float* dst, Stream stream);
+
+void widen_ids(const int32_t* in, int tokens, int64_t* out, int32_t negative_as, Stream stream);
+
+void put_rows(const void* src_bf16, int count, float* dst, Stream stream);
+
+void store_tap(const float* x, int tokens, void* out_bf16, int64_t out_stride, Stream stream);
+
+void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream stream);
+
+}  // namespace seppia::kernels::dense
