@@ -111,6 +111,141 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
         return pf.wscratch;
     };
 
+    const std::size_t wscratch_bytes =
+        std::max(std::max(static_cast<std::size_t>(k_proj_rows_full) * k_hidden,
+                          static_cast<std::size_t>(k_hidden) * k_q_heads * k_head_dim),
+                 pf.wscratch == pf.rel
+                     ? static_cast<std::size_t>(pf.max_chunk) * k_q_heads * k_rel_extent
+                     : std::size_t{0}) *
+        sizeof(uint16_t);
+
+    struct DensePart {
+        int begin;
+        int end;
+        int input;
+    };
+
+    auto try_fp8_dense = [&](const weights::Dense& w, const uint16_t* x_bf16, int x_slots,
+                             uint16_t* y_bf16, int ldy, int m, const DensePart* parts, int nparts,
+                             bool multi_wproj_scale) -> bool {
+        constexpr std::size_t k_align = 256;
+        const bool unpack_w = (w.format == weights::DenseFormat::int8);
+        const std::size_t w_bytes =
+            unpack_w ? math::align_up(static_cast<std::size_t>(w.rows) * w.cols, k_align)
+                     : std::size_t{0};
+        const std::size_t x_bytes =
+            math::align_up(static_cast<std::size_t>(x_slots) * m * w.cols, k_align);
+        const std::size_t s_bytes =
+            math::align_up(static_cast<std::size_t>(x_slots) * m * sizeof(float), k_align);
+        if (w_bytes + x_bytes + s_bytes > wscratch_bytes) return false;
+
+        auto* scratch = reinterpret_cast<std::byte*>(pf.wscratch);
+        auto* x_fp8 = scratch + w_bytes;
+        auto* x_scales = reinterpret_cast<float*>(scratch + w_bytes + x_bytes);
+        dense::quantize_act_fp8(x_bf16, x_slots * m, w.cols, x_fp8, x_scales, stream);
+        const std::byte* w_fp8 = static_cast<const std::byte*>(w.data);
+        if (unpack_w) {
+            dense::unpack_int8_to_fp8(w, scratch, stream);
+            w_fp8 = scratch;
+        }
+        for (int i = 0; i < nparts; ++i) {
+            const DensePart& pt = parts[i];
+            if (!blas::fp8_gemm(
+                    x_fp8 + static_cast<std::size_t>(pt.input) * m * w.cols, w.cols,
+                    w_fp8 + static_cast<std::size_t>(pt.begin) * w.cols, w.cols, y_bf16 + pt.begin,
+                    ldy, false, m, pt.end - pt.begin, w.cols, false, pf.blas_ws, pf.blas_ws_bytes,
+                    stream, paths.prefill_gemm, facts.sms)) {
+                return false;
+            }
+        }
+        const auto* w_scales = static_cast<const float*>(w.scales);
+        if (multi_wproj_scale) {
+            dense::scale_wproj_bf16(y_bf16, ldy, x_scales, m, w_scales, m, w.rows, stream);
+        } else {
+            for (int i = 0; i < nparts; ++i) {
+                const DensePart& pt = parts[i];
+                dense::scale_bf16_rows_cols(
+                    y_bf16 + pt.begin, ldy, x_scales + static_cast<std::size_t>(pt.input) * m,
+                    w_scales + pt.begin, m, pt.end - pt.begin, stream);
+            }
+        }
+        return true;
+    };
+
+    auto try_int8_dense = [&](const weights::Dense& w, const uint16_t* x_bf16, int x_slots,
+                              uint16_t* y_bf16, int ldy, int m, const DensePart* parts,
+                              int nparts) -> bool {
+        constexpr std::size_t k_align = 256;
+        if (pf.blas_ws == nullptr || pf.blas_ws_bytes < (std::size_t{1} << 20)) return false;
+        const int w_pad_rows = math::align_up(w.rows, 16);
+        const int m_pad = math::align_up(m, 16);
+        const std::size_t w_bytes =
+            math::align_up(static_cast<std::size_t>(w_pad_rows) * w.cols, k_align);
+        const std::size_t x_bytes =
+            math::align_up(static_cast<std::size_t>(x_slots) * m_pad * w.cols, k_align);
+        const std::size_t s_bytes =
+            math::align_up(static_cast<std::size_t>(x_slots) * m_pad * sizeof(float), k_align);
+        if (w_bytes + x_bytes + s_bytes > wscratch_bytes) return false;
+
+        auto* scratch = reinterpret_cast<std::byte*>(pf.wscratch);
+        auto* w_i8 = reinterpret_cast<int8_t*>(scratch);
+        auto* x_i8 = reinterpret_cast<int8_t*>(scratch + w_bytes);
+        auto* x_scales = reinterpret_cast<float*>(scratch + w_bytes + x_bytes);
+        dense::quantize_act_int8(x_bf16, x_slots, m, m_pad, w.cols, x_i8, x_scales, stream);
+        dense::unpack_int8_rows(w, w_i8, w_pad_rows, stream);
+
+        auto* y_i32 = static_cast<int32_t*>(pf.blas_ws);
+        const std::size_t max_i32 = pf.blas_ws_bytes / sizeof(int32_t);
+        const auto* w_scales = static_cast<const float*>(w.scales);
+        for (int i = 0; i < nparts; ++i) {
+            const DensePart& pt = parts[i];
+            const int n = pt.end - pt.begin;
+            const int n_pad = math::align_up(n, 16);
+            if (pt.begin + n_pad > w_pad_rows) return false;
+            const int cap_m = static_cast<int>(std::min<std::size_t>(
+                static_cast<std::size_t>(m_pad), max_i32 / static_cast<std::size_t>(n_pad)));
+            const int cap_m16 = (cap_m / 16) * 16;
+            if (cap_m16 <= 0) return false;
+            int m_tile = cap_m16;
+            if (m_tile < m_pad) {
+                const int tiles = math::ceil_div(m_pad, cap_m16);
+                m_tile = std::min(cap_m16, math::align_up(math::ceil_div(m_pad, tiles), 128));
+            }
+            const int8_t* x_slot = x_i8 + static_cast<std::size_t>(pt.input) * m_pad * w.cols;
+            const float* xs_slot = x_scales + static_cast<std::size_t>(pt.input) * m_pad;
+            const int8_t* w_part = w_i8 + static_cast<std::size_t>(pt.begin) * w.cols;
+            for (int t0 = 0; t0 < m; t0 += m_tile) {
+                const int sub_m = std::min(m_tile, m - t0);
+                const int sub_m_pad = math::align_up(sub_m, 16);
+                if (!blas::int8_gemm(x_slot + static_cast<std::size_t>(t0) * w.cols, w.cols,
+                                     w_part, w.cols, y_i32, n_pad, sub_m_pad, n_pad, w.cols,
+                                     nullptr, 0, stream, paths.prefill_gemm, facts.sms)) {
+                    return false;
+                }
+                dense::scale_i32_to_bf16(
+                    y_i32, n_pad, y_bf16 + static_cast<std::size_t>(t0) * ldy + pt.begin, ldy,
+                    xs_slot + t0, w_scales + pt.begin, sub_m, n, stream);
+            }
+        }
+        return true;
+    };
+
+    auto try_quant_dense = [&](const weights::Dense& w, const uint16_t* x_bf16, int x_slots,
+                               uint16_t* y_bf16, int ldy, int m, const DensePart* parts,
+                               int nparts, bool multi_wproj_scale) -> bool {
+        if (w.row_map != nullptr || w.scales == nullptr || pf.wscratch == nullptr) return false;
+        if ((w.cols % 16) != 0 || (ldy % 8) != 0) return false;
+        if (facts.has_fp8 &&
+            (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8)) {
+            return try_fp8_dense(w, x_bf16, x_slots, y_bf16, ldy, m, parts, nparts,
+                                 multi_wproj_scale);
+        }
+        if (w.format == weights::DenseFormat::int8) {
+            return try_int8_dense(w, x_bf16, x_slots, y_bf16, ldy, m, parts, nparts);
+        }
+        return false;
+    };
+
     std::vector<ChunkImageSpan> chunk_imgs;
     std::vector<int32_t> sanitized_tokens;
     int processed = 0;
@@ -291,30 +426,30 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             }
 
             const int r_rows = proj_rows(layer.full);
-            const auto* wp = static_cast<const uint16_t*>(bf16_rows(layer.wproj));
             const bool single = !layer.full && !msgs;
-            if (single) {
-                gemm_bf16(pf.xin, k_hidden, wp, k_hidden, pf.proj, r_rows, false, t_len, r_rows,
-                          k_hidden);
-            } else {
-                struct Part {
-                    int begin;
-                    int end;
-                    int input;
-                };
-                constexpr Part k_parts[5] = {
-                    {k_seg_begin[k_seg_q], k_seg_begin[k_seg_k], 0},
-                    {k_seg_begin[k_seg_k], k_seg_begin[k_seg_v], 1},
-                    {k_seg_begin[k_seg_v], k_seg_begin[k_seg_k_dyn], 2},
-                    {k_seg_begin[k_seg_k_dyn], k_seg_begin[k_seg_v_dyn], 1},
-                    {k_seg_begin[k_seg_v_dyn], k_seg_begin[k_num_segs], 2},
-                };
-                for (const Part& part : k_parts) {
-                    if (part.begin >= r_rows) break;
-                    gemm_bf16(pf.xin + static_cast<std::size_t>(part.input) * slab, k_hidden,
-                              wp + static_cast<std::size_t>(part.begin) * k_hidden, k_hidden,
-                              pf.proj + part.begin, r_rows, false, t_len, part.end - part.begin,
+            constexpr DensePart k_wproj_parts[5] = {
+                {k_seg_begin[k_seg_q], k_seg_begin[k_seg_k], 0},
+                {k_seg_begin[k_seg_k], k_seg_begin[k_seg_v], 1},
+                {k_seg_begin[k_seg_v], k_seg_begin[k_seg_k_dyn], 2},
+                {k_seg_begin[k_seg_k_dyn], k_seg_begin[k_seg_v_dyn], 1},
+                {k_seg_begin[k_seg_v_dyn], k_seg_begin[k_num_segs], 2},
+            };
+            const DensePart single_part{0, r_rows, 0};
+            const int n_wproj_parts = single ? 1 : (layer.full ? 5 : 3);
+            if (!try_quant_dense(layer.wproj, pf.xin, single ? 1 : 3, pf.proj, r_rows, t_len,
+                                 single ? &single_part : k_wproj_parts, n_wproj_parts, !single)) {
+                const auto* wp = static_cast<const uint16_t*>(bf16_rows(layer.wproj));
+                if (single) {
+                    gemm_bf16(pf.xin, k_hidden, wp, k_hidden, pf.proj, r_rows, false, t_len, r_rows,
                               k_hidden);
+                } else {
+                    for (int pi = 0; pi < n_wproj_parts; ++pi) {
+                        const DensePart& part = k_wproj_parts[pi];
+                        gemm_bf16(pf.xin + static_cast<std::size_t>(part.input) * slab, k_hidden,
+                                  wp + static_cast<std::size_t>(part.begin) * k_hidden, k_hidden,
+                                  pf.proj + part.begin, r_rows, false, t_len, part.end - part.begin,
+                                  k_hidden);
+                    }
                 }
             }
 
@@ -419,9 +554,13 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
                 }
             }
 
-            const void* wo_bf16 = bf16_rows(layer.wo);
-            gemm_bf16(pf.attn_out, k_q_heads * k_head_dim, wo_bf16, k_q_heads * k_head_dim,
-                      pf.wo_out, k_hidden, false, t_len, k_hidden, k_q_heads * k_head_dim);
+            const DensePart wo_part{0, k_hidden, 0};
+            if (!try_quant_dense(layer.wo, pf.attn_out, 1, pf.wo_out, k_hidden, t_len, &wo_part, 1,
+                                 false)) {
+                const void* wo_bf16 = bf16_rows(layer.wo);
+                gemm_bf16(pf.attn_out, k_q_heads * k_head_dim, wo_bf16, k_q_heads * k_head_dim,
+                          pf.wo_out, k_hidden, false, t_len, k_hidden, k_q_heads * k_head_dim);
+            }
             dense::static_conv(pf.wo_out, k_hidden, t_len, k_hidden, layer.attn_conv,
                                state.conv_attn_at(v), pf.y, stream);
             dense::conv_state_update(state.conv_attn_at(v), pf.wo_out, k_hidden, t_len, k_hidden,
