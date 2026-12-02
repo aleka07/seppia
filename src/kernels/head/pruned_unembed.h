@@ -14,18 +14,23 @@ namespace seppia::kernels::head::pruned {
 inline constexpr int k_hidden = arch::k_hidden;
 inline constexpr int k_max_rows = 8;
 inline constexpr int k_words_per_plane = k_hidden / 32;
+inline constexpr int k_k_tiles = k_hidden / 256;
 inline constexpr int k_pass1_ctas = 164;
 inline constexpr std::size_t k_align_bytes = 256;
 
 static_assert(k_hidden == 2304 && (k_hidden % 256) == 0);
-static_assert(k_words_per_plane == 72 && (k_words_per_plane % 8) == 0);
+static_assert(k_words_per_plane == 72 && k_k_tiles == 9);
 
 struct IndexBytes {
     std::size_t plane01_bytes = 0;
     std::size_t plane2_bytes = 0;
     std::size_t plane3_bytes = 0;
-    std::size_t meta01_bytes = 0;
-    std::size_t meta23_bytes = 0;
+    std::size_t meta012_bytes = 0;
+    std::size_t meta2b_bytes = 0;
+    std::size_t r23_w_bytes = 0;
+    std::size_t meta3_bytes = 0;
+    std::size_t mu_bytes = 0;
+    std::size_t mu_acc_bytes = 0;
     std::size_t total_bytes = 0;
 };
 
@@ -33,8 +38,13 @@ struct Index {
     uint32_t* plane01 = nullptr;
     uint32_t* plane2 = nullptr;
     uint32_t* plane3 = nullptr;
-    float* meta01 = nullptr;
-    float* meta23 = nullptr;
+    float* meta012 = nullptr;
+    float* meta2b = nullptr;
+    uint32_t* r2_w = nullptr;
+    uint32_t* r3_w = nullptr;
+    float* meta3 = nullptr;
+    float* mu = nullptr;
+    double* mu_acc = nullptr;
     int rows = 0;
     int cols = 0;
 };
@@ -59,14 +69,27 @@ static_assert(std::is_trivially_copyable_v<Stats>);
 constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
     if (rows <= 0 || cols != k_hidden) return IndexBytes{};
     const std::size_t v = static_cast<std::size_t>(rows);
+    const std::size_t v16 = math::align_up(v, static_cast<std::size_t>(16));
+    const std::size_t p01 =
+        math::align_up(v16 * 2 * k_words_per_plane * sizeof(uint32_t), k_align_bytes);
     const std::size_t p1 = math::align_up(v * k_words_per_plane * sizeof(uint32_t), k_align_bytes);
-    const std::size_t p01 = math::align_up(v * 2 * k_words_per_plane * sizeof(uint32_t), k_align_bytes);
     const std::size_t m4 = math::align_up(v * 4 * sizeof(float), k_align_bytes);
-    return IndexBytes{p01, p1, p1, m4, m4, p01 + 2 * p1 + 2 * m4};
+    const std::size_t m2 = math::align_up(v * 2 * sizeof(float), k_align_bytes);
+    const std::size_t rw = math::align_up(v * sizeof(uint32_t), k_align_bytes);
+    const std::size_t mu_b =
+        math::align_up(static_cast<std::size_t>(k_hidden) * sizeof(float), k_align_bytes);
+    const std::size_t acc_b =
+        math::align_up(static_cast<std::size_t>(k_hidden) * sizeof(double), k_align_bytes);
+    return IndexBytes{p01, p1, p1, m4, m2, 2 * rw, m4, mu_b, acc_b,
+                      p01 + 2 * p1 + 2 * m4 + m2 + 2 * rw + mu_b + acc_b};
 }
 
+inline constexpr std::size_t k_bplanes_bytes =
+    static_cast<std::size_t>(k_max_rows) * 2 * k_k_tiles * 32 * 2 * sizeof(uint32_t);
+
 inline constexpr std::size_t k_header_bytes = math::align_up(
-    sizeof(float) * (2 * k_max_rows + k_max_rows + k_max_rows * k_pass1_ctas) +
+    k_bplanes_bytes +
+        sizeof(float) * (6 * k_max_rows + k_max_rows * k_pass1_ctas) +
         sizeof(uint64_t) * k_max_rows +
         sizeof(int32_t) * (k_max_rows * k_pass1_ctas) +
         sizeof(uint32_t) * 16,
@@ -75,8 +98,8 @@ inline constexpr std::size_t k_header_bytes = math::align_up(
 constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     if (max_m <= 0 || max_m > k_max_rows || rows <= 0) return 0;
     const std::size_t v = static_cast<std::size_t>(rows);
-    const std::size_t est =
-        math::align_up(static_cast<std::size_t>(max_m) * v * sizeof(float), k_align_bytes);
+    const std::size_t est_slots = static_cast<std::size_t>(max_m < 2 ? 2 : max_m);
+    const std::size_t est = math::align_up(est_slots * v * sizeof(float), k_align_bytes);
     const std::size_t surv_rows = math::align_up(3 * v * sizeof(int32_t), k_align_bytes);
     const std::size_t surv_masks = math::align_up(3 * v * sizeof(uint8_t), k_align_bytes);
     return k_header_bytes + est + surv_rows + surv_masks;
@@ -86,6 +109,8 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hi
     const IndexBytes b = index_bytes(rows, cols);
     if (!base || b.total_bytes == 0 || bytes < b.total_bytes) return Index{};
     auto* p = static_cast<uint8_t*>(base);
+    const std::size_t rw = math::align_up(static_cast<std::size_t>(rows) * sizeof(uint32_t),
+                                          k_align_bytes);
     Index idx{};
     idx.plane01 = reinterpret_cast<uint32_t*>(p);
     p += b.plane01_bytes;
@@ -93,9 +118,19 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hi
     p += b.plane2_bytes;
     idx.plane3 = reinterpret_cast<uint32_t*>(p);
     p += b.plane3_bytes;
-    idx.meta01 = reinterpret_cast<float*>(p);
-    p += b.meta01_bytes;
-    idx.meta23 = reinterpret_cast<float*>(p);
+    idx.meta012 = reinterpret_cast<float*>(p);
+    p += b.meta012_bytes;
+    idx.meta2b = reinterpret_cast<float*>(p);
+    p += b.meta2b_bytes;
+    idx.r2_w = reinterpret_cast<uint32_t*>(p);
+    p += rw;
+    idx.r3_w = reinterpret_cast<uint32_t*>(p);
+    p += rw;
+    idx.meta3 = reinterpret_cast<float*>(p);
+    p += b.meta3_bytes;
+    idx.mu = reinterpret_cast<float*>(p);
+    p += b.mu_bytes;
+    idx.mu_acc = reinterpret_cast<double*>(p);
     idx.rows = rows;
     idx.cols = cols;
     return idx;
