@@ -88,6 +88,10 @@ __device__ __forceinline__ uint32_t bf16x2_to_clamped_half2(uint32_t w) {
     return clamped_half2(bf16_lo_to_f32(w), bf16_hi_to_f32(w));
 }
 
+__device__ __forceinline__ float tc_sigmoid(float x) {
+    return 1.0f / (1.0f + ex2_approx_ftz(-x * k_log2e));
+}
+
 constexpr int tc_min_blocks(bool full) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
     return full ? 1 : 2;
@@ -130,6 +134,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     const int cs = p.use_cluster ? cs_grid : max(1, min(cs_grid, ntiles <= 2 ? 1 : ntiles));
     if (rank >= cs) return;
     const bool owner = (rank == 0);
+    const int tile_rank = (cs > 1) ? (cs - 1 - rank) : 0;
     const int proj_cols = p.proj_cols;
     auto* const kc = static_cast<CacheT*>(p.k_cache);
     auto* const vc = static_cast<CacheT*>(p.v_cache);
@@ -212,7 +217,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     const int rdst = rkv * k_kt * k_d + rkey0 * k_d + (rkv ? rch : (rch ^ (rkey0 & 7))) * 16;
 
     auto issue_raw = [&](int t) {
-        const int base = rank * k_kt + t * cs * k_kt;
+        const int base = tile_rank * k_kt + t * cs * k_kt;
         if (base < l_old) {
             char* const dst = raw + (t % k_nraw) * k_rawb + rdst;
 #pragma unroll
@@ -288,7 +293,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     } else {
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
-        if (rank * k_kt < l_old) issue_bf16(0, rank * k_kt);
+        if (tile_rank * k_kt < l_old) issue_bf16(0, tile_rank * k_kt);
     }
 
     auto tau_of = [&](int t) { return log_scale_tau(p0 + t, p.log_scaling != 0); };
@@ -319,13 +324,14 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     }
     for (int i = tid; i < (k_nrp - k_rows) * k_d / 2; i += k_nt) sm[L::k_qb + k_rows * k_d / 2 + i] = 0.0f;
     for (int i = tid; i < (k_nrp - k_rows) * k_rel_dim; i += k_nt) sm[L::k_reld + k_rows * k_rel_dim + i] = 0.0f;
+    if (owner) {
+        owner_conv<M, Full>(sm + L::k_st, sm + L::k_x, sm + L::k_w, sm + L::k_dyn, sm + L::k_nkf,
+                            sm + L::k_nst, tid);
+    }
     __syncthreads();
 
     if (owner) {
         float* nkf = sm + L::k_nkf;
-        owner_conv<M, Full>(sm + L::k_st, sm + L::k_x, sm + L::k_w, sm + L::k_dyn, nkf,
-                            sm + L::k_nst, tid);
-        __syncthreads();
         for (int pr = warp; pr < 2 * M; pr += k_nw) {
             const int kv = pr / M;
             const int m = pr % M;
@@ -511,7 +517,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             for (int v = 0; v < 4; ++v) {
                 const int key = km * 16 + gid + (v >> 1) * 8;
                 const int row = r0 + (v & 1);
-                const float pf = exp2f(sv[v] - ((v & 1) ? mx1 : mx0));
+                const float pf = ex2_approx_ftz(sv[v] - ((v & 1) ? mx1 : mx0));
                 const __half h = __float2half_rn(pf);
                 ps[row * k_pstride + key] = h;
                 ps[(k_nrp + row) * k_pstride + key] = __float2half_rn(pf - __half2float(h));
@@ -537,11 +543,11 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 it[k] = k < nk ? itm[k * k_nrp + r] : make_float2(k_neg_init, 0.0f);
                 mn = fmaxf(mn, it[k].x);
             }
-            const float sc = exp2f(rmax[r] - mn);
+            const float sc = ex2_approx_ftz(rmax[r] - mn);
             float l = rsum[r] * sc;
 #pragma unroll
             for (int k = 0; k < k_km; ++k) {
-                const float fk = exp2f(it[k].x - mn);
+                const float fk = ex2_approx_ftz(it[k].x - mn);
                 rf[k * k_nrp + r] = fk;
                 l += it[k].y * fk;
             }
@@ -614,7 +620,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
 
     if constexpr (F8) {
         int t = 0;
-        for (int base = rank * k_kt; base < l_old; base += cs * k_kt, ++t) {
+        for (int base = tile_rank * k_kt; base < l_old; base += cs * k_kt, ++t) {
             cp_async_wait<k_nraw - 1>();
             __syncthreads();
             expand_v(t % k_nraw);
@@ -625,7 +631,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         }
     } else {
         int st = 0;
-        for (int base = rank * k_kt; base < l_old; base += cs * k_kt, st ^= 1) {
+        for (int base = tile_rank * k_kt; base < l_old; base += cs * k_kt, st ^= 1) {
             cp_async_wait<0>();
             convert_v(st);
             __syncthreads();
@@ -672,14 +678,14 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             if (r0 < k_rows) {
                 const float sink0 = sm[L::k_sink + r0] * k_log2e;
                 const float mx0 = fmaxf(sink0, rmax[r0]);
-                f0 = exp2f(rmax[r0] - mx0);
-                l0 = exp2f(sink0 - mx0) + rsum[r0] * f0;
+                f0 = ex2_approx_ftz(rmax[r0] - mx0);
+                l0 = ex2_approx_ftz(sink0 - mx0) + rsum[r0] * f0;
             }
             if (r0 + 1 < k_rows) {
                 const float sink1 = sm[L::k_sink + r0 + 1] * k_log2e;
                 const float mx1 = fmaxf(sink1, rmax[r0 + 1]);
-                f1 = exp2f(rmax[r0 + 1] - mx1);
-                l1 = exp2f(sink1 - mx1) + rsum[r0 + 1] * f1;
+                f1 = ex2_approx_ftz(rmax[r0 + 1] - mx1);
+                l1 = ex2_approx_ftz(sink1 - mx1) + rsum[r0 + 1] * f1;
             }
 #pragma unroll
             for (int v = 0; v < 4; ++v) {
@@ -689,7 +695,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                     const float gl = __ldcg(
                         p.proj + static_cast<std::size_t>(row / k_gqa) * proj_cols + k_off_gate +
                         (g * k_gqa + row % k_gqa) * k_d + dim);
-                    const float gate = 1.0f / (1.0f + expf(-gl));
+                    const float gate = tc_sigmoid(gl);
                     const float a = oacc[n][v] * ((v & 1) ? f1 : f0);
                     const float l = (v & 1) ? l1 : l0;
                     p.out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d +
@@ -778,15 +784,15 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             float mx = sink;
 #pragma unroll
             for (int q = 0; q < k_cs; ++q) mx = fmaxf(mx, ml[q].x);
-            float l = exp2f(sink - mx);
+            float l = ex2_approx_ftz(sink - mx);
             float a = 0.0f;
 #pragma unroll
             for (int q = 0; q < k_cs; ++q) {
-                const float f = exp2f(ml[q].x - mx);
+                const float f = ex2_approx_ftz(ml[q].x - mx);
                 l += ml[q].y * f;
-                a += ov[q] * f;
+                a = fmaf(ov[q], f, a);
             }
-            const float gate = 1.0f / (1.0f + expf(-sm[L::k_gate + tid]));
+            const float gate = tc_sigmoid(sm[L::k_gate + tid]);
             p.out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d + (g * k_gqa + row % k_gqa) * k_d + dim] =
                 __float2bfloat16_rn(round_bf16(a / l) * gate);
         }
@@ -827,21 +833,19 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     if (tid == 0) p.counters[1 + g] = 0u;
 
     float* const w_merge = sm + k_rows * k_d;
-    for (int row = tid; row < k_rows; row += k_nt) {
+    for (int row = tid >> 4; row < k_rows; row += k_nt / 16) {
+        const int q = tid & 15;
         const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
         const float sink = sm[L::k_sink + row] * k_log2e;
-        float mx = sink;
-        for (int q = 0; q < cs; ++q) mx = fmaxf(mx, __ldcg(src + q * k_rows * k_pstr + k_d));
-        float l = exp2f(sink - mx);
-        float* const wr = w_merge + row * k_cs;
-        for (int q = 0; q < cs; ++q) {
-            const float2 ql = __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d));
-            const float f = exp2f(ql.x - mx);
-            wr[q] = f;
-            l += ql.y * f;
-        }
-        const float inv_l = 1.0f / l;
-        for (int q = 0; q < cs; ++q) wr[q] *= inv_l;
+        const float2 ql = (q < cs) ? __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d))
+                                   : make_float2(k_neg_init, 0.0f);
+        float mx = fmaxf(sink, ql.x);
+        const uint32_t mask = lane_group_mask<16>();
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
+        const float f = (q < cs) ? ex2_approx_ftz(ql.x - mx) : 0.0f;
+        const float l = ex2_approx_ftz(sink - mx) + group_reduce_sum<16>(ql.y * f);
+        if (q < cs) w_merge[row * k_cs + q] = f * __fdividef(1.0f, l);
     }
     __syncthreads();
 
@@ -863,10 +867,10 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         const int hq = g * k_gqa + row % k_gqa;
         const float4 gl = __ldcg(reinterpret_cast<const float4*>(
             p.proj + static_cast<std::size_t>(tok) * proj_cols + k_off_gate + hq * k_d + 4 * d4));
-        const float y0 = round_bf16(o.x) * (1.0f / (1.0f + expf(-gl.x)));
-        const float y1 = round_bf16(o.y) * (1.0f / (1.0f + expf(-gl.y)));
-        const float y2 = round_bf16(o.z) * (1.0f / (1.0f + expf(-gl.z)));
-        const float y3 = round_bf16(o.w) * (1.0f / (1.0f + expf(-gl.w)));
+        const float y0 = round_bf16(o.x) * tc_sigmoid(gl.x);
+        const float y1 = round_bf16(o.y) * tc_sigmoid(gl.y);
+        const float y2 = round_bf16(o.z) * tc_sigmoid(gl.z);
+        const float y3 = round_bf16(o.w) * tc_sigmoid(gl.w);
         reinterpret_cast<uint2*>(p.out + (static_cast<std::size_t>(tok) * k_hq + hq) * k_d)[d4] =
             make_uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
     }
@@ -897,7 +901,6 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                     p.counters[0] = 0u;
                 }
             }
-            __syncthreads();
         }
     }
 }

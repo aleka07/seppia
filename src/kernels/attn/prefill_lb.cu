@@ -6,27 +6,43 @@
 namespace seppia::kernels::attn::detail {
 namespace {
 
-constexpr int k_pf_rows = k_nw * 16;
-constexpr int k_pf_stage = 4;
 constexpr int k_nfrag = 16;
 
-template <class Codec>
+template <class Codec, bool FusedRel>
+constexpr int pf_nt_of() {
+    return (FusedRel && Codec::k_key_block_bytes == kvf::i8::k_bytes) ? 384 : 256;
+}
+
+template <class Codec, bool FusedRel>
 struct PfLbSmem {
+    static constexpr int k_pf_nt = pf_nt_of<Codec, FusedRel>();
+    static constexpr int k_pf_nw = k_pf_nt / 32;
+    static constexpr int k_pf_rows = k_pf_nw * 16;
+    static constexpr int k_stage = (k_pf_nt == 384) ? 3 : 4;
+    static constexpr int k_stg_pipe = (k_pf_nt == 384) ? 3 : 2;
     static constexpr int k_blkb =
         static_cast<int>(Codec::k_key_block_bytes + Codec::k_val_block_bytes);
     static constexpr int k_qhs = k_d + 8;
     static constexpr int k_qh = 0;
+    static constexpr int k_qsum = 2 * k_pf_nw * 16 * k_qhs;
     static constexpr int k_stg = 0;
-    static constexpr int k_qsum = 2 * k_nw * 16 * k_qhs;
-    static constexpr int k_dec = ((2 * k_pf_stage * k_blkb) + 15) & ~15;
-    static constexpr int k_dks = k_dec + 2 * k_pf_stage * k_nfrag * 32 * 16;
+    static constexpr int k_dec = ((k_stg_pipe * k_stage * k_blkb) + 15) & ~15;
+    static constexpr int k_dks = k_dec + 2 * k_stage * k_nfrag * 32 * 16;
     static constexpr int k_ob = 0;
-    static constexpr std::size_t k_bytes = static_cast<std::size_t>(std::max({
-        k_qsum + 4 * k_nw * 16,
-        k_dks + 2 * k_pf_stage * 32 * 8,
-        4 * k_nw * 16 * k_d,
-    }));
+    static constexpr int k_union_end = (std::max({
+        k_qsum + 4 * k_pf_nw * 16,
+        k_dks + 2 * k_stage * 32 * 8,
+        4 * k_pf_nw * 8 * k_d,
+    }) + 15) & ~15;
+    static constexpr int k_rel = k_union_end;
+    static constexpr std::size_t k_bytes =
+        static_cast<std::size_t>(k_rel + (FusedRel ? 2 * k_pf_rows * k_rel_dim : 0));
+    static_assert(k_bytes <= 101376);
 };
+
+__device__ __forceinline__ constexpr int swiz_chunk(int c, int data_chunks, int lane_chunks) {
+    return c < data_chunks ? ((c % lane_chunks) * 32 + (c / lane_chunks)) : c;
+}
 
 __device__ __forceinline__ void mma_u4_f16(float (&c)[4], const uint4& a, uint32_t b0,
                                            uint32_t b1) {
@@ -35,12 +51,18 @@ __device__ __forceinline__ void mma_u4_f16(float (&c)[4], const uint4& a, uint32
 }
 
 template <class Codec, bool FusedRel>
-__global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
-    using L = PfLbSmem<Codec>;
+__global__ void __launch_bounds__(pf_nt_of<Codec, FusedRel>(), 1) lb_prefill_kernel(const Prefill p) {
+    using L = PfLbSmem<Codec, FusedRel>;
     using Regs = typename Codec::BlockRegs;
+    constexpr int k_pf_nt = L::k_pf_nt;
+    constexpr int k_pf_rows = L::k_pf_rows;
+    constexpr int k_stage = L::k_stage;
+    constexpr int k_stg_pipe = L::k_stg_pipe;
     constexpr int k_blkb = L::k_blkb;
     constexpr int k_kb = static_cast<int>(Codec::k_key_block_bytes);
-    constexpr int k_vb = static_cast<int>(Codec::k_val_block_bytes);
+    constexpr int k_k_chunks = k_kb / 16;
+    constexpr int k_tot_chunks = k_blkb / 16;
+    constexpr int k_cpb = k_pf_nt / k_stage;
 
     extern __shared__ __align__(16) char smc[];
     const int g = blockIdx.y;
@@ -56,6 +78,22 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
     const auto* const kc = static_cast<const char*>(p.k);
     const auto* const vc = static_cast<const char*>(p.v);
     const auto* const q_ptr = static_cast<const __nv_bfloat16*>(p.q);
+    const auto* const rel_ptr = static_cast<const uint16_t*>(p.rel);
+    auto* const rel_s = reinterpret_cast<uint16_t*>(smc + L::k_rel);
+
+    if constexpr (FusedRel) {
+        for (int i = tid; i < k_pf_rows * (k_rel_dim / 8); i += k_pf_nt) {
+            const int r = i >> 1;
+            const int h8 = i & 1;
+            const int row_idx = r0 + r;
+            if (row_idx < rows) {
+                const std::size_t h_idx =
+                    static_cast<std::size_t>(row_idx / k_gqa) * k_hq + g * k_gqa + (row_idx % k_gqa);
+                cp_async16(rel_s + r * k_rel_dim + h8 * 8, rel_ptr + h_idx * k_rel_dim + h8 * 8);
+            }
+        }
+        cp_async_commit();
+    }
 
     auto* const qh = reinterpret_cast<__half*>(smc + L::k_qh) + warp * 16 * L::k_qhs;
     auto* const qsm = reinterpret_cast<float*>(smc + L::k_qsum) + warp * 16;
@@ -87,27 +125,34 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
                 qb[nn][ks][h] = *reinterpret_cast<const uint32_t*>(
                     qh + (8 * nn + gid) * L::k_qhs + 16 * ks + 2 * t4 + 8 * h);
             }
-    LbSoft<2> st;
+    LbSoft<2> st{};
     st.init([&](int row) { return koff_of<Codec>(qsm[row]); }, lane);
+    if constexpr (FusedRel) cp_async_wait<0>();
     __syncthreads();
 
     const int t_hi = min(p.tokens - 1, (r0 + k_pf_rows - 1) / k_gqa);
     const int nb = (p.pos0 + t_hi + 1 + k_lb_blk - 1) / k_lb_blk;
-    const int ng = (nb + k_pf_stage - 1) / k_pf_stage;
-    constexpr int k_cpb = k_nt / k_pf_stage;
+    const int ng = (nb + k_stage - 1) / k_stage;
     const int ibb = tid / k_cpb;
     const int ic = tid % k_cpb;
 
-    auto issue = [&](int stage, int grp) {
-        const int b = grp * k_pf_stage + ibb;
+    // Swizzles each lane's 16B K/V chunks into 32-lane stripes so decode_stage LDS.128 has zero bank conflicts.
+    auto issue = [&](int slot, int grp) {
+        const int b = grp * k_stage + ibb;
         if (b < nb) {
-            char* const dst = smc + L::k_stg + (static_cast<std::size_t>(stage) * k_pf_stage + ibb) * k_blkb;
+            char* const dst = smc + L::k_stg + (static_cast<std::size_t>(slot) * k_stage + ibb) * k_blkb;
             const char* const ksrc = kc + (static_cast<std::size_t>(b) * k_hkv + g) * k_kb;
-            const char* const vsrc = vc + (static_cast<std::size_t>(b) * k_hkv + g) * k_vb;
+            const char* const vsrc = vc + (static_cast<std::size_t>(b) * k_hkv + g) * Codec::k_val_block_bytes;
 #pragma unroll
-            for (int c = ic; c < k_blkb / 16; c += k_cpb) {
-                cp_async16(dst + 16 * c,
-                           c < k_kb / 16 ? (ksrc + 16 * c) : (vsrc + 16 * (c - k_kb / 16)));
+            for (int c = ic; c < k_tot_chunks; c += k_cpb) {
+                if (c < k_k_chunks) {
+                    const int dc = swiz_chunk(c, Regs::k_k_data_chunks, Regs::k_k_lane_chunks);
+                    cp_async16(dst + 16 * dc, ksrc + 16 * c);
+                } else {
+                    const int vc_i = c - k_k_chunks;
+                    const int dc = swiz_chunk(vc_i, Regs::k_v_data_chunks, Regs::k_v_lane_chunks);
+                    cp_async16(dst + k_kb + 16 * dc, vsrc + 16 * vc_i);
+                }
             }
         }
         cp_async_commit();
@@ -115,7 +160,57 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
 
     auto* const dec = reinterpret_cast<uint4*>(smc + L::k_dec) + lane;
     auto* const dks = reinterpret_cast<float2*>(smc + L::k_dks) + lane;
-    const auto* const rel = static_cast<const uint16_t*>(p.rel);
+
+    auto decode_stage = [&](int grp) {
+        if constexpr (k_pf_nt == 384) {
+            const int bb = warp >> 2;
+            const int role = warp & 3;
+            if (grp * k_stage + bb >= nb) return;
+            const char* const blk =
+                smc + L::k_stg + (static_cast<std::size_t>(grp % k_stg_pipe) * k_stage + bb) * k_blkb;
+            uint4* const o = dec + ((grp & 1) * k_stage + bb) * k_nfrag * 32;
+            if (role < 2) {
+                const int kk0 = role * 2;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    uint32_t a0[4], a1[4];
+                    Regs::k_frags_smem(blk, lane, kk0 + j, a0, a1);
+                    o[(2 * (kk0 + j)) * 32] = make_uint4(a0[0], a0[1], a0[2], a0[3]);
+                    o[(2 * (kk0 + j) + 1) * 32] = make_uint4(a1[0], a1[1], a1[2], a1[3]);
+                }
+                if (role == 0) {
+                    const float2 ks = Regs::k_scale_smem(blk, lane);
+                    dks[((grp & 1) * k_stage + bb) * 32] =
+                        make_float2(ks.x * Codec::k_score_scale, ks.y * Codec::k_score_scale);
+                }
+            } else {
+                const int half = role - 2;
+                Regs::v_half_smem(blk + k_kb, lane, half, o + (8 + 4 * half) * 32);
+            }
+        } else {
+            const int bb = warp >> 1;
+            if (grp * k_stage + bb >= nb) return;
+            const char* const blk =
+                smc + L::k_stg + (static_cast<std::size_t>(grp & 1) * k_stage + bb) * k_blkb;
+            uint4* const o = dec + ((grp & 1) * k_stage + bb) * k_nfrag * 32;
+            if ((warp & 1) == 0) {
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    uint32_t a0[4], a1[4];
+                    Regs::k_frags_smem(blk, lane, kk, a0, a1);
+                    o[(2 * kk) * 32] = make_uint4(a0[0], a0[1], a0[2], a0[3]);
+                    o[(2 * kk + 1) * 32] = make_uint4(a1[0], a1[1], a1[2], a1[3]);
+                }
+                const float2 ks = Regs::k_scale_smem(blk, lane);
+                dks[((grp & 1) * k_stage + bb) * 32] =
+                    make_float2(ks.x * Codec::k_score_scale, ks.y * Codec::k_score_scale);
+            } else {
+                Regs::v_half_smem(blk + k_kb, lane, 0, o + 8 * 32);
+                Regs::v_half_smem(blk + k_kb, lane, 1, o + 12 * 32);
+            }
+        }
+    };
+
     const auto* const rp = static_cast<const float*>(p.aux);
     auto fix = [&](int kbase, int key, int row, float sc) {
         const int row_idx = rw + row;
@@ -123,56 +218,33 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
         const int d = p.pos0 + t - (kbase + key);
         const bool ok = row_idx < rows && d >= 0;
         if (ok && d < k_rel_extent) {
-            const std::size_t h_idx = static_cast<std::size_t>(t) * k_hq + g * k_gqa + (row_idx % k_gqa);
             float rb;
             if constexpr (FusedRel) {
-                const uint4* r4 = reinterpret_cast<const uint4*>(rel + h_idx * k_rel_dim);
-                const uint4 v0 = __ldg(r4 + 0);
-                const uint4 v1 = __ldg(r4 + 1);
-                const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                const uint4* r4 = reinterpret_cast<const uint4*>(rel_s + (warp * 16 + row) * k_rel_dim);
                 float acc = 0.0f;
 #pragma unroll
-                for (int j = 0; j < k_rel_dim; ++j) {
-                    const float x = (j & 1) ? bf16_hi_to_f32(w[j >> 1]) : bf16_lo_to_f32(w[j >> 1]);
-                    acc = fmaf(x, round_bf16(__ldg(rp + j * k_rel_extent + d)), acc);
+                for (int c4 = 0; c4 < 2; ++c4) {
+                    const uint4 v = r4[c4];
+                    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float x = (j & 1) ? bf16_hi_to_f32(w[j >> 1]) : bf16_lo_to_f32(w[j >> 1]);
+                        acc = fmaf(x, round_bf16(__ldg(rp + (8 * c4 + j) * k_rel_extent + d)), acc);
+                    }
                 }
                 rb = round_bf16(acc);
             } else {
-                rb = bf16_bits_to_f32(rel[h_idx * k_rel_extent + d]);
+                const std::size_t h_idx =
+                    static_cast<std::size_t>(t) * k_hq + g * k_gqa + (row_idx % k_gqa);
+                rb = bf16_bits_to_f32(rel_ptr[h_idx * k_rel_extent + d]);
             }
             sc = fmaf(rb, k_log2e, sc);
         }
         return ok ? sc : -INFINITY;
     };
+
     const bool real_rows = (rw + 16 <= rows);
     const int far_lim = p.pos0 + rw / k_gqa - k_rel_extent - (k_lb_blk - 1);
-
-    auto decode_stage = [&](int grp) {
-        const int bb = warp >> 1;
-        if (grp * k_pf_stage + bb >= nb) return;
-        const char* blk = smc + L::k_stg + (static_cast<std::size_t>(grp & 1) * k_pf_stage + bb) * k_blkb;
-        uint4* const o = dec + ((grp & 1) * k_pf_stage + bb) * k_nfrag * 32;
-        Regs r;
-        if ((warp & 1) == 0) {
-            r.template load_k<false>(blk, lane, 0);
-#pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
-                uint32_t a0[4], a1[4];
-                r.k_frags(kk, a0, a1);
-                o[(2 * kk) * 32] = make_uint4(a0[0], a0[1], a0[2], a0[3]);
-                o[(2 * kk + 1) * 32] = make_uint4(a1[0], a1[1], a1[2], a1[3]);
-            }
-            dks[((grp & 1) * k_pf_stage + bb) * 32] = r.k_scale();
-        } else {
-            r.template load_v<false>(blk + k_kb, lane, 0);
-#pragma unroll
-            for (int dt = 0; dt < 8; ++dt) {
-                uint32_t a[4];
-                r.v_frag(dt, a);
-                o[(8 + dt) * 32] = make_uint4(a[0], a[1], a[2], a[3]);
-            }
-        }
-    };
 
     if (ng > 0) issue(0, 0);
     if (ng > 1) issue(1, 1);
@@ -180,30 +252,41 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
     else if (ng > 0) cp_async_wait<0>();
     __syncthreads();
     if (ng > 0) decode_stage(0);
+    if constexpr (k_stg_pipe == 3) {
+        if (ng > 2) issue(2, 2);
+    }
 
 #pragma unroll 1
     for (int grp = 0; grp < ng; ++grp) {
-        cp_async_wait<0>();
-        __syncthreads();
-        if (grp + 2 < ng) issue(grp & 1, grp + 2);
-        const uint4* const dcur = dec + (grp & 1) * k_pf_stage * k_nfrag * 32;
-        const float2* const kcur = dks + (grp & 1) * k_pf_stage * 32;
-        const int nv = min(k_pf_stage, nb - grp * k_pf_stage);
+        if constexpr (k_stg_pipe == 3) {
+            if (grp + 2 < ng) cp_async_wait<1>();
+            else cp_async_wait<0>();
+            __syncthreads();
+            if (grp + 3 < ng) issue((grp + 3) % k_stg_pipe, grp + 3);
+        } else {
+            cp_async_wait<0>();
+            __syncthreads();
+            if (grp + 2 < ng) issue(grp & 1, grp + 2);
+        }
 
-        float s[k_pf_stage][2][4];
+        const uint4* const dcur = dec + (grp & 1) * k_stage * k_nfrag * 32;
+        const float2* const kcur = dks + (grp & 1) * k_stage * 32;
+        const int nv = min(k_stage, nb - grp * k_stage);
+
+        float s[k_stage][2][4];
 #pragma unroll
-        for (int bb = 0; bb < k_pf_stage; ++bb)
+        for (int bb = 0; bb < k_stage; ++bb)
 #pragma unroll
             for (int nn = 0; nn < 2; ++nn) s[bb][nn][0] = s[bb][nn][1] = s[bb][nn][2] = s[bb][nn][3] = 0.0f;
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk)
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                uint4 a[k_pf_stage];
+                uint4 a[k_stage];
 #pragma unroll
-                for (int bb = 0; bb < k_pf_stage; ++bb) a[bb] = dcur[(bb * k_nfrag + 2 * kk + j) * 32];
+                for (int bb = 0; bb < k_stage; ++bb) a[bb] = dcur[(bb * k_nfrag + 2 * kk + j) * 32];
 #pragma unroll
-                for (int bb = 0; bb < k_pf_stage; ++bb)
+                for (int bb = 0; bb < k_stage; ++bb)
 #pragma unroll
                     for (int nn = 0; nn < 2; ++nn) {
                         mma_u4_f16(s[bb][nn], a[bb], qb[nn][2 * kk + j][0], qb[nn][2 * kk + j][1]);
@@ -213,8 +296,8 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
 
         float mgrp[2][2] = {{st.m[0][0], st.m[0][1]}, {st.m[1][0], st.m[1][1]}};
 #pragma unroll
-        for (int bb = 0; bb < k_pf_stage; ++bb) {
-            const int kbase = (grp * k_pf_stage + bb) * k_lb_blk;
+        for (int bb = 0; bb < k_stage; ++bb) {
+            const int kbase = (grp * k_stage + bb) * k_lb_blk;
             const float2 ks = kcur[bb * 32];
 #pragma unroll
             for (int nn = 0; nn < 2; ++nn)
@@ -222,7 +305,7 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
                 for (int v = 0; v < 4; ++v) {
                     float sc = s[bb][nn][v];
                     if constexpr (Codec::k_key_offset != 0.0f) sc += st.qsum[nn][v & 1];
-                    s[bb][nn][v] = sc * ((v >> 1) ? ks.y : ks.x) * Codec::k_score_scale;
+                    s[bb][nn][v] = sc * ((v >> 1) ? ks.y : ks.x);
                 }
             if (!(real_rows && kbase <= far_lim)) {
 #pragma unroll
@@ -251,7 +334,7 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
                 float mn = mgrp[nn][h];
 #pragma unroll
                 for (int o = 4; o < 32; o <<= 1) mn = fmaxf(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, o));
-                fac[nn][h] = exp2f(st.m[nn][h] - mn);
+                fac[nn][h] = ex2_approx_ftz(st.m[nn][h] - mn);
                 grow |= (mn > st.m[nn][h]);
                 st.m[nn][h] = mn;
                 st.l[nn][h] *= fac[nn][h];
@@ -266,18 +349,19 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
         }
 
 #pragma unroll
-        for (int bb = 0; bb < k_pf_stage; ++bb) {
+        for (int bb = 0; bb < k_stage; ++bb) {
             if (bb >= nv) break;
             uint32_t pb[2][2];
 #pragma unroll
             for (int nn = 0; nn < 2; ++nn)
 #pragma unroll
                 for (int k8 = 0; k8 < 2; ++k8) {
-                    const __half h0 = __float2half_rn(ex2_approx_ftz(s[bb][nn][2 * k8] - st.m[nn][0]));
-                    const __half h1 = __float2half_rn(ex2_approx_ftz(s[bb][nn][2 * k8 + 1] - st.m[nn][1]));
-                    st.l[nn][0] += __half2float(h0);
-                    st.l[nn][1] += __half2float(h1);
-                    pb[nn][k8] = movmatrix_x1(u_of(__halves2half2(h0, h1)));
+                    const uint32_t p2 = pack_f16x2(ex2_approx_ftz(s[bb][nn][2 * k8] - st.m[nn][0]),
+                                                   ex2_approx_ftz(s[bb][nn][2 * k8 + 1] - st.m[nn][1]));
+                    const float2 pf = unpack_f16x2(p2);
+                    st.l[nn][0] += pf.x;
+                    st.l[nn][1] += pf.y;
+                    pb[nn][k8] = movmatrix_x1(p2);
                 }
 #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
@@ -289,59 +373,66 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
     }
     __syncthreads();
 
-    auto* const ob = reinterpret_cast<float*>(smc + L::k_ob) + warp * 16 * k_d;
+    auto* const ob = reinterpret_cast<float*>(smc + L::k_ob) + warp * 8 * k_d;
     const auto* const proj = static_cast<const uint16_t*>(p.proj);
 #pragma unroll
-    for (int nn = 0; nn < 2; ++nn)
+    for (int nn = 0; nn < 2; ++nn) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             float l = st.l[nn][h];
 #pragma unroll
             for (int o = 4; o < 32; o <<= 1) l += __shfl_xor_sync(0xFFFFFFFFu, l, o);
-            const int row = 8 * nn + 2 * t4 + h;
-            const int row_idx = rw + row;
+            const int r = 2 * t4 + h;
+            const int row_idx = rw + 8 * nn + r;
             const float den = l + (row_idx < rows
-                                       ? exp2f(bf16_bits_to_f32(proj[static_cast<std::size_t>(row_idx / k_gqa) * p.proj_ld +
-                                                                     k_off_sink + g * k_gqa + (row_idx % k_gqa)]) *
-                                                   k_log2e -
-                                               st.m[nn][h])
+                                       ? ex2_approx_ftz(
+                                             bf16_bits_to_f32(proj[static_cast<std::size_t>(row_idx / k_gqa) * p.proj_ld +
+                                                                   k_off_sink + g * k_gqa + (row_idx % k_gqa)]) *
+                                                 k_log2e -
+                                             st.m[nn][h])
                                        : 0.0f);
             const float inv = 1.0f / den;
 #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
-                ob[row * k_d + 16 * dt + gid] = voff_add<Codec>(st.acc[dt][nn][h], l) * inv;
-                ob[row * k_d + 16 * dt + gid + 8] = voff_add<Codec>(st.acc[dt][nn][h + 2], l) * inv;
+                ob[r * k_d + 16 * dt + gid] = voff_add<Codec>(st.acc[dt][nn][h], l) * inv;
+                ob[r * k_d + 16 * dt + gid + 8] = voff_add<Codec>(st.acc[dt][nn][h + 2], l) * inv;
             }
         }
-    __syncwarp();
-    for (int r = 0; r < 16 && rw + r < rows; ++r) {
-        const int row_idx = rw + r;
-        const int t = row_idx / k_gqa;
-        const int hq = g * k_gqa + (row_idx % k_gqa);
-        float x[4];
+        __syncwarp();
+        for (int r = 0; r < 8 && rw + 8 * nn + r < rows; ++r) {
+            const int row_idx = rw + 8 * nn + r;
+            const int t = row_idx / k_gqa;
+            const int hq = g * k_gqa + (row_idx % k_gqa);
+            float x[4];
 #pragma unroll
-        for (int e = 0; e < 4; ++e) x[e] = ob[r * k_d + 4 * lane + e];
-        write_lb_row<Codec>(
-            x, static_cast<__nv_bfloat16*>(p.out) + (static_cast<std::size_t>(t) * k_hq + hq) * k_d,
-            [&](int dim) {
-                return bf16_bits_to_f32(proj[static_cast<std::size_t>(t) * p.proj_ld + k_off_gate + hq * k_d + dim]);
-            },
-            lane);
+            for (int e = 0; e < 4; ++e) x[e] = ob[r * k_d + 4 * lane + e];
+            write_lb_row<Codec>(
+                x, static_cast<__nv_bfloat16*>(p.out) + (static_cast<std::size_t>(t) * k_hq + hq) * k_d,
+                [&](int dim) {
+                    return bf16_bits_to_f32(proj[static_cast<std::size_t>(t) * p.proj_ld + k_off_gate + hq * k_d + dim]);
+                },
+                lane);
+        }
+        __syncwarp();
     }
 }
 
 template <class Codec, bool FusedRel>
 void launch_prefill_lb(const Prefill& args, cudaStream_t stream) {
+    using L = PfLbSmem<Codec, FusedRel>;
     static const bool attr_ok = [] {
         CUDA_CHECK(cudaFuncSetAttribute(lb_prefill_kernel<Codec, FusedRel>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(PfLbSmem<Codec>::k_bytes)));
+                                        static_cast<int>(L::k_bytes)));
+        CUDA_CHECK(cudaFuncSetAttribute(lb_prefill_kernel<Codec, FusedRel>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
         return true;
     }();
     (void)attr_ok;
-    const dim3 grid(static_cast<unsigned>((k_gqa * args.tokens + k_pf_rows - 1) / k_pf_rows),
+    const dim3 grid(static_cast<unsigned>((k_gqa * args.tokens + L::k_pf_rows - 1) / L::k_pf_rows),
                     static_cast<unsigned>(k_hkv));
-    lb_prefill_kernel<Codec, FusedRel><<<grid, k_nt, PfLbSmem<Codec>::k_bytes, stream>>>(args);
+    lb_prefill_kernel<Codec, FusedRel><<<grid, L::k_pf_nt, L::k_bytes, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }
 
