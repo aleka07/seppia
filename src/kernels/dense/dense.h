@@ -119,6 +119,15 @@ struct Router {
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
+void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts& facts,
+                const gpu::Paths& paths, Stream stream);
+
+void mix_pair_gates(const Mix& primary, const Mix& msg, const Gates& gate_args,
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& router_args,
+                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
 struct GateRows {
     const float* h[k_max_gates]{};
     const float* msg[k_max_gates]{};
