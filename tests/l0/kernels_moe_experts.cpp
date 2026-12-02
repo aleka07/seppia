@@ -703,6 +703,8 @@ int main() {
         ok &= test_prefill_moe(ctx, rng, w13_bf, w2_bf, weights::GateUpLayout::interleaved, 64);
         ok &= test_prefill_moe(ctx, rng, w13_q4k, w2_q80, weights::GateUpLayout::interleaved, 64);
         ok &= test_prefill_moe(ctx, rng, w13_q4k, w2_q80, weights::GateUpLayout::split, 64);
+        ok &= test_prefill_moe(ctx, rng, w13_nv, w2_nv, weights::GateUpLayout::interleaved, 400);
+        ok &= test_prefill_moe(ctx, rng, w13_mx, w2_mx, weights::GateUpLayout::interleaved, 400);
 
         ok &= test_prefill_moe_fp8(ctx, rng, w13_nv, w2_nv, 9);
         ok &= test_prefill_moe_fp8(ctx, rng, w13_nv, w2_nv, 200);
