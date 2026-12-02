@@ -78,6 +78,12 @@ void ArgParser::option(std::string name, std::string metavar, std::string help, 
     args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, std::move(choices), required, false});
 }
 
+void ArgParser::option(std::string name, std::string metavar, std::string help,
+                       std::vector<std::string>* out, bool required) {
+    if (metavar.empty()) metavar = upper_metavar(name);
+    args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, {}, required, false});
+}
+
 void ArgParser::option(std::string name, std::string metavar, std::string help, int* out, bool required) {
     if (metavar.empty()) metavar = upper_metavar(name);
     args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, {}, required, false});
@@ -138,6 +144,8 @@ void ArgParser::store(Arg& arg, const std::string& value) {
                                    "' (choose from " + list + ")");
                 }
                 *ptr = value;
+            } else if constexpr (std::is_same_v<Ptr, std::vector<std::string>*>) {
+                ptr->push_back(value);
             } else if constexpr (std::is_same_v<Ptr, int*>) {
                 if (!parse_int_strict(value, ptr)) {
                     throw ArgError("argument " + arg.name + ": invalid int value '" + value + "'");
@@ -322,10 +330,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--profile", "{auto,3090,4090,5090,none}",
               "GPU serving profile (default: auto)", &f.profile,
               enum_choices(gpu::k_preset_names));
-    ap.option("--dense", "FMT", "dense weight format (bf16, fp8, int8, int4, q4_k, ...)", &f.dense,
-              enum_choices(weights::k_dense_names));
-    ap.option("--kv", "{bf16,fp8,int8,k8v4,int4,fp4}", "full-attention KV cache format", &f.kv,
-              enum_choices(kv::k_format_names));
+    ap.option("--quant", "COMP=FMT[,...]",
+              "quantization spec (repeatable): dense=<fmt>, kv=<fmt>, vision={auto,bf16,fp8,int8}",
+              &f.quant);
     ap.option("--ctx", "N|auto", "maximum context tokens or 'auto'", &f.ctx);
     ap.option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
     ap.option("--drafter", "{none,dspark,ngram}", "speculative drafter kind", &f.drafter,
@@ -367,15 +374,40 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
         if (!p.has_value()) parse::fail("--profile", f.profile, "unknown profile");
         opt.preset = *p;
     }
-    if (ap.given("--dense")) {
-        const auto d = weights::parse_dense(f.dense);
-        if (!d.has_value()) parse::fail("--dense", f.dense, "unknown dense format");
-        opt.overrides.dense = *d;
-    }
-    if (ap.given("--kv")) {
-        const auto k = kv::parse(f.kv);
-        if (!k.has_value()) parse::fail("--kv", f.kv, "unknown KV format");
-        opt.overrides.kv = *k;
+    for (const std::string& raw : f.quant) {
+        std::size_t pos = 0;
+        while (pos <= raw.size()) {
+            const std::size_t comma = raw.find(',', pos);
+            const std::string_view item =
+                comma == std::string::npos
+                    ? std::string_view(raw).substr(pos)
+                    : std::string_view(raw).substr(pos, comma - pos);
+            const std::string_view part = parse::trim_ascii(item);
+            if (part.empty()) parse::fail("--quant", raw, "empty entry in quantization spec");
+            const std::size_t eq = part.find('=');
+            if (eq == std::string_view::npos) {
+                parse::fail("--quant", raw, "expected component=format (dense, kv, vision)");
+            }
+            const std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
+            const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
+            if (comp == "dense") {
+                const auto d = weights::parse_dense(fmt);
+                if (!d.has_value()) parse::fail("--quant", raw, "unknown dense format '" + fmt + "'");
+                opt.overrides.dense = *d;
+            } else if (comp == "kv") {
+                const auto k = kv::parse(fmt);
+                if (!k.has_value()) parse::fail("--quant", raw, "unknown KV format '" + fmt + "'");
+                opt.overrides.kv = *k;
+            } else if (comp == "vision") {
+                const auto v = gpu::parse_vision(fmt);
+                if (!v.has_value()) parse::fail("--quant", raw, "unknown vision format '" + fmt + "'");
+                opt.overrides.vision = *v;
+            } else {
+                parse::fail("--quant", raw, "unknown component '" + comp + "' (expected dense, kv, vision)");
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
     }
     if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);
     if (ap.given("--prefill-chunk")) opt.overrides.prefill_chunk_tokens = f.prefill_chunk;

@@ -30,7 +30,8 @@ bool test_patchify(const GpuContext& ctx, Rng& rng, int height, int width) {
     for (std::size_t v = 0; v < 256 && v < rgb.size(); ++v) rgb[v] = static_cast<uint8_t>(v);
 
     DeviceArray<uint8_t> d_rgb(rgb);
-    DeviceArray<uint16_t> d_out(std::vector<uint16_t>(static_cast<std::size_t>(out_rows) * vk::k_patch_dim, 0xFFFFu));
+    DeviceArray<uint16_t> d_out(
+        std::vector<uint16_t>(static_cast<std::size_t>(out_rows) * vk::k_patch_dim, 0xFFFFu));
     vk::patchify(d_rgb.get(), height, width, rows, cols, d_out.get(), out_rows, ctx.stream.get());
     ctx.sync();
 
@@ -45,15 +46,17 @@ bool test_patchify(const GpuContext& ctx, Rng& rng, int height, int width) {
                 const int y = row * vk::k_patch + e / 60;
                 const int x = col * vk::k_patch + (e / 3) % vk::k_patch;
                 const int c = e % 3;
-                const float v = (y < height && x < width)
-                                    ? static_cast<float>(rgb[(static_cast<std::size_t>(y) * width + x) * 3 + c])
-                                    : -1.0f;
+                const float v =
+                    (y < height && x < width)
+                        ? static_cast<float>(rgb[(static_cast<std::size_t>(y) * width + x) * 3 + c])
+                        : -1.0f;
                 want = f32_to_bf16((v - 127.5f) / 127.5f);
             }
             if (got[static_cast<std::size_t>(p) * vk::k_patch_dim + e] != want) ++wrong;
         }
     }
-    std::printf("%s patchify %dx%d: %zu mismatches\n", wrong == 0 ? "PASS" : "FAIL", width, height, wrong);
+    std::printf("%s patchify %dx%d: %zu mismatches\n", wrong == 0 ? "PASS" : "FAIL", width, height,
+                wrong);
     return wrong == 0;
 }
 
@@ -62,11 +65,13 @@ bool test_embed_assemble(const GpuContext& ctx, Rng& rng, int rows, int cols) {
     const int s_len = patches + 1;
     const int out_rows = ((s_len + 63) / 64) * 64;
     const auto x = randn(rng, static_cast<std::size_t>(patches) * vk::k_hidden, 1.0);
-    const auto table = randn(rng, static_cast<std::size_t>(vk::k_pos_grid) * vk::k_pos_grid * vk::k_hidden, 0.5);
+    const auto table =
+        randn(rng, static_cast<std::size_t>(vk::k_pos_grid) * vk::k_pos_grid * vk::k_hidden, 0.5);
     const auto cls = randn(rng, vk::k_hidden, 1.0);
     DeviceArray<float> d_x(x), d_table(table), d_cls(cls),
         d_h(std::vector<float>(static_cast<std::size_t>(out_rows) * vk::k_hidden, 7.0f));
-    vk::embed_assemble(d_x.get(), d_table.get(), d_cls.get(), rows, cols, d_h.get(), out_rows, ctx.stream.get());
+    vk::embed_assemble(d_x.get(), d_table.get(), d_cls.get(), rows, cols, d_h.get(), out_rows,
+                       ctx.stream.get());
     ctx.sync();
 
     const auto got = d_h.download();
@@ -123,7 +128,8 @@ bool test_layernorm(const GpuContext& ctx, Rng& rng) {
     std::vector<double> ref(x.size());
     for (int mi = 0; mi < m; ++mi) {
         double mean = 0.0, var = 0.0;
-        for (int c = 0; c < vk::k_hidden; ++c) mean += x[static_cast<std::size_t>(mi) * vk::k_hidden + c];
+        for (int c = 0; c < vk::k_hidden; ++c)
+            mean += x[static_cast<std::size_t>(mi) * vk::k_hidden + c];
         mean /= vk::k_hidden;
         for (int c = 0; c < vk::k_hidden; ++c) {
             const double d = x[static_cast<std::size_t>(mi) * vk::k_hidden + c] - mean;
@@ -132,13 +138,39 @@ bool test_layernorm(const GpuContext& ctx, Rng& rng) {
         var /= vk::k_hidden;
         for (int c = 0; c < vk::k_hidden; ++c) {
             ref[static_cast<std::size_t>(mi) * vk::k_hidden + c] =
-                (x[static_cast<std::size_t>(mi) * vk::k_hidden + c] - mean) / std::sqrt(var + vk::k_ln_eps) * w[c] + b[c];
+                (x[static_cast<std::size_t>(mi) * vk::k_hidden + c] - mean) /
+                    std::sqrt(var + vk::k_ln_eps) * w[c] +
+                b[c];
         }
     }
     bool ok = OracleCheck{"vision::layernorm f32", 5e-6, 5e-6, 1.0}(got32, ref);
     for (std::size_t i = 0; i < got32.size(); ++i) {
         if (got16[i] != f32_to_bf16(got32[i])) ok = false;
     }
+
+    const int dr = 16;
+    const int dc = vk::k_weight_group;
+    std::vector<uint8_t> qi8(static_cast<std::size_t>(dr) * dc);
+    std::vector<float> sc(static_cast<std::size_t>(dr));
+    std::vector<double> dref(qi8.size());
+    for (int r = 0; r < dr; ++r) {
+        sc[static_cast<std::size_t>(r)] = 0.01f * static_cast<float>(r + 1);
+        for (int c = 0; c < dc; ++c) {
+            const int8_t v = static_cast<int8_t>((static_cast<int>(rng.next() % 255)) - 127);
+            qi8[static_cast<std::size_t>(r) * dc + c] = static_cast<uint8_t>(v);
+            dref[static_cast<std::size_t>(r) * dc + c] =
+                static_cast<double>(v) * sc[static_cast<std::size_t>(r)];
+        }
+    }
+    DeviceArray<uint8_t> d_qi8(qi8);
+    DeviceArray<float> d_sc(sc);
+    DeviceArray<uint16_t> d_deq(qi8.size());
+    vk::dequant_weights(d_qi8.get(), d_sc.get(), dr, dc, gpu::VisionFormat::int8, d_deq.get(),
+                        ctx.stream.get());
+    ctx.sync();
+    ok &= OracleCheck{"vision::dequant_weights int8", 1.0 / 128.0, 1e-6, 1.0}(
+        bf16_download(d_deq), dref);
+
     vk::layernorm(d_x.get(), d_w.get(), d_b.get(), m, d_x.get(), true, ctx.stream.get());
     ctx.sync();
     ok &= (d_x.download() == got32);
@@ -157,15 +189,15 @@ bool test_qkv_post(const GpuContext& ctx, Rng& rng, int rows, int cols) {
     const std::size_t n = static_cast<std::size_t>(vk::k_heads) * sp * vk::k_head_dim;
     DeviceArray<float> d_qkv(qkv), d_bias(bias), d_freq(inv_freq);
     DeviceArray<uint16_t> dq(std::vector<uint16_t>(n, 0xFFFFu)),
-        dk(std::vector<uint16_t>(n, 0xFFFFu)), dvt(std::vector<uint16_t>(n, 0xFFFFu));
+        dk(std::vector<uint16_t>(n, 0xFFFFu)), dv(std::vector<uint16_t>(n, 0xFFFFu));
 
-    vk::qkv_post(d_qkv.get(), d_bias.get(), d_freq.get(), rows, cols, sp, dq.get(), dk.get(), dvt.get(),
-                 ctx.stream.get());
+    vk::qkv_post(d_qkv.get(), d_bias.get(), d_freq.get(), rows, cols, 0, sp, sp, dq.get(), dk.get(),
+                 dv.get(), ctx.stream.get());
     ctx.sync();
 
     const auto gq = dq.download();
     const auto gk = dk.download();
-    const auto gv = dvt.download();
+    const auto gv = dv.download();
     std::vector<double> rq(n, 0.0), rk(n, 0.0), rv(n, 0.0);
     for (int t = 0; t < s_len; ++t) {
         int row = -1, col = -1;
@@ -178,7 +210,8 @@ bool test_qkv_post(const GpuContext& ctx, Rng& rng, int rows, int cols) {
                 const double sn = std::sin(angle);
                 const int c = h * 64 + 2 * j;
                 auto in = [&](int part, int cc) -> double {
-                    return static_cast<double>(qkv[static_cast<std::size_t>(t) * 3 * vk::k_hidden + part * vk::k_hidden + cc]) +
+                    return static_cast<double>(qkv[static_cast<std::size_t>(t) * 3 * vk::k_hidden +
+                                                   part * vk::k_hidden + cc]) +
                            bias[static_cast<std::size_t>(part) * vk::k_hidden + cc];
                 };
                 const std::size_t o = (static_cast<std::size_t>(h) * sp + t) * 64 + 2 * j;
@@ -186,8 +219,8 @@ bool test_qkv_post(const GpuContext& ctx, Rng& rng, int rows, int cols) {
                 rq[o + 1] = in(0, c + 1) * cs + in(0, c) * sn;
                 rk[o] = in(1, c) * cs - in(1, c + 1) * sn;
                 rk[o + 1] = in(1, c + 1) * cs + in(1, c) * sn;
-                rv[(static_cast<std::size_t>(h) * 64 + 2 * j) * sp + t] = in(2, c);
-                rv[(static_cast<std::size_t>(h) * 64 + 2 * j + 1) * sp + t] = in(2, c + 1);
+                rv[o] = in(2, c);
+                rv[o + 1] = in(2, c + 1);
             }
         }
     }
@@ -197,38 +230,76 @@ bool test_qkv_post(const GpuContext& ctx, Rng& rng, int rows, int cols) {
     for (int h = 0; h < vk::k_heads; ++h) {
         for (int t = s_len; t < sp; ++t) {
             for (int d = 0; d < 64; ++d) {
-                if (gq[(static_cast<std::size_t>(h) * sp + t) * 64 + d] != 0 ||
-                    gk[(static_cast<std::size_t>(h) * sp + t) * 64 + d] != 0 ||
-                    gv[(static_cast<std::size_t>(h) * 64 + d) * sp + t] != 0) {
-                    ok = false;
-                }
+                const std::size_t o = (static_cast<std::size_t>(h) * sp + t) * 64 + d;
+                if (gq[o] != 0 || gk[o] != 0 || gv[o] != 0) ok = false;
             }
         }
     }
     return ok;
 }
 
-bool test_softmax_rows(const GpuContext& ctx, Rng& rng, int m, int ld, int s_valid) {
-    const auto scores = randn(rng, static_cast<std::size_t>(m) * ld, 12.0);
-    DeviceArray<float> d_scores(scores);
-    DeviceArray<uint16_t> d_p(std::vector<uint16_t>(scores.size(), 0xFFFFu));
-    vk::softmax_rows(d_scores.get(), m, ld, s_valid, 0.125f, d_p.get(), ctx.stream.get());
+bool test_flash_attention(const GpuContext& ctx, Rng& rng, int seq_valid) {
+    const int sp = ((seq_valid + 63) / 64) * 64;
+    const std::size_t qkv_n = static_cast<std::size_t>(vk::k_heads) * sp * vk::k_head_dim;
+    auto to_bf16 = [](const std::vector<float>& v) {
+        std::vector<uint16_t> out(v.size());
+        for (std::size_t i = 0; i < v.size(); ++i) out[i] = f32_to_bf16(v[i]);
+        return out;
+    };
+    const auto qf = randn(rng, qkv_n, 1.0);
+    const auto kf = randn(rng, qkv_n, 1.0);
+    const auto vf = randn(rng, qkv_n, 1.0);
+    const auto qb = to_bf16(qf);
+    const auto kb = to_bf16(kf);
+    const auto vb = to_bf16(vf);
+
+    DeviceArray<uint16_t> dq(qb), dk(kb), dv(vb);
+    DeviceArray<uint16_t> dout(
+        std::vector<uint16_t>(static_cast<std::size_t>(sp) * vk::k_hidden, 0xFFFFu));
+    vk::flash_attention(dq.get(), dk.get(), dv.get(), seq_valid, sp, dout.get(), ctx.stream.get());
     ctx.sync();
 
-    const auto got = d_p.download();
-    std::vector<double> ref(scores.size(), 0.0);
-    bool pad_zero = true;
-    for (int mi = 0; mi < m; ++mi) {
-        double mx = -INFINITY, sum = 0.0;
-        for (int c = 0; c < s_valid; ++c) mx = std::max(mx, 0.125 * scores[static_cast<std::size_t>(mi) * ld + c]);
-        for (int c = 0; c < s_valid; ++c) sum += std::exp(0.125 * scores[static_cast<std::size_t>(mi) * ld + c] - mx);
-        for (int c = 0; c < s_valid; ++c) {
-            ref[static_cast<std::size_t>(mi) * ld + c] =
-                std::exp(0.125 * scores[static_cast<std::size_t>(mi) * ld + c] - mx) / sum;
+    const auto got = dout.download();
+    std::vector<double> ref(static_cast<std::size_t>(sp) * vk::k_hidden, 0.0);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(vk::k_head_dim));
+    for (int h = 0; h < vk::k_heads; ++h) {
+        const std::size_t hb = static_cast<std::size_t>(h) * sp * vk::k_head_dim;
+        for (int i = 0; i < seq_valid; ++i) {
+            std::vector<double> sc(static_cast<std::size_t>(seq_valid));
+            double mx = -INFINITY;
+            for (int j = 0; j < seq_valid; ++j) {
+                double dot = 0.0;
+                for (int d = 0; d < vk::k_head_dim; ++d) {
+                    dot += static_cast<double>(bf16_to_f32(qb[hb + static_cast<std::size_t>(i) * 64 + d])) *
+                           static_cast<double>(bf16_to_f32(kb[hb + static_cast<std::size_t>(j) * 64 + d]));
+                }
+                sc[static_cast<std::size_t>(j)] = dot * scale;
+                mx = std::max(mx, sc[static_cast<std::size_t>(j)]);
+            }
+            double sum = 0.0;
+            for (int j = 0; j < seq_valid; ++j) {
+                sc[static_cast<std::size_t>(j)] = std::exp(sc[static_cast<std::size_t>(j)] - mx);
+                sum += sc[static_cast<std::size_t>(j)];
+            }
+            for (int d = 0; d < vk::k_head_dim; ++d) {
+                double acc = 0.0;
+                for (int j = 0; j < seq_valid; ++j) {
+                    acc += (sc[static_cast<std::size_t>(j)] / sum) *
+                           static_cast<double>(bf16_to_f32(vb[hb + static_cast<std::size_t>(j) * 64 + d]));
+                }
+                ref[static_cast<std::size_t>(i) * vk::k_hidden + h * 64 + d] = acc;
+            }
         }
-        for (int c = s_valid; c < ld; ++c) pad_zero &= (got[static_cast<std::size_t>(mi) * ld + c] == 0);
     }
-    return OracleCheck{"vision::softmax_rows", 1.0 / 128.0, 1e-6, 1.0}(bf16_to_f32_vec(got), ref) && pad_zero;
+    bool pad_zero = true;
+    for (int i = seq_valid; i < sp; ++i) {
+        for (int c = 0; c < vk::k_hidden; ++c) {
+            if (got[static_cast<std::size_t>(i) * vk::k_hidden + c] != 0) pad_zero = false;
+        }
+    }
+    return OracleCheck{"vision::flash_attention", 2.0 / 128.0, 2e-3, 1.0}(bf16_to_f32_vec(got),
+                                                                          ref) &&
+           pad_zero;
 }
 
 bool test_bias_act_and_merge(const GpuContext& ctx, Rng& rng) {
@@ -253,7 +324,6 @@ bool test_bias_act_and_merge(const GpuContext& ctx, Rng& rng) {
     const auto plain = d_out.download();
     for (std::size_t i = 0; i < x.size(); ++i) ok &= (plain[i] == f32_to_bf16(x[i]));
 
-    // bias_scale_residual
     const int rm = 29;
     const auto y = randn(rng, static_cast<std::size_t>(rm) * vk::k_hidden, 3.0);
     const auto h = randn(rng, static_cast<std::size_t>(rm) * vk::k_hidden, 1.0);
@@ -264,23 +334,27 @@ bool test_bias_act_and_merge(const GpuContext& ctx, Rng& rng) {
     ctx.sync();
     std::vector<double> rref(h.size());
     for (std::size_t i = 0; i < h.size(); ++i) {
-        rref[i] = static_cast<double>(h[i]) + static_cast<double>(rg[i % vk::k_hidden]) * (y[i] + rb[i % vk::k_hidden]);
+        rref[i] = static_cast<double>(h[i]) +
+                  static_cast<double>(rg[i % vk::k_hidden]) * (y[i] + rb[i % vk::k_hidden]);
     }
     ok &= OracleCheck{"vision::bias_scale_residual", 1e-6, 1e-6, 1.0}(d_h.download(), rref);
 
-    // merge_rows
     const int tiles = 6;
     const int out_rows = 16;
     const auto mh = randn(rng, (static_cast<std::size_t>(tiles) * 4 + 1) * vk::k_hidden, 2.0);
     DeviceArray<float> d_mh(mh);
-    DeviceArray<uint16_t> d_mout(std::vector<uint16_t>(static_cast<std::size_t>(out_rows) * vk::k_merged, 0xFFFFu));
-    vk::merge_rows(d_mh.get(), tiles, out_rows, d_mout.get(), ctx.stream.get());
+    DeviceArray<uint16_t> d_mout(
+        std::vector<uint16_t>(static_cast<std::size_t>(out_rows) * vk::k_merged, 0xFFFFu));
+    vk::merge_rows(d_mh.get(), tiles, 0, out_rows, d_mout.get(), ctx.stream.get());
     ctx.sync();
     const auto got_m = d_mout.download();
     std::size_t bad = 0;
     for (int t = 0; t < out_rows; ++t) {
         for (int c = 0; c < vk::k_merged; ++c) {
-            const uint16_t want = (t < tiles) ? f32_to_bf16(mh[(static_cast<std::size_t>(1) + 4 * t) * vk::k_hidden + c]) : 0;
+            const uint16_t want =
+                (t < tiles)
+                    ? f32_to_bf16(mh[(static_cast<std::size_t>(1) + 4 * t) * vk::k_hidden + c])
+                    : 0;
             if (got_m[static_cast<std::size_t>(t) * vk::k_merged + c] != want) ++bad;
         }
     }
@@ -305,8 +379,8 @@ int main() {
         ok &= test_layernorm(ctx, rng);
         ok &= test_qkv_post(ctx, rng, 1, 1);
         ok &= test_qkv_post(ctx, rng, 3, 5);
-        ok &= test_softmax_rows(ctx, rng, 5, 64, 5);
-        ok &= test_softmax_rows(ctx, rng, 33, 640, 613);
+        ok &= test_flash_attention(ctx, rng, 5);
+        ok &= test_flash_attention(ctx, rng, 137);
         ok &= test_bias_act_and_merge(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });

@@ -290,7 +290,7 @@ int validate(int argc, char** argv) {
             opt.preset = gpu::Preset::none;
             if (!key.first) opt.edit.ablation_path.reset();
             opt.overrides.kv = key.second ? kv::Format::fp8 : kv::Format::bf16;
-            if (!ap.given("--dense")) {
+            if (!base.overrides.dense.has_value()) {
                 opt.overrides.dense = manifest.value("dense_fp8", true)
                                           ? weights::DenseFormat::fp8
                                           : weights::DenseFormat::bf16;

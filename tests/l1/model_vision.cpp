@@ -48,7 +48,6 @@ int main() {
     if (!model_path) return seppia::test::k_skip_code;
 
     Options opt = make_base_options(*model_path, 4096, true, true);
-    opt.overrides.has_vision = std::nullopt;  // allow auto-detect
     auto engine = open_engine(opt);
     if (!engine->has_vision()) {
         std::printf("SKIP: loaded model has no vision encoder\n");
