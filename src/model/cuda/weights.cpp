@@ -6,8 +6,10 @@
 #include "core/host/math.h"
 #include "kernels/dense/dense.h"
 #include "model/cuda/data.h"
+#include "core/host/log.h"
 #include "model/host/name_map.h"
 #include "model/host/nvfp4_reorder.h"
+#include "model/host/qcache.h"
 
 #include <cuda_runtime.h>
 
@@ -60,16 +62,26 @@ bool is_float_storage(weights::Storage s) noexcept {
     return s == weights::Storage::bf16 || s == weights::Storage::f16 || s == weights::Storage::f32;
 }
 
+struct QuantizedRecord {
+    TensorRole role = TensorRole::attn_wproj;
+    int layer = -1;
+    weights::Dense dense{};
+};
+
 class Loader {
   public:
     Loader(const checkpoint::Bundle& bundle, const safetensors::Bundle* gptq_override,
-           cuda::Uploader& uploader, cuda::Heap& heap, Stream stream)
+           cuda::Uploader& uploader, cuda::Heap& heap, Stream stream,
+           const qcache::Archive* qcache = nullptr)
         : bundle_(bundle),
           gptq_(gptq_override),
           uploader_(uploader),
           heap_(heap),
           stream_(stream),
+          qcache_(qcache),
           is_gguf_(bundle.container() == weights::Container::gguf) {}
+
+    std::span<const QuantizedRecord> quantized() const noexcept { return quantized_; }
 
     bool is_gguf() const noexcept { return is_gguf_; }
     const checkpoint::Bundle& bundle() const noexcept { return bundle_; }
@@ -150,6 +162,33 @@ class Loader {
         void* q = heap_.alloc(static_cast<std::size_t>(rows) * cols, 256);
         void* sc = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
         return weights::Dense{q, sc, nullptr, nullptr, rows, cols, 0, fmt};
+    }
+
+    std::optional<weights::Dense> try_load_cached(TensorRole role, int layer, int rows, int cols,
+                                                  weights::DenseFormat req_fmt) {
+        if (qcache_ == nullptr) return std::nullopt;
+        const qcache::EntryView* entry = qcache_->find(static_cast<uint32_t>(role), layer);
+        if (entry == nullptr) return std::nullopt;
+        if (entry->format != req_fmt || entry->rows != rows || entry->cols != cols) {
+            return std::nullopt;
+        }
+        weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
+        cuda::UploadSlice qs{};
+        qs.path = qcache_->path();
+        qs.file_offset_bytes = entry->data_offset_bytes;
+        qs.size_bytes = entry->data_bytes;
+        qs.dst_dev = const_cast<void*>(d.data);
+        qs.mapped_src = entry->data;
+        pending_.push_back(std::move(qs));
+
+        cuda::UploadSlice ss{};
+        ss.path = qcache_->path();
+        ss.file_offset_bytes = entry->scales_offset_bytes;
+        ss.size_bytes = entry->scales_bytes;
+        ss.dst_dev = const_cast<void*>(d.scales);
+        ss.mapped_src = entry->scales;
+        pending_.push_back(std::move(ss));
+        return d;
     }
 
     void quantize_rows(const weights::Dense& dst, int row_begin, const void* src_bf16, int count) {
@@ -317,6 +356,9 @@ class Loader {
 
         const bool quant =
             (req_fmt == weights::DenseFormat::fp8 || req_fmt == weights::DenseFormat::int8);
+        if (quant) {
+            if (auto hit = try_load_cached(role, layer, rows, cols, req_fmt)) return *hit;
+        }
         const std::size_t src_row_bytes =
             static_cast<std::size_t>(cols) *
             (t.storage == weights::Storage::f32 ? 4u : 2u);
@@ -340,6 +382,7 @@ class Loader {
                 quantize_rows(d, r, stage.data(), n);
                 cuda::sync_setup(stream_);
             }
+            quantized_.push_back(QuantizedRecord{role, layer, d});
             return d;
         }
 
@@ -351,6 +394,7 @@ class Loader {
             weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
             quantize_rows(d, 0, stage.data(), rows);
             cuda::sync_setup(stream_);
+            quantized_.push_back(QuantizedRecord{role, layer, d});
             return d;
         }
 
@@ -404,6 +448,11 @@ class Loader {
 
         const bool quant =
             (req_fmt == weights::DenseFormat::fp8 || req_fmt == weights::DenseFormat::int8);
+        if (quant) {
+            if (auto hit = try_load_cached(TensorRole::attn_wproj, layer, r_rows, k_hidden, req_fmt)) {
+                return *hit;
+            }
+        }
         cuda::DeviceBuffer stage;
         void* bf16_dst =
             quant ? (stage = cuda::DeviceBuffer(static_cast<std::size_t>(r_rows) * k_hidden *
@@ -444,6 +493,7 @@ class Loader {
             weights::Dense d = alloc_row_quant(req_fmt, r_rows, k_hidden);
             quantize_rows(d, 0, bf16_dst, r_rows);
             cuda::sync_setup(stream_);
+            quantized_.push_back(QuantizedRecord{TensorRole::attn_wproj, layer, d});
             return d;
         }
         return weights::Dense{bf16_dst, nullptr, nullptr, nullptr, r_rows, k_hidden, 0,
@@ -556,9 +606,56 @@ class Loader {
     cuda::Uploader& uploader_;
     cuda::Heap& heap_;
     Stream stream_ = nullptr;
+    const qcache::Archive* qcache_ = nullptr;
     bool is_gguf_ = false;
     std::vector<cuda::UploadSlice> pending_;
+    std::vector<QuantizedRecord> quantized_;
 };
+
+void save_qcache(const std::filesystem::path& file_path, uint64_t cache_key,
+                 std::span<const QuantizedRecord> records, Stream stream) {
+    std::size_t total_bytes = 0;
+    for (const QuantizedRecord& rec : records) {
+        total_bytes += static_cast<std::size_t>(rec.dense.rows) * static_cast<std::size_t>(rec.dense.cols);
+        total_bytes += static_cast<std::size_t>(rec.dense.rows) * sizeof(float);
+    }
+
+    std::vector<std::byte> host_buf;
+    try {
+        host_buf.resize(total_bytes);
+    } catch (const std::bad_alloc&) {
+        log::warn("qcache: insufficient host RAM to save quantized weight cache");
+        return;
+    }
+
+    std::vector<qcache::TensorBlob> blobs;
+    blobs.reserve(records.size());
+    std::size_t offset = 0;
+    for (const QuantizedRecord& rec : records) {
+        const std::size_t data_bytes =
+            static_cast<std::size_t>(rec.dense.rows) * static_cast<std::size_t>(rec.dense.cols);
+        const std::size_t scales_bytes = static_cast<std::size_t>(rec.dense.rows) * sizeof(float);
+        std::byte* data_dst = host_buf.data() + offset;
+        offset += data_bytes;
+        std::byte* scales_dst = host_buf.data() + offset;
+        offset += scales_bytes;
+
+        CUDA_CHECK(cudaMemcpyAsync(data_dst, rec.dense.data, data_bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(scales_dst, rec.dense.scales, scales_bytes, cudaMemcpyDeviceToHost, stream));
+
+        qcache::TensorBlob blob{};
+        blob.role = static_cast<uint32_t>(rec.role);
+        blob.layer = rec.layer;
+        blob.format = rec.dense.format;
+        blob.rows = rec.dense.rows;
+        blob.cols = rec.dense.cols;
+        blob.data = std::span<const std::byte>(data_dst, data_bytes);
+        blob.scales = std::span<const std::byte>(scales_dst, scales_bytes);
+        blobs.push_back(blob);
+    }
+    cuda::sync_download(stream);
+    (void)qcache::save(file_path, cache_key, blobs);
+}
 
 Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
     const auto lu = static_cast<std::size_t>(l);
@@ -680,8 +777,19 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
     w->container = bundle.container();
     w->resolved_policy = policy;
 
+    const qcache::Config qc = qcache::config();
+    uint64_t qc_key = 0;
+    std::filesystem::path qc_path;
+    std::optional<qcache::Archive> cached;
+    if (qc.enabled && !qc.dir.empty()) {
+        qc_key = qcache::key(qcache::fingerprint(model_path), weights::hash(policy));
+        qc_path = qcache::path(qc.dir, qc_key);
+        cached = qcache::load(qc_path, qc_key);
+    }
+
     cuda::Uploader uploader;
-    Loader ld(bundle, gptq_bundle.get(), uploader, w->heap, stream);
+    Loader ld(bundle, gptq_bundle.get(), uploader, w->heap, stream,
+              cached.has_value() ? &(*cached) : nullptr);
 
     for (int l = 0; l < arch::k_layers; ++l) {
         const auto lu = static_cast<std::size_t>(l);
@@ -772,6 +880,10 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
 
     ld.flush();
     cuda::sync_setup(stream);
+
+    if (qc.enabled && !qc.dir.empty() && !cached.has_value() && !ld.quantized().empty()) {
+        save_qcache(qc_path, qc_key, ld.quantized(), stream);
+    }
 
     w->model_hash = compute_model_hash(bundle, w->resolved_policy);
     return w;

@@ -1,7 +1,9 @@
 #include "cli/args.h"
 
+#include "core/host/os.h"
 #include "core/host/parse.h"
 #include "engine/host/options.h"
+#include "model/host/qcache.h"
 
 #include <algorithm>
 #include <cctype>
@@ -348,6 +350,8 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--kv-disk-dir", "DIR", "NVMe disk KV parking directory", &f.kv_disk_dir);
     ap.option("--kv-disk-budget", "SIZE", "NVMe disk KV parking budget", &f.kv_disk_budget);
     ap.option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)", &f.min_park_tokens);
+    ap.option("--qcache-dir", "DIR", "on-disk quantized dense weight cache directory", &f.qcache_dir);
+    ap.flag("--no-qcache", "disable on-disk quantized dense weight cache", &f.no_qcache);
     ap.flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
     ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
 }
@@ -406,6 +410,13 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--min-park-tokens")) opt.tier.min_park_tokens = f.min_park_tokens;
     if (f.no_cuda_graphs) opt.use_cuda_graphs = false;
     if (ap.given("--device")) opt.device_index = f.device;
+
+    qcache::Config qc{};
+    qc.enabled = !env::flag("SEPPIA_NO_QCACHE").value_or(false);
+    qc.dir = qcache::default_dir();
+    if (ap.given("--qcache-dir")) qc.dir = f.qcache_dir;
+    if (f.no_qcache) qc.enabled = false;
+    qcache::configure(std::move(qc));
 
     validate_options(opt);
     return opt;
