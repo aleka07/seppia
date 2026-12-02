@@ -126,6 +126,7 @@ struct Options {
     std::optional<std::filesystem::path> vision_path;  // optional mmproj-*.gguf sidecar
     int device_index = 0;
     bool use_cuda_graphs = true;
+    bool use_pruned_unembed = true;
     gpu::Preset preset = gpu::Preset::auto_pick;
     gpu::Overrides overrides{};
     weights::LayerOverrides weight_overrides{};

@@ -78,7 +78,8 @@ Decoder::Decoder(const Weights& weights, const edit::Plan& edit_plan, State& sta
 Decoder::~Decoder() = default;
 
 void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, bool record_taps,
-                     Stream stream, const uint8_t* tree_mask_dev, const int8_t* pos_delta_dev) {
+                     Stream stream, const uint8_t* tree_mask_dev, const int8_t* pos_delta_dev,
+                     bool emit_logits) {
     SEPPIA_CHECK(b.m >= 1 && b.m <= 8, "Decoder::decode: invalid m");
     SEPPIA_CHECK(!history || b.has_history, "Decoder::decode: history requested without buffers");
 
@@ -311,7 +312,9 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         fp.out_copy_stride = static_cast<int64_t>(k_num_taps) * k_hidden;
     }
     dense::mix(fp, paths_, stream);
-    dense::head(b.xf, m, weights_.unembed, b.logits, facts_, paths_, stream);
+    if (emit_logits) {
+        dense::head(b.xf, m, weights_.unembed, b.logits, facts_, paths_, stream);
+    }
 }
 
 }  // namespace seppia::model

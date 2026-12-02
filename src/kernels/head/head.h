@@ -140,4 +140,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
                    Stream stream);
 
+void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
+                          AcceptResult* out, Stream stream);
+
 }  // namespace seppia::kernels::head

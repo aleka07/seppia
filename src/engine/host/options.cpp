@@ -174,6 +174,9 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_CUDA_GRAPHS").empty()) {
         base.use_cuda_graphs = parse_env_bool("SEPPIA_CUDA_GRAPHS");
     }
+    if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
+        base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
+    }
     if (const std::string v = env::str("SEPPIA_L2_HINTS"); !v.empty()) {
         const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
         base.overrides.paths.l2_hints = parse::named("SEPPIA_L2_HINTS", v, k_l2_hint_names, lower);

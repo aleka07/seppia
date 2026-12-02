@@ -447,6 +447,23 @@ void uniform(int n, SamplerRng& rng, float* out, Stream stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
+                          AcceptResult* out, Stream stream) {
+    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows,
+                 "head::verify_accept_greedy: m must be in 1..8");
+    SEPPIA_CHECK(target_argmax != nullptr && out != nullptr,
+                 "head::verify_accept_greedy: null pointer");
+    const int n_cap =
+        proposal.max_tokens > 0 ? std::min(m - 1, proposal.max_tokens) : (m - 1);
+    if (n_cap > 0) {
+        SEPPIA_CHECK(proposal.tokens_dev != nullptr,
+                     "head::verify_accept_greedy: proposal.tokens_dev required when m > 1");
+    }
+    greedy_accept_kernel<<<1, 1, 0, stream>>>(target_argmax, proposal.tokens_dev,
+                                              proposal.count_dev, n_cap, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void verify_accept(const float* target_logits, int m, int vocab, int64_t target_stride_elems,
                    const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,

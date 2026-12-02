@@ -346,7 +346,7 @@ class Decoder {
 
     void decode(const Buffers& b, const int64_t* pos_dev, bool history, bool record_taps,
                 Stream stream, const uint8_t* tree_mask_dev = nullptr,
-                const int8_t* pos_delta_dev = nullptr);
+                const int8_t* pos_delta_dev = nullptr, bool emit_logits = true);
 
     TreeSpecRuntime& tree_spec() noexcept { return tree_spec_; }
 

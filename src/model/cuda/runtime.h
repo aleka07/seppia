@@ -5,6 +5,7 @@
 #include "core/cuda/memory.h"
 #include "core/cuda/stream.h"
 #include "kernels/control/control.h"
+#include "kernels/head/pruned_unembed.h"
 #include "seppia/arch.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
@@ -43,6 +44,7 @@ struct RuntimeConfig {
     int max_ctx_tokens = 65536;
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;
+    bool use_pruned_unembed = true;
     bool enable_spec = false;
 };
 
@@ -97,6 +99,7 @@ class Runtime {
     void set_inputs(std::span<const int32_t> tokens, int position);
     const float* run_step(int m);
     const float* run_step_eager(int m);
+    void run_greedy_step1();
     const float* decode_logits(int32_t token, int position);
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr);
@@ -133,7 +136,26 @@ class Runtime {
     std::unique_ptr<Decoder> decoder_;
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
+    struct PrunedUnembed {
+        cuda::DeviceBuffer index_buf;
+        cuda::DeviceBuffer ws_buf;
+        kernels::head::pruned::Index index{};
+        kernels::head::pruned::Workspace ws{};
+        weights::Dense unpadded_weights{};
+        bool ready = false;
+        void reset() noexcept {
+            index_buf = {};
+            ws_buf = {};
+            index = {};
+            ws = {};
+            unpadded_weights = {};
+            ready = false;
+        }
+    };
+
     std::array<cuda::Graph, 4> step_graphs_{};
+    cuda::Graph greedy_step1_graph_;
+    PrunedUnembed pruned_unembed_{};
     std::array<bool, 4> step_has_history_{};
     std::array<bool, 4> width_enabled_{};
     std::vector<int> verify_widths_;

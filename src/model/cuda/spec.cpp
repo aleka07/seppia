@@ -2,7 +2,9 @@
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "kernels/control/control.h"
+#include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
+#include "kernels/head/pruned_unembed.h"
 #include "model/cuda/data.h"
 #include "model/cuda/runtime.h"
 #include "model/cuda/workspace.h"
@@ -20,6 +22,7 @@ namespace seppia::model {
 namespace {
 
 namespace ctrl = kernels::control;
+namespace dense = kernels::dense;
 namespace head = kernels::head;
 
 bool is_stop_token(int32_t tok, std::span<const int32_t> stop_ids) noexcept {
@@ -176,6 +179,7 @@ SpecStats Runtime::run_plain_decode(
 
     sample_one_logit_row(first_logits_dev, sp, rng, ws_->sampled_dev, ds.head, s);
 
+    const bool use_pruned_greedy = (sp.temperature <= 0.0f) && pruned_unembed_.ready;
     int pos = start_pos;
     bool inflight_step = false;
     int inflight_pos = -1;
@@ -186,8 +190,12 @@ SpecStats Runtime::run_plain_decode(
                             &dev_blk->chain_tokens[slot], state_->control_ptrs(), ws_->undo[slot],
                             s);
         chain_done_[slot].record(s);
-        const float* next_logits = run_step(1);
-        sample_one_logit_row(next_logits, sp, rng, ws_->sampled_dev, ds.head, s);
+        if (use_pruned_greedy) {
+            run_greedy_step1();
+        } else {
+            const float* next_logits = run_step(1);
+            sample_one_logit_row(next_logits, sp, rng, ws_->sampled_dev, ds.head, s);
+        }
         inflight_step = true;
         inflight_pos = step_pos;
     };
@@ -331,8 +339,21 @@ SpecStats Runtime::run_spec_decode(
             [&](Stream cs, int branch_idx) {
                 const int m = verify_widths_[static_cast<std::size_t>(branch_idx)];
                 const Buffers& b = ws_->buffers(m);
-                head::verify_accept(b.logits, m, k_vocab_unpadded, k_logits_stride, fixed_prop,
-                                    greedy_sp, dummy_rng, vsc, ws_->accept_result_dev, ds.head, cs);
+                if (pruned_unembed_.ready && !forced) {
+                    head::pruned::argmax(b.xf, m, pruned_unembed_.unpadded_weights,
+                                         pruned_unembed_.index, ws_->sampled_dev,
+                                         pruned_unembed_.ws, cs);
+                    head::verify_accept_greedy(ws_->sampled_dev, m, fixed_prop,
+                                               ws_->accept_result_dev, cs);
+                } else {
+                    if (!forced) {
+                        dense::head(b.xf, m, weights_->unembed, b.logits, cfg_.facts,
+                                    cfg_.profile.precision.paths, cs);
+                    }
+                    head::verify_accept(b.logits, m, k_vocab_unpadded, k_logits_stride, fixed_prop,
+                                        greedy_sp, dummy_rng, vsc, ws_->accept_result_dev, ds.head,
+                                        cs);
+                }
                 const float* hist[4]{};
                 hist_ptrs_for(b, hist);
                 ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev, 0,
@@ -374,9 +395,19 @@ SpecStats Runtime::run_spec_decode(
                 if (br < 3) {
                     draft::Proposal tree_lin_prop = fixed_prop;
                     tree_lin_prop.tokens_dev = tprop->tokens + 1;
-                    head::verify_accept(b.logits, bm, k_vocab_unpadded, k_logits_stride,
-                                        tree_lin_prop, greedy_sp, dummy_rng, vsc,
-                                        ws_->accept_result_dev, ds.head, cs);
+                    if (pruned_unembed_.ready) {
+                        head::pruned::argmax(b.xf, bm, pruned_unembed_.unpadded_weights,
+                                             pruned_unembed_.index, ts.argmax_dev(),
+                                             pruned_unembed_.ws, cs);
+                        head::verify_accept_greedy(ts.argmax_dev(), bm, tree_lin_prop,
+                                                   ws_->accept_result_dev, cs);
+                    } else {
+                        dense::head(b.xf, bm, weights_->unembed, b.logits, cfg_.facts,
+                                    cfg_.profile.precision.paths, cs);
+                        head::verify_accept(b.logits, bm, k_vocab_unpadded, k_logits_stride,
+                                            tree_lin_prop, greedy_sp, dummy_rng, vsc,
+                                            ws_->accept_result_dev, ds.head, cs);
+                    }
                     const float* hist[4]{};
                     hist_ptrs_for(b, hist);
                     ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev,
@@ -386,8 +417,16 @@ SpecStats Runtime::run_spec_decode(
                                                         &ws_->accept_result_dev->next,
                                                         ws_->token_dev, static_cast<kernels::draft::TreeAcceptRecord*>(ts.record_dev_ptr()), cs);
                 } else {
-                    head::argmax(b.logits, bm, k_vocab_unpadded, k_logits_stride, ts.argmax_dev(),
-                                 ds.head, cs);
+                    if (pruned_unembed_.ready) {
+                        head::pruned::argmax(b.xf, bm, pruned_unembed_.unpadded_weights,
+                                             pruned_unembed_.index, ts.argmax_dev(),
+                                             pruned_unembed_.ws, cs);
+                    } else {
+                        dense::head(b.xf, bm, weights_->unembed, b.logits, cfg_.facts,
+                                    cfg_.profile.precision.paths, cs);
+                        head::argmax(b.logits, bm, k_vocab_unpadded, k_logits_stride,
+                                     ts.argmax_dev(), ds.head, cs);
+                    }
                     kernels::draft::tree_greedy_accept(
                         tprop, bm, ts.argmax_dev(), drafter.has_taps() ? b.taps : nullptr,
                         &ws_->accept_result_dev->accepted, &ws_->accept_result_dev->next,
@@ -483,11 +522,15 @@ SpecStats Runtime::run_spec_decode(
             acc = rec.accepted;
             bonus = rec.next;
         } else {
+            bool used_pruned = false;
             if (can_switch) {
                 verify_switch_graph_.launch(s);
                 chain_done_[0].record(s);
                 chain_done_[0].sync();
                 m = static_cast<const volatile int32_t&>(host_blk->selected_width);
+                const Buffers& buf_m = ws_->buffers(m);
+                dense::head(buf_m.xf, m, weights_->unembed, buf_m.logits, cfg_.facts,
+                            cfg_.profile.precision.paths, s);
             } else {
                 if (prop.host_count >= 0) {
                     m = pick_host_width(prop.host_count, rem_ctx, verify_widths_);
@@ -520,7 +563,22 @@ SpecStats Runtime::run_spec_decode(
                 if (m > 1) {
                     ctrl::verify_save(state_->control_ptrs(), ws_->backup, ws_->pos_dev, 0, m, s);
                 }
-                (void)run_step(m);
+                if (greedy && !forced && pruned_unembed_.ready && !cfg_.use_cuda_graphs) {
+                    const int slot = width_slot(m);
+                    const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
+                    const Buffers& bm = ws_->buffers(m);
+                    decoder_->decode(bm, ws_->pos_dev, step_has_history_[static_cast<std::size_t>(slot)],
+                                     record_taps, s, nullptr, nullptr, false);
+                    head::pruned::argmax(bm.xf, m, pruned_unembed_.unpadded_weights,
+                                         pruned_unembed_.index, ws_->sampled_dev,
+                                         pruned_unembed_.ws, s);
+                    used_pruned = true;
+                } else if (greedy && !forced && pruned_unembed_.ready && m == 1) {
+                    run_greedy_step1();
+                    used_pruned = true;
+                } else {
+                    (void)run_step(m);
+                }
             }
 
             const Buffers& buf_m = ws_->buffers(m);
@@ -528,6 +586,12 @@ SpecStats Runtime::run_spec_decode(
                 if (forced && static_cast<std::size_t>(stats.generated_tokens) <
                                   sampling.forced.size()) {
                     bonus = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
+                } else if (used_pruned) {
+                    CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[0], ws_->sampled_dev,
+                                               sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+                    chain_done_[0].record(s);
+                    chain_done_[0].sync();
+                    bonus = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
                 } else {
                     bonus = sample_host_token(buf_m.logits, sp, rng, host_blk, dev_blk,
                                               chain_done_[0], ds.head, s);
@@ -535,12 +599,17 @@ SpecStats Runtime::run_spec_decode(
                 acc = 0;
                 round_tokens[0] = bonus;
             } else {
-                head::VerifyScratch vsc{};
-                vsc.probs_f32 = ds.verify_probs;
-                vsc.resid_f32 = ds.verify_resid;
-                vsc.forced_target_dev = forced ? dev_blk->forced_window : nullptr;
-                head::verify_accept(buf_m.logits, m, k_vocab_unpadded, k_logits_stride, prop, sp,
-                                    rng, vsc, ws_->accept_result_dev, ds.head, s);
+                if (used_pruned) {
+                    head::verify_accept_greedy(ws_->sampled_dev, m, prop, ws_->accept_result_dev,
+                                               s);
+                } else {
+                    head::VerifyScratch vsc{};
+                    vsc.probs_f32 = ds.verify_probs;
+                    vsc.resid_f32 = ds.verify_resid;
+                    vsc.forced_target_dev = forced ? dev_blk->forced_window : nullptr;
+                    head::verify_accept(buf_m.logits, m, k_vocab_unpadded, k_logits_stride, prop,
+                                        sp, rng, vsc, ws_->accept_result_dev, ds.head, s);
+                }
                 const float* hist[4]{};
                 hist_ptrs_for(buf_m, hist);
                 ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev, 0,

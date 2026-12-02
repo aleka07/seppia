@@ -109,6 +109,7 @@ class LiveEngine final : public Engine {
         cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
         cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
         cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
+        cfg.use_pruned_unembed = resolved.options.use_pruned_unembed;
         cfg.enable_spec = resolved.profile.drafter != draft::Kind::none;
 
         runtime_ = std::make_unique<model::Runtime>(cfg, std::move(edit_plan));
