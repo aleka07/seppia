@@ -57,7 +57,6 @@ void test_convert() {
     SEPPIA_TEST_CHECK(std::isinf(bf16_to_f32(f32_to_bf16(std::numeric_limits<float>::infinity()))));
     SEPPIA_TEST_CHECK(std::isnan(bf16_to_f32(f32_to_bf16(std::numeric_limits<float>::quiet_NaN()))));
 
-    // Round-to-nearest-even tie checks for BF16: 0x3F808000 ties to even (0x3F80), 0x3F818000 ties to 0x3F82.
     SEPPIA_TEST_EQ(f32_to_bf16(std::bit_cast<float>(uint32_t{0x3F808000u})), uint16_t{0x3F80u});
     SEPPIA_TEST_EQ(f32_to_bf16(std::bit_cast<float>(uint32_t{0x3F818000u})), uint16_t{0x3F82u});
 
@@ -69,12 +68,10 @@ void test_convert() {
     SEPPIA_TEST_CHECK(std::isinf(f16_to_f32(f32_to_f16(-std::numeric_limits<float>::infinity()))));
     SEPPIA_TEST_CHECK(std::isnan(f16_to_f32(f32_to_f16(std::numeric_limits<float>::quiet_NaN()))));
 
-    // F16 smallest positive subnormal: 2^-24 = 5.960464477539063e-8f.
     const uint16_t min_sub = f32_to_f16(5.960464477539063e-8f);
     SEPPIA_TEST_EQ(min_sub, uint16_t{0x0001u});
     SEPPIA_TEST_NEAR(f16_to_f32(min_sub), 5.960464477539063e-8f, 1e-12);
 
-    // FP8 E4M3FN spot checks: 0x38 = 1.0, 0x7E = 448.0, 0x7F = NaN, 0x01 = 2^-9.
     SEPPIA_TEST_EQ(fp8_e4m3_to_f32(0x38u), 1.0f);
     SEPPIA_TEST_EQ(fp8_e4m3_to_f32(0x7Eu), 448.0f);
     SEPPIA_TEST_EQ(fp8_e4m3_to_f32(0x01u), 1.0f / 512.0f);

@@ -24,18 +24,6 @@ constexpr int k_i = arch::k_inter;
 constexpr int k_topk = arch::k_top_k;
 constexpr int k_e_alloc = 24;
 
-std::vector<int> proj_segments(bool full, bool single) {
-    const int begin[9] = {0, 3072, 6144, 6528, 6552, 7576, 8600, 8632, 8664};
-    const int input[8] = {0, 0, 0, 0, 1, 2, 1, 2};
-    std::vector<int> t;
-    for (int s = 0; s < (full ? 8 : 6); ++s) {
-        t.push_back(begin[s]);
-        t.push_back(begin[s + 1]);
-        t.push_back(single ? 0 : input[s]);
-    }
-    return t;
-}
-
 uint64_t hash_dense(const GpuContext& ctx, int m) {
     LockGen g(0x5EED0000ULL + static_cast<uint64_t>(m));
     Fnv64 fnv;
@@ -74,7 +62,6 @@ uint64_t hash_dense(const GpuContext& ctx, int m) {
         }
     }
 
-    // dense::head + dense::head_logits (30 * tanh(x/30) logits)
     for (int f8 : {0, 1}) {
         weights::Dense wh{};
         wh.data = f8 ? static_cast<const void*>(w_fp8.get()) : static_cast<const void*>(w_bf16.get());
@@ -94,7 +81,6 @@ uint64_t hash_dense(const GpuContext& ctx, int m) {
         }
     }
 
-    // dense::mix + mix_pair + gates + router
     const std::size_t n = static_cast<std::size_t>(m) * k_h;
     std::vector<DeviceArray<float>> blocks;
     std::vector<uint64_t> ptrs;

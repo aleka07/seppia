@@ -192,11 +192,10 @@ def detect_binary(explicit: str | None) -> Path:
         return p
     repo_root = Path(__file__).resolve().parent.parent
     candidates = [
-        repo_root / "build-r5" / "seppia",
-        repo_root / "build-3090" / "seppia",
-        repo_root / "build" / "sm86" / "seppia",
-        repo_root / "build" / "dev" / "seppia",
         repo_root / "build" / "seppia",
+        repo_root / "build" / "dev" / "seppia",
+        repo_root / "build" / "sm89" / "seppia",
+        repo_root / "build" / "sm86" / "seppia",
     ]
     for c in candidates:
         if c.is_file():
@@ -350,6 +349,49 @@ def build_needle_prompt(label: str, target_tokens: int) -> tuple[dict[str, Any],
     return item, passkey
 
 
+def parse_quant_spec(spec: str) -> tuple[str, str]:
+    dense_fmt, kv_fmt = "int8", "k8v4"
+    for raw in spec.split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"invalid --quant entry {part!r} (expected dense=<fmt>,kv=<fmt>)")
+        comp, fmt = (s.strip().lower() for s in part.split("=", 1))
+        if comp == "dense":
+            dense_fmt = fmt
+        elif comp == "kv":
+            kv_fmt = fmt
+        elif comp == "vision":
+            continue
+        else:
+            raise ValueError(f"unknown --quant component {comp!r}")
+    return dense_fmt, kv_fmt
+
+
+def make_engine_args(
+    profile: str,
+    dense_fmt: str,
+    kv_fmt: str,
+    drafter: str,
+    ctx: str | int,
+    extra: list[str] | None = None,
+) -> list[str]:
+    return [
+        "--profile",
+        profile,
+        "--quant",
+        f"dense={dense_fmt},kv={kv_fmt}",
+        "--drafter",
+        drafter,
+        "--ctx",
+        str(ctx),
+        "--embed-host",
+        "--no-vision",
+        *(extra or ()),
+    ]
+
+
 def evaluate_candidate(
     label: str,
     binary: Path,
@@ -366,19 +408,7 @@ def evaluate_candidate(
     cases: list[PromptCase],
     thresholds: dict[str, float],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], PerfSummary]:
-    base_args = [
-        "--profile",
-        profile,
-        "--quant",
-        f"dense={dense_fmt},kv={kv_fmt}",
-        "--drafter",
-        "none",
-        "--ctx",
-        str(ctx_tokens),
-        "--embed-host",
-        "--no-vision",
-        *extra_args,
-    ]
+    base_args = make_engine_args(profile, dense_fmt, kv_fmt, "none", ctx_tokens, extra_args)
     out_json = work_dir / f"logits_{label}.json"
     cmd = [
         str(binary),
@@ -520,8 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--binary", help="Path to seppia executable (auto-detected if omitted).")
     p.add_argument("--model", required=True, help="Path to model checkpoint directory or GGUF.")
     p.add_argument("--profile", default="auto", choices=["auto", "3090", "4090", "5090", "none"])
-    p.add_argument("--dense", default="int8", help="Primary candidate dense weight format (default: int8).")
-    p.add_argument("--kv", default="k8v4", help="Candidate KV cache format (default: k8v4).")
+    p.add_argument("--quant", default="dense=int8,kv=k8v4", help="Primary candidate quant spec (default: dense=int8,kv=k8v4).")
     p.add_argument("--extra-dense", default="", help="Optional comma-separated extra dense formats (e.g. fp8 on sm_89).")
     p.add_argument("--spec-drafter", default="dspark", choices=["dspark", "ngram"], help="Speculative drafter for Check 2.")
     p.add_argument("--candidate-extra-args", default="", help="Extra CLI args forwarded to candidate runs.")
@@ -583,18 +612,8 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = Path(tmp_ctx.name)
 
     try:
-        bf16_args = [
-            "--profile",
-            args.profile,
-            "--quant",
-            "dense=bf16,kv=bf16",
-            "--drafter",
-            "none",
-            "--ctx",
-            str(args.ctx),
-            "--embed-host",
-            "--no-vision",
-        ]
+        dense_fmt, kv_fmt = parse_quant_spec(args.quant)
+        bf16_args = make_engine_args(args.profile, "bf16", "bf16", "none", args.ctx)
 
         ref_sig = hashlib.sha256(
             json.dumps({
@@ -651,20 +670,20 @@ def main(argv: list[str] | None = None) -> int:
                     json.dumps({"gpu_name": gpu_name, "items": bf16_gen_items}, indent=2), encoding="utf-8"
                 )
 
-        dense_targets = [args.dense] + [d.strip() for d in args.extra_dense.split(",") if d.strip()]
+        dense_targets = [dense_fmt] + [d.strip() for d in args.extra_dense.split(",") if d.strip()]
         candidates: list[dict[str, Any]] = []
         primary_none_items: list[dict[str, Any]] = []
         all_perf_warnings: list[str] = []
 
         for idx, d_fmt in enumerate(dense_targets):
-            tag = f"{d_fmt}_{args.kv}"
+            tag = f"{d_fmt}_{kv_fmt}"
             summary, items, perf = evaluate_candidate(
                 tag,
                 binary,
                 model,
                 args.profile,
                 d_fmt,
-                args.kv,
+                kv_fmt,
                 args.ctx,
                 cand_extra,
                 args.effort,
@@ -681,20 +700,9 @@ def main(argv: list[str] | None = None) -> int:
             if idx == 0:
                 primary_none_items = items
 
-        spec_args = [
-            "--profile",
-            args.profile,
-            "--quant",
-            f"dense={args.dense},kv={args.kv}",
-            "--drafter",
-            args.spec_drafter,
-            "--ctx",
-            str(args.ctx),
-            "--embed-host",
-            "--no-vision",
-            *cand_extra,
-            *spec_extra,
-        ]
+        spec_args = make_engine_args(
+            args.profile, dense_fmt, kv_fmt, args.spec_drafter, args.ctx, cand_extra + spec_extra
+        )
         spec_items, spec_perf, _, spec_gen_file = run_gen_batch(
             binary, model, spec_args, prompt_items, args.effort, work_dir, "spec"
         )
@@ -705,17 +713,7 @@ def main(argv: list[str] | None = None) -> int:
             str(binary),
             "validate",
             str(model),
-            "--profile",
-            args.profile,
-            "--quant",
-            f"dense={args.dense},kv={args.kv}",
-            "--drafter",
-            "none",
-            "--ctx",
-            str(args.ctx),
-            "--embed-host",
-            "--no-vision",
-            *cand_extra,
+            *make_engine_args(args.profile, dense_fmt, kv_fmt, "none", args.ctx, cand_extra),
             "--verify-path",
             str(spec_gen_file),
             "--tie-margin",
@@ -811,20 +809,9 @@ def main(argv: list[str] | None = None) -> int:
                 passkeys[it["name"]] = key
                 labels_map[it["name"]] = (lbl, tok)
 
-            long_args = [
-                "--profile",
-                args.profile,
-                "--quant",
-                f"dense={args.dense},kv={args.kv}",
-                "--drafter",
-                args.spec_drafter,
-                "--ctx",
-                long_ctx_val,
-                "--embed-host",
-                "--no-vision",
-                *cand_extra,
-                *spec_extra,
-            ]
+            long_args = make_engine_args(
+                args.profile, dense_fmt, kv_fmt, args.spec_drafter, long_ctx_val, cand_extra + spec_extra
+            )
             long_out, long_perf, _, _ = run_gen_batch(
                 binary, model, long_args, needle_items, args.effort, work_dir, "long"
             )

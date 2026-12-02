@@ -167,7 +167,7 @@ Dense weights (`1,962.6 MB`) and KV (`218.6 MB` @ 4K) are read **once** per veri
 | | **`w = 8`** | **Corr (`39.4`)** | 14,046 | 555.5 | **15.22** *(L2: 15.10)* | 230.0 | 276.0 | 328.6 | **394.3** |
 
 ### 5.3 Exact Physics Contour for **`500 tok/s`** (`2.00 ms/tok` at 4K ctx)
-$$\text{tok/s} = \frac{E[a]}{T_{\text{round}}} \ge 500 \iff T_{\text{round}} \le 2.00 \times E[a]\text{ ms} \iff \text{Bytes}_{\text{round}} \le 1,919.2 \times E[a]\text{ MB}\text{ (at 100\% GDDR6X)}$$
+`tok/s = E[a] / T_round >= 500  <=>  T_round <= 2.00 * E[a] ms  <=>  Bytes_round <= 1,919.2 * E[a] MB (at 100% GDDR6X)`
 
 | Target `E[a]` (`tok/round`) | Max `T_round` for `500 tok/s` | Max Bytes @ 100% BW (`959.6 GB/s`) | Max `E_unique` (`int8` dense, 100% / 85% BW) | Max `E_unique` (`int4` dense, 100% / 85% BW) | Feasibility Verdict |
 |---:|---:|---:|---:|---:|---|

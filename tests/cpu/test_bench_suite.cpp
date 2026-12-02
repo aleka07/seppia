@@ -17,35 +17,6 @@ namespace {
 using namespace seppia;
 using Json = nlohmann::json;
 
-class ScopedEnv {
-  public:
-    ScopedEnv(const char* name, const char* value) : name_(name) {
-        const std::string prev = os::env_var(name);
-        if (!prev.empty()) {
-            had_prev_ = true;
-            prev_ = prev;
-        }
-        if (value != nullptr) {
-            os::set_env(name, value);
-        } else {
-            os::unset_env(name);
-        }
-    }
-
-    ~ScopedEnv() {
-        if (had_prev_) {
-            os::set_env(name_.c_str(), prev_.c_str());
-        } else {
-            os::unset_env(name_.c_str());
-        }
-    }
-
-  private:
-    std::string name_;
-    std::string prev_;
-    bool had_prev_ = false;
-};
-
 std::string utf8_encode(int cp) {
     std::string out;
     if (cp < 0x80) {
@@ -173,8 +144,8 @@ void write_sample_suite(const std::filesystem::path& dir) {
 }
 
 void test_cache_dir_precedence() {
-    ScopedEnv env_cache("LLM_SERVING_BENCH_CACHE", "/tmp/env-bench-cache");
-    ScopedEnv env_home("HOME", "/tmp/env-home");
+    test::ScopedEnv env_cache("LLM_SERVING_BENCH_CACHE", "/tmp/env-bench-cache");
+    test::ScopedEnv env_home("HOME", "/tmp/env-home");
 
     SEPPIA_TEST_EQ(bench::cache_dir("/tmp/explicit-bench"), std::filesystem::path("/tmp/explicit-bench"));
     SEPPIA_TEST_EQ(bench::cache_dir(), std::filesystem::path("/tmp/env-bench-cache"));

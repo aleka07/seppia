@@ -36,15 +36,6 @@ constexpr int k_off_vdyn = 8632;
 constexpr double k_qk_clip = 22.627416997969522;
 constexpr double k_rel_clip = 8.0;
 
-void clip_rows(std::vector<double>& x, int rows, int n, double t) {
-    for (int r = 0; r < rows; ++r) {
-        double ss = 0.0;
-        for (int i = 0; i < n; ++i) ss += x[static_cast<std::size_t>(r) * n + i] * x[static_cast<std::size_t>(r) * n + i];
-        const double f = std::min(1.0, t / (std::sqrt(ss) + 1e-6));
-        for (int i = 0; i < n; ++i) x[static_cast<std::size_t>(r) * n + i] *= f;
-    }
-}
-
 float stored_val(float x, bool fp8) { return fp8 ? fp8_e4m3_to_f32(f32_to_e4m3(x)) : x; }
 
 struct KvCacheHost {

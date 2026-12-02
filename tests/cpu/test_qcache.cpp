@@ -20,35 +20,6 @@ namespace {
 
 using namespace seppia;
 
-class ScopedEnv {
-  public:
-    ScopedEnv(const char* name, const char* value) : name_(name) {
-        const std::string prev = os::env_var(name);
-        if (!prev.empty()) {
-            had_prev_ = true;
-            prev_ = prev;
-        }
-        if (value != nullptr) {
-            os::set_env(name, value);
-        } else {
-            os::unset_env(name);
-        }
-    }
-
-    ~ScopedEnv() {
-        if (had_prev_) {
-            os::set_env(name_.c_str(), prev_.c_str());
-        } else {
-            os::unset_env(name_.c_str());
-        }
-    }
-
-  private:
-    std::string name_;
-    std::string prev_;
-    bool had_prev_ = false;
-};
-
 std::vector<std::byte> make_bytes(std::size_t n, uint8_t seed) {
     std::vector<std::byte> out(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -237,12 +208,12 @@ void test_readonly_and_env_defaults() {
 #endif
 
     {
-        ScopedEnv e_custom("SEPPIA_QCACHE_DIR", "/tmp/seppia-custom-qcache");
+        test::ScopedEnv e_custom("SEPPIA_QCACHE_DIR", "/tmp/seppia-custom-qcache");
         SEPPIA_TEST_EQ(qcache::default_dir().string(), std::string("/tmp/seppia-custom-qcache"));
     }
     {
-        ScopedEnv e_custom("SEPPIA_QCACHE_DIR", nullptr);
-        ScopedEnv e_home("HOME", "/tmp/seppia-home-test");
+        test::ScopedEnv e_custom("SEPPIA_QCACHE_DIR", nullptr);
+        test::ScopedEnv e_home("HOME", "/tmp/seppia-home-test");
         SEPPIA_TEST_EQ(qcache::default_dir().string(),
                        std::string("/tmp/seppia-home-test/.cache/seppia/qcache"));
     }

@@ -1,6 +1,7 @@
 #include "cli/bench_suite.h"
 
 #include "core/host/os.h"
+#include "core/host/parse.h"
 
 #include <algorithm>
 #include <cctype>
@@ -18,19 +19,13 @@
 namespace seppia::bench {
 namespace {
 
-std::string_view trim(std::string_view sv) noexcept {
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
-    return sv;
-}
-
 std::vector<std::string_view> split_csv(std::string_view sv) {
     std::vector<std::string_view> out;
     std::size_t pos = 0;
     while (pos <= sv.size()) {
         const std::size_t comma = sv.find(',', pos);
         const std::string_view part =
-            trim(comma == std::string_view::npos ? sv.substr(pos) : sv.substr(pos, comma - pos));
+            parse::trim_ascii(comma == std::string_view::npos ? sv.substr(pos) : sv.substr(pos, comma - pos));
         if (!part.empty()) out.push_back(part);
         if (comma == std::string_view::npos) break;
         pos = comma + 1;
@@ -41,12 +36,6 @@ std::vector<std::string_view> split_csv(std::string_view sv) {
 std::string to_upper(std::string_view sv) {
     std::string out(sv);
     for (char& ch : out) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    return out;
-}
-
-std::string to_lower(std::string_view sv) {
-    std::string out(sv);
-    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     return out;
 }
 
@@ -185,7 +174,7 @@ std::vector<ShortPrompt> read_short_file(const std::filesystem::path& path) {
     if (!in) throw std::runtime_error("cannot open benchmark file: " + path.string());
     std::vector<ShortPrompt> out;
     for (std::string line; std::getline(in, line);) {
-        if (trim(line).empty()) continue;
+        if (parse::trim_ascii(line).empty()) continue;
         const auto j = nlohmann::json::parse(line);
         ShortPrompt item;
         item.id = j.value("id", std::string{});
@@ -202,7 +191,7 @@ std::vector<AgentSession> read_agent_file(const std::filesystem::path& path) {
     if (!in) throw std::runtime_error("cannot open benchmark file: " + path.string());
     std::vector<AgentSession> out;
     for (std::string line; std::getline(in, line);) {
-        if (trim(line).empty()) continue;
+        if (parse::trim_ascii(line).empty()) continue;
         const auto j = nlohmann::json::parse(line);
         AgentSession sess;
         sess.id = j.value("id", std::string{});
@@ -223,7 +212,7 @@ std::vector<LongItem> read_long_file(const std::filesystem::path& path) {
     if (!in) throw std::runtime_error("cannot open benchmark file: " + path.string());
     std::vector<LongItem> out;
     for (std::string line; std::getline(in, line);) {
-        if (trim(line).empty()) continue;
+        if (parse::trim_ascii(line).empty()) continue;
         const auto j = nlohmann::ordered_json::parse(line);
         LongItem item;
         item.id = j.value("id", std::string{});
@@ -316,7 +305,7 @@ std::filesystem::path ensure_suite(const std::filesystem::path& explicit_dir, co
 }
 
 SuiteMask parse_suite(std::string_view spec) {
-    const std::string lower = to_lower(trim(spec));
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty() || lower == "v3" || lower == "all") {
         return SuiteMask{false, true, true, true, true};
     }
@@ -344,7 +333,7 @@ SuiteMask parse_suite(std::string_view spec) {
 
 std::vector<WindowSpec> parse_lengths(std::string_view spec) {
     std::vector<WindowSpec> out;
-    if (trim(spec).empty()) {
+    if (parse::trim_ascii(spec).empty()) {
         for (const auto& [lbl, tok] : k_default_windows) {
             out.push_back(WindowSpec{std::string(lbl), tok});
         }

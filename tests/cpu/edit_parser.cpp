@@ -1,4 +1,5 @@
 #include "edit/host/parser.h"
+#include "test_support.h"
 
 #include "core/host/convert.h"
 #include "core/host/safetensors.h"
@@ -14,14 +15,6 @@
 
 namespace {
 
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);              \
-            return EXIT_FAILURE;                                                              \
-        }                                                                                     \
-    } while (0)
-
 std::span<const std::byte> as_bytes(const std::vector<float>& v) {
     return {reinterpret_cast<const std::byte*>(v.data()), v.size() * sizeof(float)};
 }
@@ -30,34 +23,25 @@ std::span<const std::byte> as_bytes(const std::vector<uint16_t>& v) {
     return {reinterpret_cast<const std::byte*>(v.data()), v.size() * sizeof(uint16_t)};
 }
 
-struct TempDir {
-    std::filesystem::path path;
-    TempDir() {
-        path = std::filesystem::temp_directory_path() / "seppia_edit_parser_test";
-        std::filesystem::remove_all(path);
-        std::filesystem::create_directories(path);
-    }
-    ~TempDir() { std::filesystem::remove_all(path); }
-};
-
 }  // namespace
 
 int main() {
+    return seppia::test::run("edit_parser", [] {
     using namespace seppia;
     using namespace seppia::edit;
 
-    TempDir tmp;
+    test::TempDir tmp("seppia_edit_parser_test");
     constexpr std::size_t k_v = static_cast<std::size_t>(arch::k_visits);
     constexpr std::size_t k_h = static_cast<std::size_t>(arch::k_hidden);
 
     {
         const ParsedPlan p = parse(Settings{});
-        CHECK(p.kind == Kind::none);
-        CHECK(p.hash == 0);
-        CHECK(p.blob.empty());
+        SEPPIA_TEST_CHECK(p.kind == Kind::none);
+        SEPPIA_TEST_CHECK(p.hash == 0);
+        SEPPIA_TEST_CHECK(p.blob.empty());
     }
 
-    const std::filesystem::path plain_path = tmp.path / "plain.safetensors";
+    const std::filesystem::path plain_path = tmp.path() / "plain.safetensors";
     {
         std::vector<float> attn_dirs(k_v * k_h, 0.0f);
         std::vector<float> mlp_dirs(k_v * k_h, 0.0f);
@@ -78,27 +62,27 @@ int main() {
         Settings s{};
         s.ablation_path = plain_path;
         const ParsedPlan p = parse(s);
-        CHECK(p.kind == Kind::ablation);
-        CHECK(p.hash != 0);
-        CHECK(p.attn[0].ablation == AblationKind::plain);
-        CHECK(!p.attn[1].is_active());
-        CHECK(p.attn[0].ablation_params_off % 16 == 0);
-        CHECK(p.attn[0].ablation_dir_off % 16 == 0);
-        CHECK(p.attn[0].ablation_detector_off == k_no_offset);
+        SEPPIA_TEST_CHECK(p.kind == Kind::ablation);
+        SEPPIA_TEST_CHECK(p.hash != 0);
+        SEPPIA_TEST_CHECK(p.attn[0].ablation == AblationKind::plain);
+        SEPPIA_TEST_CHECK(!p.attn[1].is_active());
+        SEPPIA_TEST_CHECK(p.attn[0].ablation_params_off % 16 == 0);
+        SEPPIA_TEST_CHECK(p.attn[0].ablation_dir_off % 16 == 0);
+        SEPPIA_TEST_CHECK(p.attn[0].ablation_detector_off == k_no_offset);
 
         const auto* params =
             reinterpret_cast<const float*>(p.blob.data() + p.attn[0].ablation_params_off);
-        CHECK(std::fabs(params[0] - 0.75f) < 1e-6f);
-        CHECK(params[1] == 0.0f);
-        CHECK(params[2] == -std::numeric_limits<float>::max());
-        CHECK(params[3] == 0.0f);
+        SEPPIA_TEST_CHECK(std::fabs(params[0] - 0.75f) < 1e-6f);
+        SEPPIA_TEST_CHECK(params[1] == 0.0f);
+        SEPPIA_TEST_CHECK(params[2] == -std::numeric_limits<float>::max());
+        SEPPIA_TEST_CHECK(params[3] == 0.0f);
 
         const auto* dir = reinterpret_cast<const float*>(p.blob.data() + p.attn[0].ablation_dir_off);
-        CHECK(std::fabs(dir[0] - 0.6f) < 1e-6f);
-        CHECK(std::fabs(dir[1] - 0.8f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(dir[0] - 0.6f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(dir[1] - 0.8f) < 1e-6f);
     }
 
-    const std::filesystem::path det_path = tmp.path / "detected.safetensors";
+    const std::filesystem::path det_path = tmp.path() / "detected.safetensors";
     {
         std::vector<float> dirs(k_v * k_h, 0.0f);
         dirs[2 * k_h + 0] = 2.0f;
@@ -131,24 +115,24 @@ int main() {
         Settings s{};
         s.ablation_path = det_path;
         const ParsedPlan p = parse(s);
-        CHECK(p.kind == Kind::ablation);
-        CHECK(p.attn[2].ablation == AblationKind::detected);
-        CHECK(p.attn[2].ablation_detector_off != k_no_offset);
-        CHECK(p.attn[2].ablation_detector_off % 16 == 0);
+        SEPPIA_TEST_CHECK(p.kind == Kind::ablation);
+        SEPPIA_TEST_CHECK(p.attn[2].ablation == AblationKind::detected);
+        SEPPIA_TEST_CHECK(p.attn[2].ablation_detector_off != k_no_offset);
+        SEPPIA_TEST_CHECK(p.attn[2].ablation_detector_off % 16 == 0);
 
         const auto* params =
             reinterpret_cast<const float*>(p.blob.data() + p.attn[2].ablation_params_off);
-        CHECK(std::fabs(params[0] - 1.25f) < 1e-6f);
-        CHECK(std::fabs(params[1] - 0.5f) < 1e-6f);
-        CHECK(params[2] == 0.0f);
-        CHECK(std::fabs(params[3] - 0.25f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(params[0] - 1.25f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(params[1] - 0.5f) < 1e-6f);
+        SEPPIA_TEST_CHECK(params[2] == 0.0f);
+        SEPPIA_TEST_CHECK(std::fabs(params[3] - 0.25f) < 1e-6f);
 
         const auto* det_ptr =
             reinterpret_cast<const float*>(p.blob.data() + p.attn[2].ablation_detector_off);
-        CHECK(std::fabs(det_ptr[0] - 5.0f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(det_ptr[0] - 5.0f) < 1e-6f);
     }
 
-    const std::filesystem::path steer_path = tmp.path / "steer.safetensors";
+    const std::filesystem::path steer_path = tmp.path() / "steer.safetensors";
     {
         std::vector<uint16_t> mlp_vecs(k_v * k_h, f32_to_bf16(0.0f));
         mlp_vecs[10 * k_h + 3] = f32_to_bf16(2.5f);
@@ -165,21 +149,21 @@ int main() {
         s_zero.steer_path = steer_path;
         s_zero.steer_scale = 0.0f;
         const ParsedPlan p_zero = parse(s_zero);
-        CHECK(p_zero.kind == Kind::none);
-        CHECK(p_zero.hash == 0);
-        CHECK(p_zero.blob.empty());
-        CHECK(p_zero.mlp[10].steer_vec_off == k_no_offset);
+        SEPPIA_TEST_CHECK(p_zero.kind == Kind::none);
+        SEPPIA_TEST_CHECK(p_zero.hash == 0);
+        SEPPIA_TEST_CHECK(p_zero.blob.empty());
+        SEPPIA_TEST_CHECK(p_zero.mlp[10].steer_vec_off == k_no_offset);
 
         Settings s_active{};
         s_active.steer_path = steer_path;
         s_active.steer_scale = 2.0f;
         const ParsedPlan p_steer = parse(s_active);
-        CHECK(p_steer.kind == Kind::steer);
-        CHECK(p_steer.mlp[10].has_steer());
-        CHECK(p_steer.mlp[10].steer_vec_off % 16 == 0);
-        CHECK(std::fabs(p_steer.mlp[10].steer_alpha - 0.8f) < 1e-6f);
+        SEPPIA_TEST_CHECK(p_steer.kind == Kind::steer);
+        SEPPIA_TEST_CHECK(p_steer.mlp[10].has_steer());
+        SEPPIA_TEST_CHECK(p_steer.mlp[10].steer_vec_off % 16 == 0);
+        SEPPIA_TEST_CHECK(std::fabs(p_steer.mlp[10].steer_alpha - 0.8f) < 1e-6f);
         const auto* vec = reinterpret_cast<const float*>(p_steer.blob.data() + p_steer.mlp[10].steer_vec_off);
-        CHECK(std::fabs(vec[3] - 2.5f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(vec[3] - 2.5f) < 1e-6f);
 
         Settings s_combo{};
         s_combo.ablation_path = plain_path;
@@ -187,11 +171,10 @@ int main() {
         s_combo.steer_scale = 2.0f;
         const ParsedPlan p_combo1 = parse(s_combo);
         const ParsedPlan p_combo2 = parse(s_combo);
-        CHECK(p_combo1.kind == Kind::combined);
-        CHECK(p_combo1.hash == p_combo2.hash);
-        CHECK(p_combo1.hash != p_steer.hash);
+        SEPPIA_TEST_CHECK(p_combo1.kind == Kind::combined);
+        SEPPIA_TEST_CHECK(p_combo1.hash == p_combo2.hash);
+        SEPPIA_TEST_CHECK(p_combo1.hash != p_steer.hash);
     }
 
-    std::puts("edit_parser: PASS");
-    return EXIT_SUCCESS;
+    });
 }
