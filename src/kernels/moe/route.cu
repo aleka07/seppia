@@ -132,27 +132,28 @@ route_kernel(const int32_t* __restrict__ idx, int tokens, int tr, RouteWork w) {
     }
 }
 
-__global__ void __launch_bounds__(k_hidden / 4)
-combine_kernel(const uint2* __restrict__ down, const float* __restrict__ wts,
-               uint2* __restrict__ out) {
+__global__ void __launch_bounds__(k_hidden / 8)
+combine_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
+               uint4* __restrict__ out) {
     const int t = blockIdx.x;
     const int c = threadIdx.x;
-    float acc[4];
+    float acc[8];
 #pragma unroll
     for (int k = 0; k < k_topk; ++k) {
-        const uint2 d = down[(static_cast<std::size_t>(t) * k_topk + k) * (k_hidden / 4) + c];
-        const float wk = wts[static_cast<std::size_t>(t) * k_topk + k];
-        const float p[4] = {
-            __fmul_rn(bf16_lo_to_f32(d.x), wk),
-            __fmul_rn(bf16_hi_to_f32(d.x), wk),
-            __fmul_rn(bf16_lo_to_f32(d.y), wk),
-            __fmul_rn(bf16_hi_to_f32(d.y), wk),
+        const uint4 d = down[(static_cast<std::size_t>(t) * k_topk + k) * (k_hidden / 8) + c];
+        const float wk = __ldg(wts + static_cast<std::size_t>(t) * k_topk + k);
+        const float p[8] = {
+            __fmul_rn(bf16_lo_to_f32(d.x), wk), __fmul_rn(bf16_hi_to_f32(d.x), wk),
+            __fmul_rn(bf16_lo_to_f32(d.y), wk), __fmul_rn(bf16_hi_to_f32(d.y), wk),
+            __fmul_rn(bf16_lo_to_f32(d.z), wk), __fmul_rn(bf16_hi_to_f32(d.z), wk),
+            __fmul_rn(bf16_lo_to_f32(d.w), wk), __fmul_rn(bf16_hi_to_f32(d.w), wk),
         };
 #pragma unroll
-        for (int i = 0; i < 4; ++i) acc[i] = k == 0 ? p[i] : __fadd_rn(acc[i], p[i]);
+        for (int i = 0; i < 8; ++i) acc[i] = k == 0 ? p[i] : __fadd_rn(acc[i], p[i]);
     }
-    out[static_cast<std::size_t>(t) * (k_hidden / 4) + c] =
-        make_uint2(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]));
+    out[static_cast<std::size_t>(t) * (k_hidden / 8) + c] = make_uint4(
+        pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]),
+        pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
 }
 
 }  // namespace
@@ -193,8 +194,8 @@ void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* 
     if (tokens == 0) return;
     SEPPIA_CHECK(down_bf16 != nullptr && wts != nullptr && out_bf16 != nullptr,
                  "moe::combine: null pointer");
-    combine_kernel<<<static_cast<unsigned>(tokens), k_hidden / 4, 0, stream>>>(
-        reinterpret_cast<const uint2*>(down_bf16), wts, reinterpret_cast<uint2*>(out_bf16));
+    combine_kernel<<<static_cast<unsigned>(tokens), k_hidden / 8, 0, stream>>>(
+        reinterpret_cast<const uint4*>(down_bf16), wts, reinterpret_cast<uint4*>(out_bf16));
     CUDA_CHECK(cudaGetLastError());
 }
 
