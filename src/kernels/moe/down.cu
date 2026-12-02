@@ -272,10 +272,20 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
     auto launch_evict = [&](auto evict_c) {
         constexpr l2::Evict k_evict = decltype(evict_c)::value;
+        if constexpr (k_fmt == 0) {
+            auto fn = (m == 1) ? moe_down_fused_compact_kernel<0, true, k_evict>
+                               : moe_down_fused_compact_kernel<0, false, k_evict>;
+            CUDA_CHECK(pdl_launch(fn, dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream,
+                                  enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state, out,
+                                  conv_hist));
+            return;
+        }
         if (!use_split) {
-            CUDA_CHECK(pdl_launch(moe_down_fused_fast_kernel<k_fmt, k_evict, false>, dim3(k_down_tiles),
-                                  dim3(k_down_warps * 32), 0, stream, enable_pdl, act, idx, wts,
-                                  w, sc, wf, m, conv_w, conv_state, out, conv_hist));
+            auto fn = (m == 1) ? moe_down_fused_compact_kernel<k_fmt, true, k_evict>
+                               : moe_down_fused_compact_kernel<k_fmt, false, k_evict>;
+            CUDA_CHECK(pdl_launch(fn, dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream,
+                                  enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state, out,
+                                  conv_hist));
             return;
         }
         const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
