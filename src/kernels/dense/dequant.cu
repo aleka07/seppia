@@ -104,6 +104,62 @@ __global__ void __launch_bounds__(256) dequant_tile_rows_kernel(weights::Dense w
     out_u4[i] = make_uint4(bf[0], bf[1], bf[2], bf[3]);
 }
 
+// Unswizzles [m0|s2, m3|s0, m1|s3, m2|s1] sign-magnitude words to two's-complement int8x4; nz prevents -0 byte carry.
+__device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
+    const uint32_t mags = __byte_perm(word, 0u, 0x1320u) & 0x7F7F7F7Fu;
+    const uint32_t nz = (mags + 0x7F7F7F7Fu) & 0x80808080u;
+    const uint32_t signs = __byte_perm(word, 0u, 0x2031u) & nz;
+    const uint32_t sbit = signs >> 7;
+    const uint32_t mask = signs | (signs - sbit);
+    return (mags ^ mask) + sbit;
+}
+
+__device__ __forceinline__ uint32_t i8x4_to_e4m3x4(uint32_t packed) {
+    const float a = static_cast<float>(static_cast<int8_t>(packed & 0xFFu));
+    const float b = static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xFFu));
+    const float c = static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xFFu));
+    const float d = static_cast<float>(static_cast<int8_t>((packed >> 24) & 0xFFu));
+    return fp8x::f32x4_to_e4m3x4(a, b, c, d);
+}
+
+template <bool ToFp8>
+__device__ __forceinline__ uint4 unpack_int8_u4(uint4 u) {
+    const uint32_t x0 = i8_sm_word_to_i8x4(u.x);
+    const uint32_t x1 = i8_sm_word_to_i8x4(u.y);
+    const uint32_t x2 = i8_sm_word_to_i8x4(u.z);
+    const uint32_t x3 = i8_sm_word_to_i8x4(u.w);
+    if constexpr (ToFp8) {
+        return make_uint4(i8x4_to_e4m3x4(x0), i8x4_to_e4m3x4(x1), i8x4_to_e4m3x4(x2),
+                          i8x4_to_e4m3x4(x3));
+    }
+    return make_uint4(x0, x1, x2, x3);
+}
+
+template <bool ToFp8>
+__global__ void __launch_bounds__(256)
+unpack_int8_linear_kernel(const uint4* __restrict__ q, int64_t valid16, int64_t total16,
+                          uint4* __restrict__ out) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= total16) return;
+    out[i] = i < valid16 ? unpack_int8_u4<ToFp8>(__ldg(q + i)) : make_uint4(0u, 0u, 0u, 0u);
+}
+
+template <bool ToFp8>
+__global__ void __launch_bounds__(256)
+unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict__ row_map,
+                          int valid_rows, int cols16, uint4* __restrict__ out) {
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= cols16) return;
+    const int row = static_cast<int>(blockIdx.y);
+    uint4* dst = out + static_cast<int64_t>(row) * cols16 + c;
+    if (row >= valid_rows) {
+        *dst = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const int64_t phys_row = static_cast<int64_t>(__ldg(row_map + row));
+    *dst = unpack_int8_u4<ToFp8>(__ldg(q + phys_row * cols16 + c));
+}
+
 }  // namespace
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
@@ -176,6 +232,51 @@ void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, 
     int8_rows_kernel<<<static_cast<unsigned>((rows + 7) / 8), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(w_bf16), rows, cols, static_cast<uint32_t*>(out_int8),
         out_scales);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream) {
+    SEPPIA_CHECK(w.format == weights::DenseFormat::int8 && w.rows >= 0 && pad_rows >= w.rows &&
+                     w.cols > 0 && (w.cols % 16 == 0),
+                 "dense::unpack_int8_rows: invalid layout");
+    if (pad_rows == 0) return;
+    SEPPIA_CHECK(w.data != nullptr && out_i8 != nullptr, "dense::unpack_int8_rows: null pointer");
+    const int cols16 = w.cols >> 4;
+    if (w.row_map == nullptr) {
+        const int64_t valid16 = static_cast<int64_t>(w.rows) * cols16;
+        const int64_t total16 = static_cast<int64_t>(pad_rows) * cols16;
+        unpack_int8_linear_kernel<false><<<static_cast<unsigned>((total16 + 255) / 256), 256, 0,
+                                           stream>>>(static_cast<const uint4*>(w.data), valid16,
+                                                     total16, reinterpret_cast<uint4*>(out_i8));
+    } else {
+        const dim3 grid(static_cast<unsigned>((cols16 + 255) / 256),
+                        static_cast<unsigned>(pad_rows));
+        unpack_int8_mapped_kernel<false><<<grid, 256, 0, stream>>>(
+            static_cast<const uint4*>(w.data), w.row_map, w.rows, cols16,
+            reinterpret_cast<uint4*>(out_i8));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream) {
+    SEPPIA_CHECK(w.format == weights::DenseFormat::int8 && w.rows >= 0 && w.cols > 0 &&
+                     (w.cols % 16 == 0),
+                 "dense::unpack_int8_to_fp8: invalid layout");
+    if (w.rows == 0) return;
+    SEPPIA_CHECK(w.data != nullptr && out_fp8 != nullptr, "dense::unpack_int8_to_fp8: null pointer");
+    const int cols16 = w.cols >> 4;
+    if (w.row_map == nullptr) {
+        const int64_t total16 = static_cast<int64_t>(w.rows) * cols16;
+        unpack_int8_linear_kernel<true><<<static_cast<unsigned>((total16 + 255) / 256), 256, 0,
+                                          stream>>>(static_cast<const uint4*>(w.data), total16,
+                                                    total16, static_cast<uint4*>(out_fp8));
+    } else {
+        const dim3 grid(static_cast<unsigned>((cols16 + 255) / 256),
+                        static_cast<unsigned>(w.rows));
+        unpack_int8_mapped_kernel<true><<<grid, 256, 0, stream>>>(
+            static_cast<const uint4*>(w.data), w.row_map, w.rows, cols16,
+            static_cast<uint4*>(out_fp8));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

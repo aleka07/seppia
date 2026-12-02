@@ -118,18 +118,18 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     }
 }
 
-template <int k_fmt, bool k_split, bool k_loop>
-void launch_up_fast(const uint16_t* x, int m, const int32_t* idx, const weights::Expert& expert,
-                    uint16_t* out, dim3 grid, bool evict_first, bool enable_pdl, Stream stream) {
+template <int k_fmt, bool k_split, bool k_m1>
+void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weights::Expert& expert,
+                       uint16_t* out, dim3 grid, bool evict_first, bool enable_pdl, Stream stream) {
     auto* w = static_cast<const uint8_t*>(expert.w13);
     auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
     if (evict_first) {
-        CUDA_CHECK(pdl_launch(moe_up_fast_kernel<k_fmt, k_split, k_loop, l2::Evict::first, false>, grid,
+        CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, l2::Evict::first>, grid,
                               dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
                               out));
     } else {
-        CUDA_CHECK(pdl_launch(moe_up_fast_kernel<k_fmt, k_split, k_loop, l2::Evict::none, false>, grid,
+        CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, l2::Evict::none>, grid,
                               dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
                               out));
     }
@@ -259,12 +259,14 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
 
     auto run_fast = [&](auto fmt_c) {
         constexpr int k_fmt = decltype(fmt_c)::value;
+        const int gy_fast = (m == 1) ? k_topk : std::min(m * k_topk, 16);
+        const dim3 grid_fast(2 * k_i / k_tile, gy_fast);
         if (split) {
-            if (loop) launch_up_fast<k_fmt, true, true>(x_bf16, m, idx, expert, out_bf16, grid, evict_first, enable_pdl, stream);
-            else launch_up_fast<k_fmt, true, false>(x_bf16, m, idx, expert, out_bf16, grid, evict_first, enable_pdl, stream);
+            if (m == 1) launch_up_compact<k_fmt, true, true>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
+            else launch_up_compact<k_fmt, true, false>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
         } else {
-            if (loop) launch_up_fast<k_fmt, false, true>(x_bf16, m, idx, expert, out_bf16, grid, evict_first, enable_pdl, stream);
-            else launch_up_fast<k_fmt, false, false>(x_bf16, m, idx, expert, out_bf16, grid, evict_first, enable_pdl, stream);
+            if (m == 1) launch_up_compact<k_fmt, false, true>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
+            else launch_up_compact<k_fmt, false, false>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
         }
     };
 #ifdef SEPPIA_HAS_SM120A

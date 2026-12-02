@@ -27,10 +27,12 @@ inline constexpr int k_window = 1024;
 inline constexpr int k_candidates = 1024;
 inline constexpr int k_layers = 3;
 inline constexpr int k_attn_tile = 16;
-inline constexpr int k_attn_max_chunks = 128;
-inline constexpr int k_attn_min_tiles = 2;
+inline constexpr int k_attn_max_chunks = 64;
+inline constexpr int k_attn_min_tiles = 5;
 inline constexpr int k_topk_slices = 32;
 inline constexpr int k_residual_span = 256 * 4;
+inline constexpr int k_int4_group = 64;
+inline constexpr std::size_t k_markov_barrier_u32s = 16;
 inline constexpr float k_rope_theta = 1e6f;
 inline constexpr float k_eps = 1e-6f;
 
@@ -88,12 +90,20 @@ struct AcceptResult {
     int32_t next = 0;
 };
 
+struct Int4Matrix {
+    void* nibbles = nullptr;
+    uint16_t* scales_f16 = nullptr;
+    int rows = 0;
+    int cols = 0;
+};
+
 static_assert(std::is_trivially_copyable_v<WorkspaceBytes>);
 static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<Params>);
 static_assert(std::is_trivially_copyable_v<RoundInputs>);
 static_assert(std::is_trivially_copyable_v<CtxLayers>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
+static_assert(std::is_trivially_copyable_v<Int4Matrix>);
 
 constexpr int attention_tiles_per_chunk(int num_keys) noexcept {
     if (num_keys <= 0) return k_attn_min_tiles;
@@ -199,10 +209,6 @@ void qkv_rope(const float* qkv_f32, const uint16_t* q_norm_bf16, const uint16_t*
               const Params* p, uint16_t* q_out_bf16, void* k_cache, void* v_cache, bool is_fp8,
               bool is_local, int ctx_slots, Stream stream, bool enable_pdl = false);
 
-void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_cache, int num_keys,
-                     const int32_t* ctx_pos, bool is_fp8, const Params* p, float* attn_scratch,
-                     uint16_t* out_bf16, Stream stream, bool enable_pdl = false);
-
 void add_rmsnorm(uint16_t* res_bf16, const float* delta_f32, const uint16_t* weight_bf16,
                  uint16_t* xn_bf16, int rows, Stream stream, bool enable_pdl = false);
 
@@ -215,9 +221,29 @@ void bf16_gemm(const uint16_t* a_bf16, int rows, const uint16_t* w_bf16, int out
                uint16_t* c_bf16, void* blas_workspace, std::size_t blas_workspace_bytes,
                Stream stream);
 
+void scatter_tok_rows(const int32_t* ids, int row0, int count, int32_t* tok_to_row, Stream stream);
+void clear_tok_rows(const int32_t* ids, int count, int32_t* tok_to_row, Stream stream);
+
+void quantize_int4_g64(const uint16_t* src_bf16, int rows, int cols, void* nibbles,
+                       uint16_t* scales_f16, Stream stream);
+
+void dequant_int4_g64_rows(const Int4Matrix& w, int row0, int count, uint16_t* dst_bf16,
+                           Stream stream);
+
+void gemv_int4_g64(const uint16_t* x_bf16, const Int4Matrix& w, float* out_f32, int x_inputs,
+                   Stream stream, bool enable_pdl = false);
+
+void gemv_int4_g64_silu(const uint16_t* x_bf16, const Int4Matrix& gate_up, uint16_t* act_bf16,
+                        Stream stream, bool enable_pdl = false);
+
+void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_cache, int num_keys,
+                     const int32_t* ctx_pos, bool is_fp8, const Params* p, float* attn_scratch,
+                     uint16_t* out_bf16, Stream stream, bool enable_pdl = false);
+
 void topk_candidates(const float* base_f32, int rows, int cols, const int32_t* row_to_token,
                      float* cand_val, int32_t* cand_idx, int32_t* cand_row, void* topk_state,
-                     Stream stream, bool enable_pdl = false);
+                     Stream stream, bool enable_pdl = false,
+                     const int32_t* active_cols_dev = nullptr);
 
 void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16_t* f_rnn_bf16,
                 float* part_f32, Stream stream, bool enable_pdl = false);
@@ -237,6 +263,16 @@ void markov_finish(const int32_t* cand_idx, const float* cand_logits, const uint
                    int32_t* prev_cand, float* draft_logits, int logits_stride_elems,
                    int32_t* tokens, float* confidences, float* qstats, Params* p, Stream stream,
                    bool enable_pdl = false);
+
+void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
+                   const uint16_t* w1_rows_bf16, const uint16_t* w1_anchor_bf16,
+                   const int32_t* tok_to_row, const float* part_f32, const void* fold_w,
+                   const float* fold_scales, const uint16_t* fold_b_bf16, const float* cand_val,
+                   const int32_t* cand_idx, const int32_t* cand_row, uint16_t* state_bf16,
+                   uint16_t* latent_bf16, float* cand_logits, uint64_t* picks, int32_t* prev_cand,
+                   float* draft_logits, int logits_stride_elems, int32_t* tokens,
+                   float* confidences, float* qstats, Params* p, uint32_t* barrier_ws,
+                   int grid_ctas, Stream stream, bool enable_pdl = false);
 
 void fold_head(const void* unembed, const float* unembed_scales, int rows,
                const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,

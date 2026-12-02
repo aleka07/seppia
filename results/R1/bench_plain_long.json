@@ -1,0 +1,45 @@
+{
+  "bench": "llm-serving-bench v3.3",
+  "model_id": "inkling-2-mini",
+  "gpu_name": "NVIDIA GeForce RTX 4090",
+  "max_ctx_tokens": 512000,
+  "bench_dir": "/home/lurenss/.cache/llm-serving-bench",
+  "long": {
+    "4K": {
+      "target_tokens": 4096,
+      "prompt_tokens": 1993,
+      "runs": 3,
+      "prefill_tok_s": 22295.67321186117,
+      "prefill_std": 346.2172238962927,
+      "ttft_ms": 160.8821563333333,
+      "decode_at_depth_tok_s": 183.2692305882255,
+      "decode_std": 0.00798564977813102,
+      "followup_ttft_ms": 52.40307833333333,
+      "peak_vram_mib": 23343.0
+    },
+    "32K": {
+      "target_tokens": 32768,
+      "prompt_tokens": 28958,
+      "runs": 3,
+      "prefill_tok_s": 11636.385650890204,
+      "prefill_std": 40.12711455259408,
+      "ttft_ms": 2517.9346029999997,
+      "decode_at_depth_tok_s": 171.7052850624,
+      "decode_std": 0.01490419086610644,
+      "followup_ttft_ms": 61.063356,
+      "peak_vram_mib": 23343.0
+    },
+    "224K": {
+      "target_tokens": 229376,
+      "prompt_tokens": 226740,
+      "runs": 1,
+      "prefill_tok_s": 7664.745429275688,
+      "prefill_std": 0.0,
+      "ttft_ms": 29737.266111,
+      "decode_at_depth_tok_s": 117.32219925602598,
+      "decode_std": 0.0,
+      "followup_ttft_ms": 126.116294,
+      "peak_vram_mib": 23343.0
+    }
+  }
+}

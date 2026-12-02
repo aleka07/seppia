@@ -122,9 +122,15 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     const int c = lane & 15;
     const int gid = lane >> 2;
     const int t4 = lane & 3;
+    const int p0 = static_cast<int>(pdl_load_dep_i64(p.pos));
+    if (Full && p0 + M > p.cap) return;
+    const int l_old = Full ? p0 : (p0 < k_window ? p0 : k_window);
+    const int cs_grid = Full ? p.cs : Scs;
+    const int ntiles = (l_old + k_kt - 1) / k_kt;
+    const int cs = p.use_cluster ? cs_grid : max(1, min(cs_grid, ntiles <= 2 ? 1 : ntiles));
+    if (rank >= cs) return;
     const bool owner = (rank == 0);
     const int proj_cols = p.proj_cols;
-    const int cs = Full ? p.cs : Scs;
     auto* const kc = static_cast<CacheT*>(p.k_cache);
     auto* const vc = static_cast<CacheT*>(p.v_cache);
     const uint64_t kvpol = l2::policy<Evict>();
@@ -148,10 +154,6 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             cp_ca16(sm + L::k_relp0 + 4 * i, p.rel_proj + (i / 2) * k_rel_extent + 4 * (i % 2));
         }
     }
-
-    const int p0 = static_cast<int>(pdl_load_dep_i64(p.pos));
-    if (Full && p0 + M > p.cap) return;
-    const int l_old = Full ? p0 : k_window;
 
     auto* kvs = reinterpret_cast<__nv_bfloat16*>(sm + L::k_kvs);
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(sm + L::k_qb);
@@ -341,6 +343,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         __syncthreads();
     }
 
+    // Matches issue_bf16's tid->(key,kv,ch) mapping so cp_async_wait<0>() needs no __syncthreads() before convert_v.
     auto convert_v = [&](int st) {
         for (int i = tid; i < k_kt * 2 * (k_d / 8); i += k_nt) {
             const int key = i / (2 * (k_d / 8));
@@ -633,28 +636,6 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         }
     }
 
-    __syncthreads();
-    float* part = p.part + static_cast<std::size_t>(g * cs + rank) * k_rows * k_pstr;
-#pragma unroll
-    for (int n = 0; n < k_ntn; ++n) {
-#pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const int row = n * 8 + 2 * t4 + (v & 1);
-            const int dim = warp * 16 + gid + (v >> 1) * 8;
-            if (row < k_rows) __stcg(part + row * k_pstr + dim, oacc[n][v]);
-        }
-        if (warp == 0 && gid == 0) {
-#pragma unroll
-            for (int v = 0; v < 2; ++v) {
-                const int row = n * 8 + 2 * t4 + v;
-                if (row < k_rows) {
-                    __stcg(reinterpret_cast<float2*>(part + row * k_pstr + k_d),
-                           make_float2(rmax[row], rsum[row]));
-                }
-            }
-        }
-    }
-
     auto owner_writes = [&](bool write_rows) {
         if (write_rows) {
             for (int idx = tid; idx < 2 * M * 16; idx += k_nt) {
@@ -683,39 +664,93 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         }
     };
 
-    auto merge_one = [&](int row, int dim, float gate_logit) {
-        const float* src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
-        float2 ml[k_max_splits];
-        float ov[k_max_splits];
+    if (cs == 1) {
 #pragma unroll
-        for (int q = 0; q < k_max_splits; ++q) {
-            ml[q] = make_float2(k_neg_init, 0.0f);
-            ov[q] = 0.0f;
-            if (q < cs) {
-                ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d));
-                ov[q] = __ldcg(src + q * k_rows * k_pstr + dim);
+        for (int n = 0; n < k_ntn; ++n) {
+            const int r0 = n * 8 + 2 * t4;
+            float f0 = 0.0f, l0 = 1.0f, f1 = 0.0f, l1 = 1.0f;
+            if (r0 < k_rows) {
+                const float sink0 = sm[L::k_sink + r0] * k_log2e;
+                const float mx0 = fmaxf(sink0, rmax[r0]);
+                f0 = exp2f(rmax[r0] - mx0);
+                l0 = exp2f(sink0 - mx0) + rsum[r0] * f0;
+            }
+            if (r0 + 1 < k_rows) {
+                const float sink1 = sm[L::k_sink + r0 + 1] * k_log2e;
+                const float mx1 = fmaxf(sink1, rmax[r0 + 1]);
+                f1 = exp2f(rmax[r0 + 1] - mx1);
+                l1 = exp2f(sink1 - mx1) + rsum[r0 + 1] * f1;
+            }
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const int row = r0 + (v & 1);
+                const int dim = warp * 16 + gid + (v >> 1) * 8;
+                if (row < k_rows) {
+                    const float gl = __ldcg(
+                        p.proj + static_cast<std::size_t>(row / k_gqa) * proj_cols + k_off_gate +
+                        (g * k_gqa + row % k_gqa) * k_d + dim);
+                    const float gate = 1.0f / (1.0f + expf(-gl));
+                    const float a = oacc[n][v] * ((v & 1) ? f1 : f0);
+                    const float l = (v & 1) ? l1 : l0;
+                    p.out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d +
+                          (g * k_gqa + row % k_gqa) * k_d + dim] =
+                        __float2bfloat16_rn(round_bf16(a / l) * gate);
+                }
             }
         }
-        const float sink = sm[L::k_sink + row] * k_log2e;
-        float mx = sink;
-#pragma unroll
-        for (int q = 0; q < k_max_splits; ++q) {
-            if (q < cs) mx = fmaxf(mx, ml[q].x);
-        }
-        float l = exp2f(sink - mx);
-        float a = 0.0f;
-#pragma unroll
-        for (int q = 0; q < k_max_splits; ++q) {
-            if (q < cs) {
-                const float f = exp2f(ml[q].x - mx);
-                l += ml[q].y * f;
-                a += ov[q] * f;
+        __syncthreads();
+        owner_writes(true);
+        if constexpr (!Full) {
+            if (p0 + M <= k_window) {
+                if (g == 0 && tid == 0) {
+                    for (int m = 0; m < M; ++m) p.kpos[p0 + m] = p0 + m;
+                }
+            } else {
+                __syncthreads();
+                if (tid == 0) {
+                    __threadfence();
+                    if (atomicAdd(p.counters, 1u) == static_cast<uint32_t>(k_hkv - 1)) {
+                        __threadfence();
+                        for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (k_window - 1)] = p0 + m;
+                        p.counters[0] = 0u;
+                    }
+                }
+                __syncthreads();
             }
         }
-        const float gate = 1.0f / (1.0f + expf(-gate_logit));
-        p.out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d + (g * k_gqa + row % k_gqa) * k_d + dim] =
-            __float2bfloat16_rn(round_bf16(a / l) * gate);
-    };
+        pdl_launch_dependents();
+        return;
+    }
+
+    static_assert(k_rows * k_d + k_rows * k_cs <= L::k_gate);
+    __syncthreads();
+    float* part = p.part + static_cast<std::size_t>(g * cs + rank) * k_rows * k_pstr;
+#pragma unroll
+    for (int n = 0; n < k_ntn; ++n) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const int row = n * 8 + 2 * t4 + (v & 1);
+            const int dim = warp * 16 + gid + (v >> 1) * 8;
+            if (row < k_rows) sm[row * k_d + dim] = oacc[n][v];
+        }
+        if (warp == 0 && gid == 0) {
+#pragma unroll
+            for (int v = 0; v < 2; ++v) {
+                const int row = n * 8 + 2 * t4 + v;
+                if (row < k_rows) {
+                    __stcg(reinterpret_cast<float2*>(part + row * k_pstr + k_d),
+                           make_float2(rmax[row], rsum[row]));
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < k_rows * (k_d / 4); idx += k_nt) {
+        const int row = idx / (k_d / 4);
+        const int d4 = idx % (k_d / 4);
+        __stcg(reinterpret_cast<float4*>(part + row * k_pstr) + d4,
+               reinterpret_cast<const float4*>(sm + row * k_d)[d4]);
+    }
 
 #if __CUDA_ARCH__ >= 900
     if (p.use_cluster) {
@@ -728,18 +763,44 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 p.counters[0] = 0u;
             }
         }
-        if (tid < k_rows * k_od) merge_one(tid / k_od, rank * k_od + tid % k_od, sm[L::k_gate + tid]);
+        if (tid < k_rows * k_od) {
+            const int row = tid / k_od;
+            const int dim = rank * k_od + tid % k_od;
+            const float* src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
+            float2 ml[k_cs];
+            float ov[k_cs];
+#pragma unroll
+            for (int q = 0; q < k_cs; ++q) {
+                ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d));
+                ov[q] = __ldcg(src + q * k_rows * k_pstr + dim);
+            }
+            const float sink = sm[L::k_sink + row] * k_log2e;
+            float mx = sink;
+#pragma unroll
+            for (int q = 0; q < k_cs; ++q) mx = fmaxf(mx, ml[q].x);
+            float l = exp2f(sink - mx);
+            float a = 0.0f;
+#pragma unroll
+            for (int q = 0; q < k_cs; ++q) {
+                const float f = exp2f(ml[q].x - mx);
+                l += ml[q].y * f;
+                a += ov[q] * f;
+            }
+            const float gate = 1.0f / (1.0f + expf(-sm[L::k_gate + tid]));
+            p.out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d + (g * k_gqa + row % k_gqa) * k_d + dim] =
+                __float2bfloat16_rn(round_bf16(a / l) * gate);
+        }
         if (owner) owner_writes(true);
         pdl_launch_dependents();
         return;
     }
 #endif
 
+    const bool direct_kv_write = Full || (p0 + M <= k_window);
     auto* const stage =
         reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<char*>(p.part) + part_bytes(M)) +
         static_cast<std::size_t>(g) * 2 * M * k_d;
-    if (owner) {
-        owner_writes(Full);
+    if (owner && !direct_kv_write) {
         if constexpr (!Full) {
             for (int idx = tid; idx < 2 * M * 16; idx += k_nt) {
                 reinterpret_cast<uint4*>(stage)[idx] =
@@ -750,41 +811,95 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     __shared__ uint32_t s_last;
     __threadfence();
     __syncthreads();
-    if (tid == 0) s_last = (atomicAdd(p.counters + 1 + g, 1u) == static_cast<uint32_t>(cs - 1)) ? 1u : 0u;
+    if (tid == 0) s_last = (atomic_add_acq_rel(p.counters + 1 + g, 1u) == static_cast<uint32_t>(cs - 1)) ? 1u : 0u;
     __syncthreads();
-    if (!s_last) return;
-    __threadfence();
-    if (tid == 0) p.counters[1 + g] = 0u;
-    __syncthreads();
-
-    for (int i = tid; i < k_rows * k_d; i += k_nt) {
-        const int row = i / k_d;
-        const int dim = i % k_d;
-        merge_one(row, dim,
-                  __ldcg(p.proj + static_cast<std::size_t>(row / k_gqa) * proj_cols + k_off_gate +
-                         (g * k_gqa + row % k_gqa) * k_d + dim));
-    }
-    if constexpr (!Full) {
-        for (int idx = tid; idx < 2 * M * 16; idx += k_nt) {
-            const int kv = idx / (M * 16);
-            const int m = (idx / 16) % M;
-            const int c8 = idx % 16;
-            CacheT* const dst = (kv ? vc : kc) +
-                                (static_cast<std::size_t>((p0 + m) & (k_window - 1)) * k_hkv + g) * k_d;
-            reinterpret_cast<uint4*>(dst)[c8] = __ldcg(reinterpret_cast<const uint4*>(stage) + idx);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            __threadfence();
-            if (atomicAdd(p.counters, 1u) == static_cast<uint32_t>(k_hkv - 1)) {
-                __threadfence();
-                for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (k_window - 1)] = p0 + m;
-                p.counters[0] = 0u;
+    if (!s_last) {
+        if (owner) {
+            owner_writes(direct_kv_write);
+            if constexpr (!Full) {
+                if (direct_kv_write && g == 0 && tid == 0) {
+                    for (int m = 0; m < M; ++m) p.kpos[p0 + m] = p0 + m;
+                }
             }
         }
-        __syncthreads();
+        return;
+    }
+    if (tid == 0) p.counters[1 + g] = 0u;
+
+    float* const w_merge = sm + k_rows * k_d;
+    for (int row = tid; row < k_rows; row += k_nt) {
+        const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
+        const float sink = sm[L::k_sink + row] * k_log2e;
+        float mx = sink;
+        for (int q = 0; q < cs; ++q) mx = fmaxf(mx, __ldcg(src + q * k_rows * k_pstr + k_d));
+        float l = exp2f(sink - mx);
+        float* const wr = w_merge + row * k_cs;
+        for (int q = 0; q < cs; ++q) {
+            const float2 ql = __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d));
+            const float f = exp2f(ql.x - mx);
+            wr[q] = f;
+            l += ql.y * f;
+        }
+        const float inv_l = 1.0f / l;
+        for (int q = 0; q < cs; ++q) wr[q] *= inv_l;
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < k_rows * (k_d / 4); idx += k_nt) {
+        const int row = idx / (k_d / 4);
+        const int d4 = idx % (k_d / 4);
+        const float* const wr = w_merge + row * k_cs;
+        const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
+        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int q = 0; q < cs; ++q) {
+            const float f = wr[q];
+            const float4 a = __ldcg(reinterpret_cast<const float4*>(src + q * k_rows * k_pstr) + d4);
+            o.x = fmaf(a.x, f, o.x);
+            o.y = fmaf(a.y, f, o.y);
+            o.z = fmaf(a.z, f, o.z);
+            o.w = fmaf(a.w, f, o.w);
+        }
+        const int tok = row / k_gqa;
+        const int hq = g * k_gqa + row % k_gqa;
+        const float4 gl = __ldcg(reinterpret_cast<const float4*>(
+            p.proj + static_cast<std::size_t>(tok) * proj_cols + k_off_gate + hq * k_d + 4 * d4));
+        const float y0 = round_bf16(o.x) * (1.0f / (1.0f + expf(-gl.x)));
+        const float y1 = round_bf16(o.y) * (1.0f / (1.0f + expf(-gl.y)));
+        const float y2 = round_bf16(o.z) * (1.0f / (1.0f + expf(-gl.z)));
+        const float y3 = round_bf16(o.w) * (1.0f / (1.0f + expf(-gl.w)));
+        reinterpret_cast<uint2*>(p.out + (static_cast<std::size_t>(tok) * k_hq + hq) * k_d)[d4] =
+            make_uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
     }
     pdl_launch_dependents();
+    if (owner) {
+        owner_writes(direct_kv_write);
+        if constexpr (!Full) {
+            if (direct_kv_write && g == 0 && tid == 0) {
+                for (int m = 0; m < M; ++m) p.kpos[p0 + m] = p0 + m;
+            }
+        }
+    }
+    if constexpr (!Full) {
+        if (!direct_kv_write) {
+            for (int idx = tid; idx < 2 * M * 16; idx += k_nt) {
+                const int kv = idx / (M * 16);
+                const int m = (idx / 16) % M;
+                const int c8 = idx % 16;
+                CacheT* const dst = (kv ? vc : kc) +
+                                    (static_cast<std::size_t>((p0 + m) & (k_window - 1)) * k_hkv + g) * k_d;
+                reinterpret_cast<uint4*>(dst)[c8] = __ldcg(reinterpret_cast<const uint4*>(stage) + idx);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                if (atomic_add_acq_rel(p.counters, 1u) == static_cast<uint32_t>(k_hkv - 1)) {
+                    for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (k_window - 1)] = p0 + m;
+                    p.counters[0] = 0u;
+                }
+            }
+            __syncthreads();
+        }
+    }
 }
 
 template <int M, bool Full, bool F8, int Scs, l2::Evict Evict>
@@ -806,7 +921,7 @@ void launch_tc_impl(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool
     }
     if constexpr (Full) {
         p.cs = use_cluster ? k_cs
-                           : std::max(1, std::min(k_max_splits,
+                           : std::max(1, std::min(k_cs,
                                                   (facts.sms > 0 ? facts.sms : 80) * per_sm_cached / k_hkv));
     } else {
         p.cs = Scs;
@@ -887,8 +1002,7 @@ void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
             else launch_tc_m<true, false, l2::Evict::none>(args.m, p, facts, use_cluster, use_pdl, stream);
         }
     } else {
-        if (use_l2) launch_tc_m<false, false, l2::Evict::first>(args.m, p, facts, use_cluster, use_pdl, stream);
-        else launch_tc_m<false, false, l2::Evict::none>(args.m, p, facts, use_cluster, use_pdl, stream);
+        launch_tc_m<false, false, l2::Evict::none>(args.m, p, facts, use_cluster, use_pdl, stream);
     }
 }
 

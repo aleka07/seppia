@@ -348,6 +348,301 @@ __global__ void fill_f32_kernel(float* dst, std::size_t elems, float value) {
     }
 }
 
+__global__ void scatter_tok_rows_kernel(const int32_t* __restrict__ ids, int row0, int count,
+                                        int32_t* __restrict__ tok_to_row) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) tok_to_row[ids[i]] = row0 + i;
+}
+
+__global__ void clear_tok_rows_kernel(const int32_t* __restrict__ ids, int count,
+                                      int32_t* __restrict__ tok_to_row) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) tok_to_row[ids[i]] = -1;
+}
+
+// 4-bit offset-binary nibbles masked into BF16 [128..143]; adding -136 yields exact [-8..+7] BF16x2.
+__device__ __forceinline__ uint32_t i4_pair_to_bf16x2(uint32_t word, int shift) {
+    const uint32_t u = lop3_and_or(word >> shift, 0x000F000Fu, 0x43004300u);
+    uint32_t r;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(u), "r"(0x3F803F80u), "r"(0xC308C308u));
+    return r;
+}
+
+__device__ __forceinline__ void mma_i4_group64(float (&c)[4], uint32_t ax, uint32_t ay,
+                                               uint32_t bx, uint32_t by, const uint4& x0,
+                                               const uint4& x1, float sa, float sb) {
+    float gc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t af0[4] = {i4_pair_to_bf16x2(ax, 0), i4_pair_to_bf16x2(bx, 0),
+                             i4_pair_to_bf16x2(ax, 4), i4_pair_to_bf16x2(bx, 4)};
+    mma_m16n8k16_bf16(gc, af0, x0.x, x0.y);
+    const uint32_t af1[4] = {i4_pair_to_bf16x2(ax, 8), i4_pair_to_bf16x2(bx, 8),
+                             i4_pair_to_bf16x2(ax, 12), i4_pair_to_bf16x2(bx, 12)};
+    mma_m16n8k16_bf16(gc, af1, x0.z, x0.w);
+    const uint32_t af2[4] = {i4_pair_to_bf16x2(ay, 0), i4_pair_to_bf16x2(by, 0),
+                             i4_pair_to_bf16x2(ay, 4), i4_pair_to_bf16x2(by, 4)};
+    mma_m16n8k16_bf16(gc, af2, x1.x, x1.y);
+    const uint32_t af3[4] = {i4_pair_to_bf16x2(ay, 8), i4_pair_to_bf16x2(by, 8),
+                             i4_pair_to_bf16x2(ay, 12), i4_pair_to_bf16x2(by, 12)};
+    mma_m16n8k16_bf16(gc, af3, x1.z, x1.w);
+    c[0] = fmaf(sa, gc[0], c[0]);
+    c[1] = fmaf(sa, gc[1], c[1]);
+    c[2] = fmaf(sb, gc[2], c[2]);
+    c[3] = fmaf(sb, gc[3], c[3]);
+}
+
+__global__ void __launch_bounds__(256)
+    quantize_int4_g64_kernel(const uint16_t* __restrict__ src, int rows, int cols,
+                             uint32_t* __restrict__ nibbles, uint16_t* __restrict__ scales_f16) {
+    const int pairs_per_row = cols / 128;
+    const int global_pair = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
+    const int lane16 = threadIdx.x & 15;
+    const int row = global_pair / pairs_per_row;
+    const int pair = global_pair % pairs_per_row;
+    if (row >= rows) return;
+
+    const int half_id = lane16 >> 3;
+    const int w_idx = lane16 & 7;
+    const int col = pair * 128 + half_id * 64 + w_idx * 8;
+    const uint4 v = *reinterpret_cast<const uint4*>(src + std::size_t(row) * cols + col);
+    float f[8];
+    unpack_bf16x8(v, f);
+
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+
+    const __half sh = __float2half_rn(amax / 7.0f);
+    const float scale = __half2float(sh);
+    const float inv_s = scale > 0.0f ? (1.0f / scale) : 0.0f;
+
+    uint32_t u[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int q = min(7, max(-8, __float2int_rn(f[i] * inv_s)));
+        u[i] = static_cast<uint32_t>(q + 8);
+    }
+    const uint32_t word = u[0] | (u[2] << 4) | (u[4] << 8) | (u[6] << 12) | (u[1] << 16) |
+                          (u[3] << 20) | (u[5] << 24) | (u[7] << 28);
+
+    const int t = w_idx >> 1;
+    const int sub = w_idx & 1;
+    const std::size_t dst_word =
+        (std::size_t(row) * pairs_per_row + pair) * 16 + 4 * t + 2 * half_id + sub;
+    nibbles[dst_word] = word;
+    if (w_idx == 0) {
+        scales_f16[std::size_t(row) * (cols / 64) + 2 * pair + half_id] = __half_as_ushort(sh);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+    dequant_int4_g64_rows_kernel(const uint32_t* __restrict__ nibbles,
+                                 const uint16_t* __restrict__ scales_f16, int row0, int count,
+                                 int cols, uint16_t* __restrict__ dst) {
+    const int pairs_per_row = cols / 128;
+    const int global_pair = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
+    const int lane16 = threadIdx.x & 15;
+    const int r = global_pair / pairs_per_row;
+    const int pair = global_pair % pairs_per_row;
+    if (r >= count) return;
+
+    const int row = row0 + r;
+    const int half_id = lane16 >> 3;
+    const int w_idx = lane16 & 7;
+    const int t = w_idx >> 1;
+    const int sub = w_idx & 1;
+    const std::size_t src_word =
+        (std::size_t(row) * pairs_per_row + pair) * 16 + 4 * t + 2 * half_id + sub;
+    const uint32_t word = nibbles[src_word];
+    const float scale =
+        __half2float(__ushort_as_half(scales_f16[std::size_t(row) * (cols / 64) + 2 * pair + half_id]));
+
+    float out[8];
+    out[0] = (static_cast<int>(word & 0xFu) - 8) * scale;
+    out[2] = (static_cast<int>((word >> 4) & 0xFu) - 8) * scale;
+    out[4] = (static_cast<int>((word >> 8) & 0xFu) - 8) * scale;
+    out[6] = (static_cast<int>((word >> 12) & 0xFu) - 8) * scale;
+    out[1] = (static_cast<int>((word >> 16) & 0xFu) - 8) * scale;
+    out[3] = (static_cast<int>((word >> 20) & 0xFu) - 8) * scale;
+    out[5] = (static_cast<int>((word >> 24) & 0xFu) - 8) * scale;
+    out[7] = (static_cast<int>((word >> 28) & 0xFu) - 8) * scale;
+
+    const int col = pair * 128 + half_id * 64 + w_idx * 8;
+    *reinterpret_cast<uint4*>(dst + std::size_t(r) * cols + col) = pack_bf16x8(out);
+}
+
+template <int K, int SplitK, int XInputs>
+__global__ void __launch_bounds__(32 * SplitK)
+    gemv_int4_g64_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ nibbles,
+                         const uint16_t* __restrict__ scales_f16, int rows,
+                         float* __restrict__ out) {
+    constexpr int k_pairs = K / 128;
+    constexpr int k_pairs_per_warp = k_pairs / SplitK;
+    static_assert(K % 128 == 0 && k_pairs % SplitK == 0);
+    constexpr std::size_t k_row_bytes = std::size_t(K) / 2;
+    constexpr int k_groups = K / 64;
+
+    __shared__ float cs[SplitK][16][8];
+
+    pdl_trigger();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * 16;
+    const int ra = r0 + g;
+    const int rb = r0 + g + 8;
+
+    int x_idx = 0;
+    if constexpr (XInputs > 1) {
+        x_idx = r0 / (rows / XInputs);
+    }
+    const uint16_t* xg = x + (std::size_t(x_idx) * k_block_tokens + g) * K;
+    const uint8_t* wa = nibbles + std::size_t(ra) * k_row_bytes;
+    const uint8_t* wb = nibbles + std::size_t(rb) * k_row_bytes;
+    const uint32_t* sa_ptr =
+        reinterpret_cast<const uint32_t*>(scales_f16 + std::size_t(ra) * k_groups);
+    const uint32_t* sb_ptr =
+        reinterpret_cast<const uint32_t*>(scales_f16 + std::size_t(rb) * k_groups);
+
+    const uint64_t wpol = l2::policy<l2::Evict::first>();
+    const int p0 = warp * k_pairs_per_warp;
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    pdl_wait();
+#pragma unroll
+    for (int pi = 0; pi < k_pairs_per_warp; ++pi) {
+        const int pair = p0 + pi;
+        const std::size_t boff = std::size_t(pair) * 64 + 16 * t;
+        const uint4 av = l2::ld_stream<l2::Evict::first>(wa + boff, wpol);
+        const uint4 bv = l2::ld_stream<l2::Evict::first>(wb + boff, wpol);
+        const float2 sa = unpack_f16x2(__ldg(sa_ptr + pair));
+        const float2 sb = unpack_f16x2(__ldg(sb_ptr + pair));
+
+        const int k0 = pair * 128 + 16 * t;
+        const uint4 x0 = *reinterpret_cast<const uint4*>(xg + k0);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(xg + k0 + 8);
+        const uint4 x2 = *reinterpret_cast<const uint4*>(xg + k0 + 64);
+        const uint4 x3 = *reinterpret_cast<const uint4*>(xg + k0 + 72);
+
+        mma_i4_group64(c, av.x, av.y, bv.x, bv.y, x0, x1, sa.x, sb.x);
+        mma_i4_group64(c, av.z, av.w, bv.z, bv.w, x2, x3, sa.y, sb.y);
+    }
+
+    cs[warp][g][2 * t] = c[0];
+    cs[warp][g][2 * t + 1] = c[1];
+    cs[warp][g + 8][2 * t] = c[2];
+    cs[warp][g + 8][2 * t + 1] = c[3];
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        const int m = threadIdx.x >> 4;
+        const int r = threadIdx.x & 15;
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < SplitK; ++w) sum += cs[w][r][m];
+        out[std::size_t(m) * rows + r0 + r] = sum;
+    }
+}
+
+template <int K, int SplitK>
+__global__ void __launch_bounds__(32 * SplitK)
+    gemv_int4_g64_silu_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ nibbles,
+                              const uint16_t* __restrict__ scales_f16, int inter,
+                              uint16_t* __restrict__ act_bf16) {
+    constexpr int k_pairs = K / 128;
+    constexpr int k_pairs_per_warp = k_pairs / SplitK;
+    static_assert(K % 128 == 0 && k_pairs % SplitK == 0);
+    constexpr std::size_t k_row_bytes = std::size_t(K) / 2;
+    constexpr int k_groups = K / 64;
+
+    __shared__ float cs_g[SplitK][16][8];
+    __shared__ float cs_u[SplitK][16][8];
+
+    pdl_trigger();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * 16;
+    const int ra = r0 + g;
+    const int rb = r0 + g + 8;
+    const int ua = ra + inter;
+    const int ub = rb + inter;
+
+    const uint16_t* xg = x + std::size_t(g) * K;
+    const uint8_t* wga = nibbles + std::size_t(ra) * k_row_bytes;
+    const uint8_t* wgb = nibbles + std::size_t(rb) * k_row_bytes;
+    const uint8_t* wua = nibbles + std::size_t(ua) * k_row_bytes;
+    const uint8_t* wub = nibbles + std::size_t(ub) * k_row_bytes;
+    const uint32_t* sga_ptr =
+        reinterpret_cast<const uint32_t*>(scales_f16 + std::size_t(ra) * k_groups);
+    const uint32_t* sgb_ptr =
+        reinterpret_cast<const uint32_t*>(scales_f16 + std::size_t(rb) * k_groups);
+    const uint32_t* sua_ptr =
+        reinterpret_cast<const uint32_t*>(scales_f16 + std::size_t(ua) * k_groups);
+    const uint32_t* sub_ptr =
+        reinterpret_cast<const uint32_t*>(scales_f16 + std::size_t(ub) * k_groups);
+
+    const uint64_t wpol = l2::policy<l2::Evict::first>();
+    const int p0 = warp * k_pairs_per_warp;
+    float cg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float cu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    pdl_wait();
+#pragma unroll
+    for (int pi = 0; pi < k_pairs_per_warp; ++pi) {
+        const int pair = p0 + pi;
+        const std::size_t boff = std::size_t(pair) * 64 + 16 * t;
+        const int k0 = pair * 128 + 16 * t;
+        const uint4 x0 = *reinterpret_cast<const uint4*>(xg + k0);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(xg + k0 + 8);
+        const uint4 x2 = *reinterpret_cast<const uint4*>(xg + k0 + 64);
+        const uint4 x3 = *reinterpret_cast<const uint4*>(xg + k0 + 72);
+
+        const uint4 gva = l2::ld_stream<l2::Evict::first>(wga + boff, wpol);
+        const uint4 gvb = l2::ld_stream<l2::Evict::first>(wgb + boff, wpol);
+        const float2 sga = unpack_f16x2(__ldg(sga_ptr + pair));
+        const float2 sgb = unpack_f16x2(__ldg(sgb_ptr + pair));
+        mma_i4_group64(cg, gva.x, gva.y, gvb.x, gvb.y, x0, x1, sga.x, sgb.x);
+        mma_i4_group64(cg, gva.z, gva.w, gvb.z, gvb.w, x2, x3, sga.y, sgb.y);
+
+        const uint4 uva = l2::ld_stream<l2::Evict::first>(wua + boff, wpol);
+        const uint4 uvb = l2::ld_stream<l2::Evict::first>(wub + boff, wpol);
+        const float2 sua = unpack_f16x2(__ldg(sua_ptr + pair));
+        const float2 sub = unpack_f16x2(__ldg(sub_ptr + pair));
+        mma_i4_group64(cu, uva.x, uva.y, uvb.x, uvb.y, x0, x1, sua.x, sub.x);
+        mma_i4_group64(cu, uva.z, uva.w, uvb.z, uvb.w, x2, x3, sua.y, sub.y);
+    }
+
+    cs_g[warp][g][2 * t] = cg[0];
+    cs_g[warp][g][2 * t + 1] = cg[1];
+    cs_g[warp][g + 8][2 * t] = cg[2];
+    cs_g[warp][g + 8][2 * t + 1] = cg[3];
+    cs_u[warp][g][2 * t] = cu[0];
+    cs_u[warp][g][2 * t + 1] = cu[1];
+    cs_u[warp][g + 8][2 * t] = cu[2];
+    cs_u[warp][g + 8][2 * t + 1] = cu[3];
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        const int m = threadIdx.x >> 4;
+        const int r = threadIdx.x & 15;
+        float sg = 0.0f;
+        float su = 0.0f;
+#pragma unroll
+        for (int w = 0; w < SplitK; ++w) {
+            sg += cs_g[w][r][m];
+            su += cs_u[w][r][m];
+        }
+        const float y = (sg / (1.0f + expf(-sg))) * su;
+        act_bf16[std::size_t(m) * inter + r0 + r] = f32_to_bf16_bits(y);
+    }
+}
+
 }  // namespace
 
 void set_inputs(Params* p, int32_t anchor, int32_t pos, float temperature, Stream stream) {
@@ -531,6 +826,93 @@ void bf16_gemm(const uint16_t* a_bf16, int rows, const uint16_t* w_bf16, int out
                  "draft::bf16_gemm: null matrix pointer");
     blas::bf16_gemm(a_bf16, in_cols, w_bf16, in_cols, c_bf16, out_cols, false, rows, out_cols,
                     in_cols, blas_workspace, blas_workspace_bytes, stream);
+}
+
+void scatter_tok_rows(const int32_t* ids, int row0, int count, int32_t* tok_to_row, Stream stream) {
+    if (count <= 0) return;
+    SEPPIA_CHECK(ids != nullptr && tok_to_row != nullptr, "draft::scatter_tok_rows: null pointer");
+    scatter_tok_rows_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+        ids, row0, count, tok_to_row);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void clear_tok_rows(const int32_t* ids, int count, int32_t* tok_to_row, Stream stream) {
+    if (count <= 0) return;
+    SEPPIA_CHECK(ids != nullptr && tok_to_row != nullptr, "draft::clear_tok_rows: null pointer");
+    clear_tok_rows_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+        ids, count, tok_to_row);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_int4_g64(const uint16_t* src_bf16, int rows, int cols, void* nibbles,
+                       uint16_t* scales_f16, Stream stream) {
+    if (rows <= 0) return;
+    SEPPIA_CHECK(cols > 0 && (cols % 128) == 0, "draft::quantize_int4_g64: cols must be % 128");
+    require_aligned16(src_bf16, "draft::quantize_int4_g64: src_bf16 must be 16B-aligned");
+    require_aligned16(nibbles, "draft::quantize_int4_g64: nibbles must be 16B-aligned");
+    SEPPIA_CHECK(scales_f16 != nullptr, "draft::quantize_int4_g64: null scales_f16");
+    const std::size_t total_pairs = std::size_t(rows) * static_cast<std::size_t>(cols / 128);
+    const unsigned blocks = static_cast<unsigned>((total_pairs + 15) / 16);
+    quantize_int4_g64_kernel<<<blocks, 256, 0, stream>>>(
+        src_bf16, rows, cols, static_cast<uint32_t*>(nibbles), scales_f16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dequant_int4_g64_rows(const Int4Matrix& w, int row0, int count, uint16_t* dst_bf16,
+                           Stream stream) {
+    if (count <= 0) return;
+    SEPPIA_CHECK(row0 >= 0 && row0 + count <= w.rows && (w.cols % 128) == 0,
+                 "draft::dequant_int4_g64_rows: bad slice");
+    require_aligned16(w.nibbles, "draft::dequant_int4_g64_rows: nibbles must be 16B-aligned");
+    require_aligned16(dst_bf16, "draft::dequant_int4_g64_rows: dst_bf16 must be 16B-aligned");
+    SEPPIA_CHECK(w.scales_f16 != nullptr, "draft::dequant_int4_g64_rows: null scales_f16");
+    const std::size_t total_pairs = std::size_t(count) * static_cast<std::size_t>(w.cols / 128);
+    const unsigned blocks = static_cast<unsigned>((total_pairs + 15) / 16);
+    dequant_int4_g64_rows_kernel<<<blocks, 256, 0, stream>>>(
+        static_cast<const uint32_t*>(w.nibbles), w.scales_f16, row0, count, w.cols, dst_bf16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_int4_g64(const uint16_t* x_bf16, const Int4Matrix& w, float* out_f32, int x_inputs,
+                   Stream stream, bool enable_pdl) {
+    SEPPIA_CHECK(w.rows > 0 && (w.rows % 16) == 0 && (w.cols % 128) == 0,
+                 "draft::gemv_int4_g64: bad matrix shape");
+    SEPPIA_CHECK(x_inputs == 1 || (x_inputs == 3 && (w.rows % 48) == 0),
+                 "draft::gemv_int4_g64: unsupported x_inputs");
+    require_aligned16(x_bf16, "draft::gemv_int4_g64: x_bf16 must be 16B-aligned");
+    require_aligned16(w.nibbles, "draft::gemv_int4_g64: nibbles must be 16B-aligned");
+    SEPPIA_CHECK(w.scales_f16 != nullptr && out_f32 != nullptr, "draft::gemv_int4_g64: null ptr");
+    const dim3 grid(static_cast<unsigned>(w.rows / 16));
+    const auto* nib = static_cast<const uint8_t*>(w.nibbles);
+    if (w.cols == 2304 && x_inputs == 1) {
+        launch_pdl(gemv_int4_g64_kernel<2304, 6, 1>, grid, dim3(192), stream, enable_pdl, x_bf16,
+                   nib, w.scales_f16, w.rows, out_f32);
+    } else if (w.cols == 2304 && x_inputs == 3) {
+        launch_pdl(gemv_int4_g64_kernel<2304, 6, 3>, grid, dim3(192), stream, enable_pdl, x_bf16,
+                   nib, w.scales_f16, w.rows, out_f32);
+    } else if (w.cols == 3072 && x_inputs == 1) {
+        launch_pdl(gemv_int4_g64_kernel<3072, 8, 1>, grid, dim3(256), stream, enable_pdl, x_bf16,
+                   nib, w.scales_f16, w.rows, out_f32);
+    } else if (w.cols == 9216 && x_inputs == 1) {
+        launch_pdl(gemv_int4_g64_kernel<9216, 12, 1>, grid, dim3(384), stream, enable_pdl, x_bf16,
+                   nib, w.scales_f16, w.rows, out_f32);
+    } else {
+        SEPPIA_CHECK(false, "draft::gemv_int4_g64: unsupported K dimension");
+    }
+}
+
+void gemv_int4_g64_silu(const uint16_t* x_bf16, const Int4Matrix& gate_up, uint16_t* act_bf16,
+                        Stream stream, bool enable_pdl) {
+    SEPPIA_CHECK(gate_up.rows > 0 && (gate_up.rows % 32) == 0 && gate_up.cols == k_hidden,
+                 "draft::gemv_int4_g64_silu: bad gate_up shape");
+    require_aligned16(x_bf16, "draft::gemv_int4_g64_silu: x_bf16 must be 16B-aligned");
+    require_aligned16(gate_up.nibbles, "draft::gemv_int4_g64_silu: nibbles must be 16B-aligned");
+    SEPPIA_CHECK(gate_up.scales_f16 != nullptr && act_bf16 != nullptr,
+                 "draft::gemv_int4_g64_silu: null ptr");
+    const int inter = gate_up.rows / 2;
+    launch_pdl(gemv_int4_g64_silu_kernel<k_hidden, 6>, dim3(static_cast<unsigned>(inter / 16)),
+               dim3(192), stream, enable_pdl, x_bf16, static_cast<const uint8_t*>(gate_up.nibbles),
+               gate_up.scales_f16, inter, act_bf16);
 }
 
 }  // namespace seppia::kernels::draft
