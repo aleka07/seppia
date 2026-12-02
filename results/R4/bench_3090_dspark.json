@@ -1,0 +1,127 @@
+{
+  "bench": "llm-serving-bench v3.3",
+  "model_id": "inkling-2-mini",
+  "gpu_name": "NVIDIA GeForce RTX 3090",
+  "max_ctx_tokens": 512000,
+  "bench_dir": "/home/zuppif/.cache/llm-serving-bench",
+  "short": {
+    "categories": {
+      "mt_bench": {
+        "prompt_count": 10,
+        "decode_tok_s": 188.4644864331167,
+        "ttft_median_ms": 49.4707565,
+        "ttft_p90_ms": 65.96350199999999,
+        "avg_tokens_per_verify": 1.7595392368610512
+      },
+      "translation": {
+        "prompt_count": 10,
+        "decode_tok_s": 236.5271002343461,
+        "ttft_median_ms": 49.059917999999996,
+        "ttft_p90_ms": 56.13744,
+        "avg_tokens_per_verify": 2.535024154589372
+      },
+      "summarization": {
+        "prompt_count": 10,
+        "decode_tok_s": 198.54559093003303,
+        "ttft_median_ms": 159.21454599999998,
+        "ttft_p90_ms": 236.646989,
+        "avg_tokens_per_verify": 2.1353637901861253
+      },
+      "qa": {
+        "prompt_count": 10,
+        "decode_tok_s": 199.4104586973352,
+        "ttft_median_ms": 41.895739000000006,
+        "ttft_p90_ms": 53.690978,
+        "avg_tokens_per_verify": 1.982017982017982
+      },
+      "math_reasoning": {
+        "prompt_count": 10,
+        "decode_tok_s": 247.4984725376243,
+        "ttft_median_ms": 55.504356,
+        "ttft_p90_ms": 69.964492,
+        "avg_tokens_per_verify": 2.8222222222222224
+      },
+      "rag": {
+        "prompt_count": 10,
+        "decode_tok_s": 231.28035308381112,
+        "ttft_median_ms": 165.815256,
+        "ttft_p90_ms": 187.53060399999998,
+        "avg_tokens_per_verify": 2.622986036519871
+      },
+      "code (HumanEval)": {
+        "prompt_count": 20,
+        "decode_tok_s": 256.8169427578807,
+        "ttft_median_ms": 76.505584,
+        "ttft_p90_ms": 90.059314,
+        "avg_tokens_per_verify": 2.8019417475728154
+      }
+    },
+    "total_prompts": 80,
+    "decode_tok_s": 224.44873616295834,
+    "ttft_median_ms": 65.909461,
+    "ttft_p90_ms": 167.243593,
+    "avg_tokens_per_verify": 2.36905812633968
+  },
+  "agent": {
+    "session_count": 3,
+    "turn_count": 24,
+    "followup_count": 21,
+    "decode_tok_s": 218.93632916740134,
+    "first_ttft_median_ms": 481.822499,
+    "followup_ttft_median_ms": 178.77403,
+    "followup_reused_ratio": 0.8403687337865818,
+    "avg_tokens_per_verify": 2.454328832406672
+  },
+  "long": {
+    "4K": {
+      "target_tokens": 4096,
+      "prompt_tokens": 1993,
+      "runs": 3,
+      "prefill_tok_s": 5741.185133930846,
+      "prefill_std": 72.25502611822687,
+      "ttft_ms": 347.1777399999999,
+      "decode_at_depth_tok_s": 246.84554463962004,
+      "decode_std": 9.377376988940993,
+      "followup_ttft_ms": 104.01319766666667,
+      "peak_vram_mib": 23779.4375
+    },
+    "32K": {
+      "target_tokens": 32768,
+      "prompt_tokens": 28958,
+      "runs": 3,
+      "prefill_tok_s": 5218.836004440008,
+      "prefill_std": 30.91721003281409,
+      "ttft_ms": 5548.876663999999,
+      "decode_at_depth_tok_s": 245.37457211917436,
+      "decode_std": 12.384097173454878,
+      "followup_ttft_ms": 121.01714266666666,
+      "peak_vram_mib": 23779.4375
+    },
+    "224K": {
+      "target_tokens": 229376,
+      "prompt_tokens": 226740,
+      "runs": 1,
+      "prefill_tok_s": 3115.8035079021,
+      "prefill_std": 0.0,
+      "ttft_ms": 72770.956007,
+      "decode_at_depth_tok_s": 169.04477239363047,
+      "decode_std": 0.0,
+      "followup_ttft_ms": 272.779744,
+      "peak_vram_mib": 23779.4375
+    },
+    "500K": {
+      "target_tokens": 512000,
+      "prompt_tokens": 501469,
+      "runs": 1,
+      "prefill_tok_s": 1994.8225417723343,
+      "prefill_std": 0.0,
+      "ttft_ms": 251385.26836299998,
+      "decode_at_depth_tok_s": 141.63058470154078,
+      "decode_std": 0.0,
+      "followup_ttft_ms": 400.16803699999997,
+      "peak_vram_mib": 23779.4375,
+      "answer": "B",
+      "correct": true
+    }
+  }
+}

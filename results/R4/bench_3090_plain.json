@@ -1,0 +1,57 @@
+{
+  "bench": "llm-serving-bench v3.3",
+  "model_id": "inkling-2-mini",
+  "gpu_name": "NVIDIA GeForce RTX 3090",
+  "max_ctx_tokens": 512000,
+  "bench_dir": "/home/zuppif/.cache/llm-serving-bench",
+  "short": {
+    "categories": {
+      "mt_bench": {
+        "prompt_count": 10,
+        "decode_tok_s": 156.57147716014174,
+        "ttft_median_ms": 48.033823500000004,
+        "ttft_p90_ms": 68.23064500000001
+      },
+      "translation": {
+        "prompt_count": 10,
+        "decode_tok_s": 155.02846622512735,
+        "ttft_median_ms": 48.643389,
+        "ttft_p90_ms": 57.039435
+      },
+      "summarization": {
+        "prompt_count": 10,
+        "decode_tok_s": 147.68286814336003,
+        "ttft_median_ms": 159.725501,
+        "ttft_p90_ms": 234.604858
+      },
+      "qa": {
+        "prompt_count": 10,
+        "decode_tok_s": 154.26677210799318,
+        "ttft_median_ms": 41.699535999999995,
+        "ttft_p90_ms": 46.182463
+      },
+      "math_reasoning": {
+        "prompt_count": 10,
+        "decode_tok_s": 153.2545649367503,
+        "ttft_median_ms": 57.575179000000006,
+        "ttft_p90_ms": 69.814288
+      },
+      "rag": {
+        "prompt_count": 10,
+        "decode_tok_s": 147.21980090905961,
+        "ttft_median_ms": 161.5785535,
+        "ttft_p90_ms": 182.306146
+      },
+      "code (HumanEval)": {
+        "prompt_count": 10,
+        "decode_tok_s": 152.60119116533028,
+        "ttft_median_ms": 79.891044,
+        "ttft_p90_ms": 84.697526
+      }
+    },
+    "total_prompts": 70,
+    "decode_tok_s": 152.1569920754529,
+    "ttft_median_ms": 60.1912655,
+    "ttft_p90_ms": 165.299284
+  }
+}
