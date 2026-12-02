@@ -45,8 +45,6 @@ constexpr std::size_t k_checkpoint_head_bytes =
 constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
 constexpr std::size_t k_heap_va_reserve_bytes = std::size_t{2} << 30;
 constexpr int k_special_token_begin = 199990;
-constexpr float k_t4_over_t2 = 0.0f;
-constexpr float k_t8_over_t2 = 0.0f;
 
 constexpr std::size_t k_note_ids_off = 0;
 constexpr std::size_t k_note_ids_bytes = std::size_t(k_note_stage_tokens) * sizeof(int32_t);
@@ -396,28 +394,23 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         L.q_norm = persist_bf16({{a + "q_norm.weight", {kd::k_head_dim}}});
         L.k_norm = persist_bf16({{a + "k_norm.weight", {kd::k_head_dim}}});
         L.k_norm_ctx = persist_bf16({{a + "k_norm_ctx.weight", {kd::k_head_dim}}});
+        const std::initializer_list<std::pair<std::string, int64_t>> qkv_parts = {
+            {a + "q_proj.weight", kd::k_q_dim},
+            {a + "k_proj.weight", kd::k_kv_dim},
+            {a + "v_proj.weight", kd::k_kv_dim},
+        };
+        const std::initializer_list<std::pair<std::string, int64_t>> gu_parts = {
+            {p + "mlp.gate_proj.weight", inter_},
+            {p + "mlp.up_proj.weight", inter_},
+        };
         if (use_int4_) {
-            L.qkv_i4 = quantize_i4_cat({
-                {a + "q_proj.weight", kd::k_q_dim},
-                {a + "k_proj.weight", kd::k_kv_dim},
-                {a + "v_proj.weight", kd::k_kv_dim},
-            });
-            L.gate_up_i4 = quantize_i4_cat({
-                {p + "mlp.gate_proj.weight", inter_},
-                {p + "mlp.up_proj.weight", inter_},
-            });
+            L.qkv_i4 = quantize_i4_cat(qkv_parts);
+            L.gate_up_i4 = quantize_i4_cat(gu_parts);
             L.wo_i4 = quantize_i4_cat({{a + "o_proj.weight", k_hidden}}, kd::k_q_dim);
             L.w_down_i4 = quantize_i4_cat({{p + "mlp.down_proj.weight", k_hidden}}, inter_);
         } else {
-            L.qkv = quantize_fp8_cat({
-                {a + "q_proj.weight", kd::k_q_dim},
-                {a + "k_proj.weight", kd::k_kv_dim},
-                {a + "v_proj.weight", kd::k_kv_dim},
-            });
-            L.gate_up = quantize_fp8_cat({
-                {p + "mlp.gate_proj.weight", inter_},
-                {p + "mlp.up_proj.weight", inter_},
-            });
+            L.qkv = quantize_fp8_cat(qkv_parts);
+            L.gate_up = quantize_fp8_cat(gu_parts);
             L.wo = quantize_fp8_cat({{a + "o_proj.weight", k_hidden}}, kd::k_q_dim);
             L.w_down = quantize_fp8_cat({{p + "mlp.down_proj.weight", k_hidden}}, inter_);
         }
@@ -976,8 +969,7 @@ void Dspark::run_layers(int bucket, Stream stream) {
     kd::markov_decode(rnn_w_, rnn_b_, w1_rows_, w1_anchor, tok_to_row_, part_, fold_w_, fold_s_,
                       fold_b_, cand_val_, cand_idx_, cand_row_, state_, latent_, cand_logits_,
                       picks_, prev_cand_, draft_logits_, k_logits_stride_elems, tokens_, conf_,
-                      qstats_, params_, markov_bar_, markov_grid_ctas_, k_t4_over_t2, k_t8_over_t2,
-                      stream, enable_pdl_);
+                      qstats_, params_, markov_bar_, markov_grid_ctas_, stream, enable_pdl_);
 }
 
 void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,

@@ -43,6 +43,19 @@ inline constexpr float k_rsqrt_d = 0.08838834764831845f;
 inline constexpr float k_q_scale = k_rsqrt_d * k_log2e;
 inline constexpr float k_neg_init = -1e30f;
 inline constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
+
+__device__ __forceinline__ uint32_t atomic_add_acq_rel(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old)
+                 : "l"(addr), "r"(val)
+                 : "memory");
+    return old;
+#else
+    return atomicAdd(addr, val);
+#endif
+}
 inline constexpr float k_inv_3 = 1.0f / 3.0f;
 
 __host__ __device__ constexpr std::size_t part_bytes(int max_m) noexcept {

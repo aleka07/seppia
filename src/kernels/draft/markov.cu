@@ -545,8 +545,7 @@ __global__ void __launch_bounds__(256, 2)
                          const int32_t* __restrict__ cand_row, uint16_t* state, uint16_t* latent,
                          float* cand_logits, uint64_t* picks, int32_t* prev_cand,
                          float* draft_logits, int logits_stride_elems, int32_t* tokens,
-                         float* confidences, float* qstats, Params* p, uint32_t* bar,
-                         float t4_over_t2, float t8_over_t2) {
+                         float* confidences, float* qstats, Params* p, uint32_t* bar) {
     __shared__ uint64_t sh_pick[8];
     __shared__ float scratch[33];
     __shared__ uint32_t sh_gen;
@@ -687,51 +686,15 @@ __global__ void __launch_bounds__(256, 2)
             qs = block_reduce_sum(qsum, scratch);
         }
         if (t == 0) {
-            const float prob = 1.0f / s_all;
-            if (t4_over_t2 > 0.0f && t8_over_t2 > 0.0f) {
-                reinterpret_cast<float*>(bar + 2)[i] = prob;
-            } else {
-                confidences[i] = prob;
-            }
+            confidences[i] = 1.0f / s_all;
             qstats[2 * i] = qm;
             qstats[2 * i + 1] = qs;
             const int best_k = static_cast<int>(unpack_argmax_index(picks[i]));
             tokens[i] = cand_idx[i * k_candidates + best_k];
-            if (i == 0 && !(t4_over_t2 > 0.0f && t8_over_t2 > 0.0f)) {
+            if (i == 0) {
                 p->draws += 1;
                 p->round_start = p->pos;
             }
-        }
-    }
-
-    if (t4_over_t2 > 0.0f && t8_over_t2 > 0.0f) {
-        grid_barrier(bar, gridDim.x, gen);
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            const float* probs = reinterpret_cast<const float*>(bar + 2);
-            float prod = 1.0f;
-            float e2 = 1.0f;
-            float e4 = 1.0f;
-            float e8 = 1.0f;
-#pragma unroll
-            for (int i = 0; i < k_gamma; ++i) {
-                prod *= probs[i];
-                if (i < 1) e2 += prod;
-                if (i < 3) e4 += prod;
-                e8 += prod;
-            }
-            const float tps2 = e2;
-            const float tps4 = e4 / t4_over_t2;
-            const float tps8 = e8 / t8_over_t2;
-            int lead = 0;
-            if (tps8 >= tps4 && tps8 >= tps2) {
-                lead = k_gamma;
-            } else if (tps4 >= tps2) {
-                lead = 2;
-            }
-#pragma unroll
-            for (int i = 0; i < k_gamma; ++i) confidences[i] = i < lead ? 1.0f : 0.0f;
-            p->draws += 1;
-            p->round_start = p->pos;
         }
     }
 }
@@ -833,8 +796,7 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    uint16_t* latent_bf16, float* cand_logits, uint64_t* picks, int32_t* prev_cand,
                    float* draft_logits, int logits_stride_elems, int32_t* tokens,
                    float* confidences, float* qstats, Params* p, uint32_t* barrier_ws,
-                   int grid_ctas, float t4_over_t2, float t8_over_t2, Stream stream,
-                   bool enable_pdl) {
+                   int grid_ctas, Stream stream, bool enable_pdl) {
     SEPPIA_CHECK(grid_ctas >= 32 && grid_ctas <= 128 && (grid_ctas % 32) == 0,
                  "draft::markov_decode: grid_ctas must be a multiple of 32 in [32, 128]");
     SEPPIA_CHECK(logits_stride_elems >= k_candidates && (logits_stride_elems % 4) == 0,
@@ -859,13 +821,13 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w,
                    fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16, latent_bf16,
                    cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
-                   confidences, qstats, p, barrier_ws, t4_over_t2, t8_over_t2);
+                   confidences, qstats, p, barrier_ws);
     } else {
         launch_pdl(markov_decode_kernel<false>, grid, block, stream, enable_pdl, rnn_w_bf16,
                    rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w,
                    fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16, latent_bf16,
                    cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
-                   confidences, qstats, p, barrier_ws, t4_over_t2, t8_over_t2);
+                   confidences, qstats, p, barrier_ws);
     }
 }
 

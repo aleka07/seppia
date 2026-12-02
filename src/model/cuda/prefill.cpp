@@ -128,15 +128,15 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
     auto try_fp8_dense = [&](const weights::Dense& w, const uint16_t* x_bf16, int x_slots,
                              uint16_t* y_bf16, int ldy, int m, const DensePart* parts, int nparts,
                              bool multi_wproj_scale) -> bool {
-        constexpr std::size_t k_align = 256;
+        constexpr std::size_t k_align_bytes = 256;
         const bool unpack_w = (w.format == weights::DenseFormat::int8);
         const std::size_t w_bytes =
-            unpack_w ? math::align_up(static_cast<std::size_t>(w.rows) * w.cols, k_align)
+            unpack_w ? math::align_up(static_cast<std::size_t>(w.rows) * w.cols, k_align_bytes)
                      : std::size_t{0};
         const std::size_t x_bytes =
-            math::align_up(static_cast<std::size_t>(x_slots) * m * w.cols, k_align);
+            math::align_up(static_cast<std::size_t>(x_slots) * m * w.cols, k_align_bytes);
         const std::size_t s_bytes =
-            math::align_up(static_cast<std::size_t>(x_slots) * m * sizeof(float), k_align);
+            math::align_up(static_cast<std::size_t>(x_slots) * m * sizeof(float), k_align_bytes);
         if (w_bytes + x_bytes + s_bytes > wscratch_bytes) return false;
 
         auto* scratch = reinterpret_cast<std::byte*>(pf.wscratch);
@@ -175,16 +175,16 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
     auto try_int8_dense = [&](const weights::Dense& w, const uint16_t* x_bf16, int x_slots,
                               uint16_t* y_bf16, int ldy, int m, const DensePart* parts,
                               int nparts) -> bool {
-        constexpr std::size_t k_align = 256;
+        constexpr std::size_t k_align_bytes = 256;
         if (pf.blas_ws == nullptr || pf.blas_ws_bytes < (std::size_t{1} << 20)) return false;
         const int w_pad_rows = math::align_up(w.rows, 16);
         const int m_pad = math::align_up(m, 16);
         const std::size_t w_bytes =
-            math::align_up(static_cast<std::size_t>(w_pad_rows) * w.cols, k_align);
+            math::align_up(static_cast<std::size_t>(w_pad_rows) * w.cols, k_align_bytes);
         const std::size_t x_bytes =
-            math::align_up(static_cast<std::size_t>(x_slots) * m_pad * w.cols, k_align);
+            math::align_up(static_cast<std::size_t>(x_slots) * m_pad * w.cols, k_align_bytes);
         const std::size_t s_bytes =
-            math::align_up(static_cast<std::size_t>(x_slots) * m_pad * sizeof(float), k_align);
+            math::align_up(static_cast<std::size_t>(x_slots) * m_pad * sizeof(float), k_align_bytes);
         if (w_bytes + x_bytes + s_bytes > wscratch_bytes) return false;
 
         auto* scratch = reinterpret_cast<std::byte*>(pf.wscratch);

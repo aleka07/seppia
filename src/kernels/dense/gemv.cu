@@ -226,6 +226,38 @@ __device__ __forceinline__ void mma_step_dep(float (&c)[4], const uint4& av, con
     }
 }
 
+template <weights::DenseFormat Fmt, int Epc>
+__device__ __forceinline__ void unpack_vec_weights(uint4 wv, float (&wf)[Epc]) {
+    if constexpr (Fmt == weights::DenseFormat::fp8) {
+        fp8x::unpack_e4m3x16(wv, wf);
+    } else if constexpr (Fmt == weights::DenseFormat::int8) {
+        unpack_i8_sm_x16(wv, wf);
+    } else {
+        unpack_bf16x8(wv, wf);
+    }
+}
+
+template <int Epc>
+__device__ __forceinline__ float dot_vec_weights(const float (&wf)[Epc], const __nv_bfloat16* xm,
+                                                 float acc) {
+    if constexpr (Epc == 16) {
+        float xf_lo[8], xf_hi[8];
+        unpack_bf16x8(load_x_u4(xm), xf_lo);
+        unpack_bf16x8(load_x_u4(xm + 8), xf_hi);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc = fmaf(wf[j], xf_lo[j], acc);
+            acc = fmaf(wf[8 + j], xf_hi[j], acc);
+        }
+    } else {
+        float xf[8];
+        unpack_bf16x8(load_x_u4(xm), xf);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc = fmaf(wf[j], xf[j], acc);
+    }
+    return acc;
+}
+
 template <weights::DenseFormat Fmt, int K, int M, int Lanes, int Block, class Epi, bool Gather,
           l2::Evict Evict>
 __global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restrict__ w,
@@ -263,31 +295,10 @@ __global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restri
     for (int i = 0; i < k_ch; ++i) {
         const int col = (i * Lanes + gl) * k_epc;
         float wf[k_epc];
-        if constexpr (Fmt == weights::DenseFormat::fp8) {
-            fp8x::unpack_e4m3x16(wv[i], wf);
-        } else if constexpr (Fmt == weights::DenseFormat::int8) {
-            unpack_i8_sm_x16(wv[i], wf);
-        } else {
-            unpack_bf16x8(wv[i], wf);
-        }
+        unpack_vec_weights<Fmt, k_epc>(wv[i], wf);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const __nv_bfloat16* xm = x + static_cast<std::size_t>(m) * K + col;
-            if constexpr (k_epc == 16) {
-                float xf_lo[8], xf_hi[8];
-                unpack_bf16x8(load_x_u4(xm), xf_lo);
-                unpack_bf16x8(load_x_u4(xm + 8), xf_hi);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    acc[m] = fmaf(wf[j], xf_lo[j], acc[m]);
-                    acc[m] = fmaf(wf[8 + j], xf_hi[j], acc[m]);
-                }
-            } else {
-                float xf[8];
-                unpack_bf16x8(load_x_u4(xm), xf);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) acc[m] = fmaf(wf[j], xf[j], acc[m]);
-            }
+            acc[m] = dot_vec_weights<k_epc>(wf, x + static_cast<std::size_t>(m) * K + col, acc[m]);
         }
     }
 
@@ -507,30 +518,9 @@ gemv_wo_m1_splitk_kernel(const uint8_t* __restrict__ w, const float* __restrict_
 #pragma unroll
     for (int i = 0; i < k_ch; ++i) {
         float wf[k_epc];
-        if constexpr (Fmt == weights::DenseFormat::fp8) {
-            fp8x::unpack_e4m3x16(wv[i], wf);
-        } else if constexpr (Fmt == weights::DenseFormat::int8) {
-            unpack_i8_sm_x16(wv[i], wf);
-        } else {
-            unpack_bf16x8(wv[i], wf);
-        }
+        unpack_vec_weights<Fmt, k_epc>(wv[i], wf);
         const int col = ((sk * k_ch + i) * 32 + lane) * k_epc;
-        const __nv_bfloat16* xm = xbase + col;
-        if constexpr (k_epc == 16) {
-            float xf_lo[8], xf_hi[8];
-            unpack_bf16x8(load_x_u4(xm), xf_lo);
-            unpack_bf16x8(load_x_u4(xm + 8), xf_hi);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                acc = fmaf(wf[j], xf_lo[j], acc);
-                acc = fmaf(wf[8 + j], xf_hi[j], acc);
-            }
-        } else {
-            float xf[8];
-            unpack_bf16x8(load_x_u4(xm), xf);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) acc = fmaf(wf[j], xf[j], acc);
-        }
+        acc = dot_vec_weights<k_epc>(wf, xbase + col, acc);
     }
 
     const float part = warp_reduce_sum(acc);
@@ -756,36 +746,31 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
             constexpr l2::Evict k_evict = decltype(evict_tag)::value;
             constexpr bool k_is_wo = !Gather && !E::k_scatter && (K == 3072);
             if constexpr (k_is_wo) {
+                auto with_fmt = [&](auto&& fn) {
+                    if (w.format == weights::DenseFormat::fp8) {
+                        fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8>{});
+                    } else if (w.format == weights::DenseFormat::int8) {
+                        fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int8>{});
+                    } else {
+                        fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
+                    }
+                };
                 if constexpr (MM == 1) {
                     if (is_wave_balanced(rows, 6, facts)) {
                         const dim3 grid(static_cast<unsigned>(rows / 6));
-                        if (w.format == weights::DenseFormat::fp8) {
-                            launch_dense(gemv_wo_m1_splitk_kernel<weights::DenseFormat::fp8, K, 6, 2, E, k_evict>,
+                        with_fmt([&](auto ft) {
+                            launch_dense(gemv_wo_m1_splitk_kernel<decltype(ft)::value, K, 6, 2, E, k_evict>,
                                          grid, 6 * 2 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
-                        } else if (w.format == weights::DenseFormat::int8) {
-                            launch_dense(gemv_wo_m1_splitk_kernel<weights::DenseFormat::int8, K, 6, 2, E, k_evict>,
-                                         grid, 6 * 2 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
-                        } else {
-                            launch_dense(gemv_wo_m1_splitk_kernel<weights::DenseFormat::bf16, K, 6, 2, E, k_evict>,
-                                         grid, 6 * 2 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
-                        }
+                        });
                         return;
                     }
-                } else {
-                    if (is_wave_balanced(rows, 9, facts)) {
-                        const dim3 grid(static_cast<unsigned>(rows / 9));
-                        if (w.format == weights::DenseFormat::fp8) {
-                            launch_dense(gemv_wo_mma9_kernel<weights::DenseFormat::fp8, K, MM, 8, 3, E, k_evict>,
-                                         grid, 8 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
-                        } else if (w.format == weights::DenseFormat::int8) {
-                            launch_dense(gemv_wo_mma9_kernel<weights::DenseFormat::int8, K, MM, 8, 3, E, k_evict>,
-                                         grid, 8 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
-                        } else {
-                            launch_dense(gemv_wo_mma9_kernel<weights::DenseFormat::bf16, K, MM, 8, 3, E, k_evict>,
-                                         grid, 8 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
-                        }
-                        return;
-                    }
+                } else if (is_wave_balanced(rows, 9, facts)) {
+                    const dim3 grid(static_cast<unsigned>(rows / 9));
+                    with_fmt([&](auto ft) {
+                        launch_dense(gemv_wo_mma9_kernel<decltype(ft)::value, K, MM, 8, 3, E, k_evict>,
+                                     grid, 8 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
+                    });
+                    return;
                 }
             }
 

@@ -154,4 +154,24 @@ void store_tap(const float* x, int tokens, void* out_bf16, int64_t out_stride, S
 
 void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream stream);
 
+void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, float* out_scales,
+                      Stream stream);
+
+void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,
+                       int8_t* out_i8, float* out_scales, Stream stream);
+
+void scale_bf16_rows_cols(void* y_bf16, int ldy, const float* row_scales, const float* col_scales,
+                          int rows, int cols, Stream stream);
+
+void scale_wproj_bf16(void* proj_bf16, int ldy, const float* row_scales, int row_stride,
+                      const float* col_scales, int rows, int cols, Stream stream);
+
+void scale_i32_to_bf16(const int32_t* src_i32, int src_ld, void* dst_bf16, int dst_ld,
+                       const float* row_scales, const float* col_scales, int rows, int cols,
+                       Stream stream);
+
+void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream);
+
+void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream);
+
 }  // namespace seppia::kernels::dense

@@ -124,6 +124,26 @@ __device__ __forceinline__ float sumsq4_fma(float4 v) {
     return fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, v.x * v.x)));
 }
 
+template <int M>
+__device__ __forceinline__ float dot_gall_reduce8(const uint4& u,
+                                                  const float (&gall)[M][k_gate_rank], int sub) {
+    float w[8];
+    unpack_bf16x8(u, w);
+    float d[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float4 g0 = *reinterpret_cast<const float4*>(&gall[m][sub * 8]);
+        const float4 g1 = *reinterpret_cast<const float4*>(&gall[m][sub * 8 + 4]);
+        d[m] = fmaf(w[0], g0.x,
+                    fmaf(w[1], g0.y,
+                         fmaf(w[2], g0.z,
+                              fmaf(w[3], g0.w,
+                                   fmaf(w[4], g1.x,
+                                        fmaf(w[5], g1.y, fmaf(w[6], g1.z, w[7] * g1.w)))))));
+    }
+    return reduce_scatter_8<M>(d);
+}
+
 template <int B, int M>
 __global__ void __launch_bounds__(k_l2_nt)
 gates_l2_fused_kernel(GateKernelArgs a, uint32_t* __restrict__ counters) {
@@ -241,37 +261,8 @@ gates_l2_fused_kernel(GateKernelArgs a, uint32_t* __restrict__ counters) {
         const uint4 uf = it == 0 ? uf0 : l2::ld_stream<l2::Evict::none>(a.w_forget + woff, 0);
         const uint4 ug = it == 0 ? ug0 : l2::ld_stream<l2::Evict::none>(a.w_gain + woff, 0);
 
-        float wf[8];
-        unpack_bf16x8(uf, wf);
-        float df[M];
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const float4 g0 = *reinterpret_cast<const float4*>(&gall[m][sub * 8]);
-            const float4 g1 = *reinterpret_cast<const float4*>(&gall[m][sub * 8 + 4]);
-            df[m] = fmaf(wf[0], g0.x,
-                         fmaf(wf[1], g0.y,
-                              fmaf(wf[2], g0.z,
-                                   fmaf(wf[3], g0.w,
-                                        fmaf(wf[4], g1.x,
-                                             fmaf(wf[5], g1.y, fmaf(wf[6], g1.z, wf[7] * g1.w)))))));
-        }
-        const float my_df = reduce_scatter_8<M>(df);
-
-        float wg[8];
-        unpack_bf16x8(ug, wg);
-        float dg[M];
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const float4 g0 = *reinterpret_cast<const float4*>(&gall[m][sub * 8]);
-            const float4 g1 = *reinterpret_cast<const float4*>(&gall[m][sub * 8 + 4]);
-            dg[m] = fmaf(wg[0], g0.x,
-                         fmaf(wg[1], g0.y,
-                              fmaf(wg[2], g0.z,
-                                   fmaf(wg[3], g0.w,
-                                        fmaf(wg[4], g1.x,
-                                             fmaf(wg[5], g1.y, fmaf(wg[6], g1.z, wg[7] * g1.w)))))));
-        }
-        const float my_dg = reduce_scatter_8<M>(dg);
+        const float my_df = dot_gall_reduce8<M>(uf, gall, sub);
+        const float my_dg = dot_gall_reduce8<M>(ug, gall, sub);
 
         if (sub < M) {
             const float hv = hg[static_cast<std::size_t>(sub) * k_h + c];

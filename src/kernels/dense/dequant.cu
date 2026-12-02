@@ -1,6 +1,5 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
-#include "kernels/blas/blas.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/dense/dense.h"
@@ -105,7 +104,6 @@ __global__ void __launch_bounds__(256) dequant_tile_rows_kernel(weights::Dense w
     out_u4[i] = make_uint4(bf[0], bf[1], bf[2], bf[3]);
 }
 
-
 // Unswizzles [m0|s2, m3|s0, m1|s3, m2|s1] sign-magnitude words to two's-complement int8x4; nz prevents -0 byte carry.
 __device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
     const uint32_t mags = __byte_perm(word, 0u, 0x1320u) & 0x7F7F7F7Fu;
@@ -125,26 +123,25 @@ __device__ __forceinline__ uint32_t i8x4_to_e4m3x4(uint32_t packed) {
 }
 
 template <bool ToFp8>
-__global__ void __launch_bounds__(256)
-unpack_int8_linear_kernel(const uint4* __restrict__ q, int64_t valid16, int64_t total16,
-                          uint4* __restrict__ out) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
-    if (i >= total16) return;
-    if (i >= valid16) {
-        out[i] = make_uint4(0u, 0u, 0u, 0u);
-        return;
-    }
-    const uint4 u = __ldg(q + i);
+__device__ __forceinline__ uint4 unpack_int8_u4(uint4 u) {
     const uint32_t x0 = i8_sm_word_to_i8x4(u.x);
     const uint32_t x1 = i8_sm_word_to_i8x4(u.y);
     const uint32_t x2 = i8_sm_word_to_i8x4(u.z);
     const uint32_t x3 = i8_sm_word_to_i8x4(u.w);
     if constexpr (ToFp8) {
-        out[i] = make_uint4(i8x4_to_e4m3x4(x0), i8x4_to_e4m3x4(x1), i8x4_to_e4m3x4(x2),
-                            i8x4_to_e4m3x4(x3));
-    } else {
-        out[i] = make_uint4(x0, x1, x2, x3);
+        return make_uint4(i8x4_to_e4m3x4(x0), i8x4_to_e4m3x4(x1), i8x4_to_e4m3x4(x2),
+                          i8x4_to_e4m3x4(x3));
     }
+    return make_uint4(x0, x1, x2, x3);
+}
+
+template <bool ToFp8>
+__global__ void __launch_bounds__(256)
+unpack_int8_linear_kernel(const uint4* __restrict__ q, int64_t valid16, int64_t total16,
+                          uint4* __restrict__ out) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= total16) return;
+    out[i] = i < valid16 ? unpack_int8_u4<ToFp8>(__ldg(q + i)) : make_uint4(0u, 0u, 0u, 0u);
 }
 
 template <bool ToFp8>
@@ -160,17 +157,7 @@ unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict
         return;
     }
     const int64_t phys_row = static_cast<int64_t>(__ldg(row_map + row));
-    const uint4 u = __ldg(q + phys_row * cols16 + c);
-    const uint32_t x0 = i8_sm_word_to_i8x4(u.x);
-    const uint32_t x1 = i8_sm_word_to_i8x4(u.y);
-    const uint32_t x2 = i8_sm_word_to_i8x4(u.z);
-    const uint32_t x3 = i8_sm_word_to_i8x4(u.w);
-    if constexpr (ToFp8) {
-        *dst = make_uint4(i8x4_to_e4m3x4(x0), i8x4_to_e4m3x4(x1), i8x4_to_e4m3x4(x2),
-                          i8x4_to_e4m3x4(x3));
-    } else {
-        *dst = make_uint4(x0, x1, x2, x3);
-    }
+    *dst = unpack_int8_u4<ToFp8>(__ldg(q + phys_row * cols16 + c));
 }
 
 }  // namespace
@@ -247,7 +234,6 @@ void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, 
         out_scales);
     CUDA_CHECK(cudaGetLastError());
 }
-
 
 void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream) {
     SEPPIA_CHECK(w.format == weights::DenseFormat::int8 && w.rows >= 0 && pad_rows >= w.rows &&

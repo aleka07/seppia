@@ -1,6 +1,5 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
-#include "kernels/blas/blas.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/dense/dense.h"
@@ -281,6 +280,10 @@ __global__ void __launch_bounds__(256) head_logits_kernel(const uint16_t* __rest
     if (lane == 0) out[row] = tanhf(round_bf16(acc) * (1.0f / 30.0f)) * 30.0f;
 }
 
+constexpr int k_wproj_k_col = 6552;
+constexpr int k_wproj_v_col = 7576;
+constexpr int k_wproj_k_dyn_col = 8600;
+constexpr int k_wproj_v_dyn_col = 8632;
 
 __device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, float d, float inv_s) {
     auto cvt = [&](float v) -> uint32_t {
@@ -347,42 +350,30 @@ quantize_act_8bit_kernel(const uint16_t* __restrict__ x, int slots, int slot_row
     }
 }
 
+template <bool Wproj>
 __global__ void __launch_bounds__(256)
-scale_bf16_rows_cols_kernel(uint16_t* __restrict__ y, int ldy, const float* __restrict__ row_scales,
-                            const float* __restrict__ col_scales, int cols8) {
+scale_bf16_kernel(uint16_t* __restrict__ y, int ldy, const float* __restrict__ row_scales,
+                  int row_stride, const float* __restrict__ col_scales, int cols8) {
     const int c8 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (c8 >= cols8) return;
     const int r = static_cast<int>(blockIdx.y);
-    const float rs = __ldg(row_scales + r);
-    const auto* cs4 = reinterpret_cast<const float4*>(col_scales);
-    const float4 cs0 = __ldg(cs4 + 2 * c8);
-    const float4 cs1 = __ldg(cs4 + 2 * c8 + 1);
-    uint4* p = reinterpret_cast<uint4*>(y + static_cast<std::size_t>(r) * ldy) + c8;
-    const uint4 v = *p;
-    float f[8];
-    unpack_bf16x8(v, f);
-    *p = make_uint4(pack_bf16x2(f[0] * (rs * cs0.x), f[1] * (rs * cs0.y)),
-                    pack_bf16x2(f[2] * (rs * cs0.z), f[3] * (rs * cs0.w)),
-                    pack_bf16x2(f[4] * (rs * cs1.x), f[5] * (rs * cs1.y)),
-                    pack_bf16x2(f[6] * (rs * cs1.z), f[7] * (rs * cs1.w)));
-}
-
-__global__ void __launch_bounds__(256)
-scale_wproj_bf16_kernel(uint16_t* __restrict__ y, int ldy, const float* __restrict__ row_scales,
-                        int row_stride, const float* __restrict__ col_scales, int cols8) {
-    const int c8 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (c8 >= cols8) return;
-    const int r = static_cast<int>(blockIdx.y);
-    const int col = c8 << 3;
-    const int slot = col < 6552 ? 0 : (col < 7576 ? 1 : (col < 8600 ? 2 : (col < 8632 ? 1 : 2)));
+    int slot = 0;
+    if constexpr (Wproj) {
+        const int col = c8 << 3;
+        slot = col < k_wproj_k_col
+                   ? 0
+                   : (col < k_wproj_v_col ? 1
+                                          : (col < k_wproj_k_dyn_col
+                                                 ? 2
+                                                 : (col < k_wproj_v_dyn_col ? 1 : 2)));
+    }
     const float rs = __ldg(row_scales + static_cast<std::size_t>(slot) * row_stride + r);
     const auto* cs4 = reinterpret_cast<const float4*>(col_scales);
     const float4 cs0 = __ldg(cs4 + 2 * c8);
     const float4 cs1 = __ldg(cs4 + 2 * c8 + 1);
     uint4* p = reinterpret_cast<uint4*>(y + static_cast<std::size_t>(r) * ldy) + c8;
-    const uint4 v = *p;
     float f[8];
-    unpack_bf16x8(v, f);
+    unpack_bf16x8(*p, f);
     *p = make_uint4(pack_bf16x2(f[0] * (rs * cs0.x), f[1] * (rs * cs0.y)),
                     pack_bf16x2(f[2] * (rs * cs0.z), f[3] * (rs * cs0.w)),
                     pack_bf16x2(f[4] * (rs * cs1.x), f[5] * (rs * cs1.y)),
@@ -558,7 +549,6 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
     CUDA_CHECK(cudaGetLastError());
 }
 
-
 void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                       Stream stream) {
     SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 16 == 0),
@@ -593,8 +583,8 @@ void scale_bf16_rows_cols(void* y_bf16, int ldy, const float* row_scales, const 
     SEPPIA_CHECK(y_bf16 && row_scales && col_scales, "dense::scale_bf16_rows_cols: null pointer");
     const int cols8 = cols >> 3;
     const dim3 grid(static_cast<unsigned>((cols8 + 255) / 256), static_cast<unsigned>(rows));
-    scale_bf16_rows_cols_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<uint16_t*>(y_bf16), ldy, row_scales, col_scales, cols8);
+    scale_bf16_kernel<false><<<grid, 256, 0, stream>>>(
+        static_cast<uint16_t*>(y_bf16), ldy, row_scales, 0, col_scales, cols8);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -607,7 +597,7 @@ void scale_wproj_bf16(void* proj_bf16, int ldy, const float* row_scales, int row
     SEPPIA_CHECK(proj_bf16 && row_scales && col_scales, "dense::scale_wproj_bf16: null pointer");
     const int cols8 = cols >> 3;
     const dim3 grid(static_cast<unsigned>((cols8 + 255) / 256), static_cast<unsigned>(rows));
-    scale_wproj_bf16_kernel<<<grid, 256, 0, stream>>>(
+    scale_bf16_kernel<true><<<grid, 256, 0, stream>>>(
         static_cast<uint16_t*>(proj_bf16), ldy, row_scales, row_stride, col_scales, cols8);
     CUDA_CHECK(cudaGetLastError());
 }

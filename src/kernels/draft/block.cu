@@ -348,7 +348,6 @@ __global__ void fill_f32_kernel(float* dst, std::size_t elems, float value) {
     }
 }
 
-
 __global__ void scatter_tok_rows_kernel(const int32_t* __restrict__ ids, int row0, int count,
                                         int32_t* __restrict__ tok_to_row) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -828,7 +827,6 @@ void bf16_gemm(const uint16_t* a_bf16, int rows, const uint16_t* w_bf16, int out
     blas::bf16_gemm(a_bf16, in_cols, w_bf16, in_cols, c_bf16, out_cols, false, rows, out_cols,
                     in_cols, blas_workspace, blas_workspace_bytes, stream);
 }
-
 
 void scatter_tok_rows(const int32_t* ids, int row0, int count, int32_t* tok_to_row, Stream stream) {
     if (count <= 0) return;

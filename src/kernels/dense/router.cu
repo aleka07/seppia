@@ -88,6 +88,29 @@ __device__ __forceinline__ void warp_select_top8(int m, const float* __restrict_
 
 
 template <int Cl>
+__device__ __forceinline__ bool arrive_last_cta(uint32_t* counters, uint32_t& s_last) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t ticket;
+        // Release scope flushes ws_logits stores before signaling last-CTA arrival.
+        asm volatile("atom.add.release.gpu.global.u32 %0, [%1], 1;"
+                     : "=r"(ticket)
+                     : "l"(counters)
+                     : "memory");
+        s_last = (ticket == static_cast<uint32_t>(Cl - 1)) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!s_last) return false;
+    if (threadIdx.x == 0) {
+        // Acquire-release fence orders subsequent __ldcg reads after all CTA arrivals.
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        counters[0] = 0u;
+    }
+    __syncthreads();
+    return true;
+}
+
+template <int Cl>
 __global__ void __launch_bounds__(32 * k_experts / Cl)
 router_m1_warp_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
                       const float* __restrict__ bias, int* __restrict__ idx, float* __restrict__ wts,
@@ -124,26 +147,7 @@ router_m1_warp_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* 
     }
     acc = group_reduce_sum<32>(acc);
     if (lane == 0) __stcg(ws_logits + row, acc);
-    __syncthreads();
-
-    if (t == 0) {
-        uint32_t ticket;
-        // Release scope flushes ws_logits stores before signaling last-CTA arrival.
-        asm volatile("atom.add.release.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(counters)
-                     : "memory");
-        s_last = (ticket == static_cast<uint32_t>(Cl - 1)) ? 1u : 0u;
-    }
-    __syncthreads();
-    if (!s_last) return;
-
-    if (t == 0) {
-        // Acquire-release fence orders subsequent __ldcg reads after all CTA arrivals.
-        asm volatile("fence.acq_rel.gpu;" ::: "memory");
-        counters[0] = 0u;
-    }
-    __syncthreads();
+    if (!arrive_last_cta<Cl>(counters, s_last)) return;
     pdl_launch_dependents();
 
     if (warp == 0) warp_select_top8<true>(0, ws_logits, bias, idx, wts);
@@ -220,26 +224,7 @@ router_fast_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __r
         const int m = t % M;
         __stcg(ws_logits + m * k_experts + e0 + r, s);
     }
-    __syncthreads();
-
-    if (t == 0) {
-        uint32_t ticket;
-        // Release scope flushes ws_logits stores before signaling last-CTA arrival.
-        asm volatile("atom.add.release.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(counters)
-                     : "memory");
-        s_last = (ticket == static_cast<uint32_t>(Cl - 1)) ? 1u : 0u;
-    }
-    __syncthreads();
-    if (!s_last) return;
-
-    if (t == 0) {
-        // Acquire-release fence orders subsequent __ldcg reads after all CTA arrivals.
-        asm volatile("fence.acq_rel.gpu;" ::: "memory");
-        counters[0] = 0u;
-    }
-    __syncthreads();
+    if (!arrive_last_cta<Cl>(counters, s_last)) return;
     pdl_launch_dependents();
 
     if (warp < M) {
