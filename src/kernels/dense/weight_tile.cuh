@@ -46,6 +46,44 @@ __device__ __forceinline__ float dot_bf16x2_bf16x2(const uint32_t (&w_bf16x2)[4]
     return acc;
 }
 
+// Bit-places E4M3 into BF16 (val * 2^-120, subnormals preserved); FMA by 2^120 (+ -0.0) is exact.
+__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_perm(uint32_t word, uint32_t perm) {
+    const uint32_t w = __byte_perm(word, 0u, perm);
+    const uint32_t b = ((w << 4) & 0x07F007F0u) | ((w << 8) & 0x80008000u);
+    uint32_t r;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(b), "r"(0x7B807B80u), "r"(0x80008000u));
+    return r;
+}
+
+__device__ __forceinline__ uint32_t e4m3_lo_to_bf16x2(uint32_t word) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+    return fp8x::e4m3x2_to_bf16x2(word & 0xFFFFu);
+#else
+    return e4m3x2_to_bf16x2_perm(word, 0x4140u);
+#endif
+}
+
+__device__ __forceinline__ uint32_t e4m3_hi_to_bf16x2(uint32_t word) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+    return fp8x::e4m3x2_to_bf16x2(word >> 16);
+#else
+    return e4m3x2_to_bf16x2_perm(word, 0x4342u);
+#endif
+}
+
+__device__ __forceinline__ void unpack_e4m3_x16_fast(const uint4& v, float (&out)[16]) {
+    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t lo = e4m3_lo_to_bf16x2(words[i]);
+        const uint32_t hi = e4m3_hi_to_bf16x2(words[i]);
+        out[4 * i + 0] = bf16_lo_to_f32(lo);
+        out[4 * i + 1] = bf16_hi_to_f32(lo);
+        out[4 * i + 2] = bf16_lo_to_f32(hi);
+        out[4 * i + 3] = bf16_hi_to_f32(hi);
+    }
+}
+
 }  // namespace detail
 
 template <weights::DenseFormat Fmt>
@@ -128,10 +166,10 @@ struct WeightTile<weights::DenseFormat::fp8> {
                                                    uint32_t (&out_bf16x2)[4]) {
         const uint32_t w0 = sub_k == 0 ? st.raw.x : st.raw.z;
         const uint32_t w1 = sub_k == 0 ? st.raw.y : st.raw.w;
-        out_bf16x2[0] = fp8x::e4m3x2_to_bf16x2(w0 & 0xFFFFu);
-        out_bf16x2[1] = fp8x::e4m3x2_to_bf16x2(w0 >> 16);
-        out_bf16x2[2] = fp8x::e4m3x2_to_bf16x2(w1 & 0xFFFFu);
-        out_bf16x2[3] = fp8x::e4m3x2_to_bf16x2(w1 >> 16);
+        out_bf16x2[0] = detail::e4m3_lo_to_bf16x2(w0);
+        out_bf16x2[1] = detail::e4m3_hi_to_bf16x2(w0);
+        out_bf16x2[2] = detail::e4m3_lo_to_bf16x2(w1);
+        out_bf16x2[3] = detail::e4m3_hi_to_bf16x2(w1);
     }
 
     __device__ __forceinline__ static float dot8(const BlockState& st, int sub_k,
