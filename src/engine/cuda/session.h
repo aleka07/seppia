@@ -1,15 +1,21 @@
 #pragma once
 
 #include "model/cuda/runtime.h"
+#include "engine/host/options.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 #include "seppia/tier.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
 
 namespace seppia {
+
+model::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                         bool allow_pruned_unembed, bool enable_spec);
+int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller);
 
 class Session {
   public:

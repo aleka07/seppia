@@ -111,16 +111,6 @@ std::filesystem::path resolve_weights_file(const Settings& settings,
         model_path.string());
 }
 
-uint16_t f32_to_bf16(float x) noexcept {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &x, sizeof(bits));
-    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
-        return static_cast<uint16_t>((bits >> 16) | 0x0040u);
-    }
-    const uint32_t round_bias = 0x7FFFu + ((bits >> 16) & 1u);
-    return static_cast<uint16_t>((bits + round_bias) >> 16);
-}
-
 bool shape_matches(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& info,
                    const std::vector<int64_t>& expected_row_major) {
     if (info.shape.size() != expected_row_major.size()) return false;
@@ -278,25 +268,26 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         return t;
     };
 
+    auto shape_elems = [](const std::vector<int64_t>& shape) noexcept {
+        std::size_t n = 1;
+        for (int64_t d : shape) n *= static_cast<std::size_t>(d);
+        return n;
+    };
+
     const auto persist_bf16 =
         [&](std::initializer_list<std::pair<std::string, std::vector<int64_t>>> parts) {
             std::size_t total_elems = 0;
             for (const auto& [name, shape] : parts) {
                 (void)require_checked(name, shape);
-                std::size_t elems = 1;
-                for (int64_t d : shape) elems *= static_cast<std::size_t>(d);
-                total_elems += elems;
+                total_elems += shape_elems(shape);
             }
             auto* dst = static_cast<uint16_t*>(heap_.alloc(total_elems * sizeof(uint16_t)));
             std::vector<cuda::UploadSlice> slices;
             std::vector<std::vector<uint16_t>> converted;
             std::size_t elem_off = 0;
             for (const auto& [name, shape] : parts) {
-                const checkpoint::TensorInfo& t = bundle.require(name);
-                stage_bf16_upload(bundle, t, dst + elem_off, slices, converted);
-                std::size_t elems = 1;
-                for (int64_t d : shape) elems *= static_cast<std::size_t>(d);
-                elem_off += elems;
+                stage_bf16_upload(bundle, bundle.require(name), dst + elem_off, slices, converted);
+                elem_off += shape_elems(shape);
             }
             uploader.upload(slices, stream);
             return dst;
@@ -818,23 +809,25 @@ void Dspark::fold_shortlist_rows(int dst_row, int count, Stream stream) {
     }
 }
 
+std::byte* Dspark::acquire_note_stage() {
+    if (note_inflight_) {
+        note_done_.sync();
+        note_inflight_ = false;
+    }
+    return note_stage_pinned_.has_value() ? note_stage_pinned_->data() : note_stage_fallback_.data();
+}
+
 void Dspark::upload_w1_and_map(std::span<const int32_t> ids, int row, int new_total_rows,
                                Stream stream) {
     if (ids.empty()) return;
-    std::byte* stage_base = note_stage_pinned_.has_value()
-                                ? note_stage_pinned_->data()
-                                : note_stage_fallback_.data();
-    auto* stage_ids = reinterpret_cast<int32_t*>(stage_base + k_note_ids_off);
-    auto* stage_seg = reinterpret_cast<int32_t*>(stage_base + k_note_seg_off);
-    auto* stage_w1 = reinterpret_cast<uint16_t*>(stage_base + k_note_w1_off);
     const auto* w1_all = static_cast<const uint16_t*>(w1_host_.data());
 
     std::size_t off = 0;
     while (off < ids.size()) {
-        if (note_inflight_) {
-            note_done_.sync();
-            note_inflight_ = false;
-        }
+        std::byte* stage_base = acquire_note_stage();
+        auto* stage_ids = reinterpret_cast<int32_t*>(stage_base + k_note_ids_off);
+        auto* stage_seg = reinterpret_cast<int32_t*>(stage_base + k_note_seg_off);
+        auto* stage_w1 = reinterpret_cast<uint16_t*>(stage_base + k_note_w1_off);
         const std::size_t take = std::min<std::size_t>(k_note_stage_tokens, ids.size() - off);
         for (std::size_t i = 0; i < take; ++i) {
             const int32_t tok = ids[off + i];
@@ -874,14 +867,7 @@ void Dspark::set_context_rows(int rows, Stream stream) {
     short_extra_.resize(static_cast<std::size_t>(rows));
     short_extra_count_ = rows;
 
-    if (note_inflight_) {
-        note_done_.sync();
-        note_inflight_ = false;
-    }
-    std::byte* stage_base = note_stage_pinned_.has_value()
-                                ? note_stage_pinned_->data()
-                                : note_stage_fallback_.data();
-    auto* stage_seg = reinterpret_cast<int32_t*>(stage_base + k_note_seg_off);
+    auto* stage_seg = reinterpret_cast<int32_t*>(acquire_note_stage() + k_note_seg_off);
     stage_seg[0] = 0;
     stage_seg[1] = short_k_ + rows;
     stage_seg[2] = 0;
@@ -933,13 +919,17 @@ std::size_t Dspark::checkpoint_total_bytes() const noexcept {
     return k_checkpoint_head_bytes + 2 * std::size_t(ctx_) * k_global_slot_bytes;
 }
 
-void Dspark::run_small_commit(Stream stream) {
-    kd::commit_mix(params_, alpha_, ctx_layers_, f_norm_, commit_xin_, f_rnn_, stream, enable_pdl_);
+void Dspark::project_wkv_all(Stream stream) {
     if (use_int4_) {
         kd::gemv_int4_g64(commit_xin_, wkv_all_i4_, commit_kv_, 3, stream, enable_pdl_);
     } else {
         kdense::proj(commit_xin_, k_block, wkv_all_, seg_kv_, 3, commit_kv_, facts_, paths_, stream);
     }
+}
+
+void Dspark::run_small_commit(Stream stream) {
+    kd::commit_mix(params_, alpha_, ctx_layers_, f_norm_, commit_xin_, f_rnn_, stream, enable_pdl_);
+    project_wkv_all(stream);
     kd::commit_store(commit_kv_, params_, ctx_layers_, stream, enable_pdl_);
 }
 
@@ -1001,16 +991,24 @@ void Dspark::run_draft(int bucket, bool tree_mode, Stream stream) {
     run_layers(bucket, tree_mode, stream);
 }
 
+void Dspark::launch_draft(int pos, float temperature, Stream stream) {
+    mark_global_written(pos, pos + k_block);
+    const bool tree_mode = (temperature <= 0.0f) && tree_enabled_at(pos);
+    const int bucket = bucket_for(pos);
+    const auto& graphs = tree_mode ? draft_tree_graphs_ : draft_graphs_;
+    if (const auto it = graphs.find(bucket); it != graphs.end()) {
+        it->second.launch(stream);
+    } else {
+        run_draft(bucket, tree_mode, stream);
+    }
+}
+
 void Dspark::run_advance(int bucket, Stream stream) {
     kd::round_begin(params_, round_, alpha_, ctx_layers_, f_norm_,
                     static_cast<const uint16_t*>(shared_.embed.data), shared_.embed_norm_dev,
                     mask_embed_, layers_[0].in_norm, commit_xin_, f_rnn_, res_, xn_, picks_, stream,
                     enable_pdl_);
-    if (use_int4_) {
-        kd::gemv_int4_g64(commit_xin_, wkv_all_i4_, commit_kv_, 3, stream, enable_pdl_);
-    } else {
-        kdense::proj(commit_xin_, k_block, wkv_all_, seg_kv_, 3, commit_kv_, facts_, paths_, stream);
-    }
+    project_wkv_all(stream);
     kd::commit_store(commit_kv_, params_, ctx_layers_, stream, enable_pdl_);
     run_layers(bucket, tree_opt_in_ || bucket > k_tree_min_pos, stream);
 }
@@ -1141,15 +1139,7 @@ Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature,
     last_temperature_ = temperature;
     ensure_seed(seed, stream);
     kd::set_inputs(params_, safe_anchor, token_pos, temperature, stream);
-    mark_global_written(token_pos, token_pos + k_block);
-    const bool tree_mode = (temperature <= 0.0f) && tree_enabled_at(token_pos);
-    const int bucket = bucket_for(token_pos);
-    const auto& graphs = tree_mode ? draft_tree_graphs_ : draft_graphs_;
-    if (const auto it = graphs.find(bucket); it != graphs.end()) {
-        it->second.launch(stream);
-    } else {
-        run_draft(bucket, tree_mode, stream);
-    }
+    launch_draft(token_pos, temperature, stream);
     sync_and_merge_suffix(token_pos, std::span<const int32_t>(&safe_anchor, 1), true, stream);
     return make_proposal();
 }
@@ -1183,15 +1173,7 @@ Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
         kd::set_inputs(params_, safe_anchor, next_pos, temperature, stream);
     }
 
-    mark_global_written(next_pos, next_pos + k_block);
-    const bool tree_mode = (temperature <= 0.0f) && tree_enabled_at(next_pos);
-    const int bucket = bucket_for(next_pos);
-    const auto& graphs = tree_mode ? draft_tree_graphs_ : draft_graphs_;
-    if (const auto it = graphs.find(bucket); it != graphs.end()) {
-        it->second.launch(stream);
-    } else {
-        run_draft(bucket, tree_mode, stream);
-    }
+    launch_draft(next_pos, temperature, stream);
     sync_and_merge_suffix(first_verified_pos, verified_tokens, true, stream);
     return make_proposal();
 }
@@ -1445,18 +1427,10 @@ void Dspark::suffix_upload_bulk(int start_pos, std::span<const int32_t> tokens, 
         total > static_cast<std::size_t>(kd::k_gpu_suffix_cap)
             ? total - static_cast<std::size_t>(kd::k_gpu_suffix_cap)
             : 0;
-    std::byte* stage_base = note_stage_pinned_.has_value()
-                                ? note_stage_pinned_->data()
-                                : note_stage_fallback_.data();
-    auto* stage_ids = reinterpret_cast<int32_t*>(stage_base + k_note_ids_off);
-
     std::size_t off = skip;
     bool first = reset_meta;
     while (off < total) {
-        if (note_inflight_) {
-            note_done_.sync();
-            note_inflight_ = false;
-        }
+        auto* stage_ids = reinterpret_cast<int32_t*>(acquire_note_stage() + k_note_ids_off);
         const std::size_t take = std::min<std::size_t>(k_note_stage_tokens, total - off);
         for (std::size_t i = 0; i < take; ++i) {
             stage_ids[i] = sanitize_token_id(tokens[off + i]);

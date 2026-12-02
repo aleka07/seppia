@@ -3,7 +3,13 @@
 #include "seppia/weights.h"
 
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace seppia {
 
@@ -97,6 +103,44 @@ inline float fp8_e4m3_to_f32(uint8_t bits) noexcept {
         return std::bit_cast<float>(sign | (e << 23) | (m << 20));
     }
     return std::bit_cast<float>(sign | ((exp + (127 - 7)) << 23) | (mant << 20));
+}
+
+inline std::vector<float> decode_scalar_f32(weights::Storage storage, const std::byte* data,
+                                            std::size_t bytes, std::size_t numel,
+                                            std::string_view context, bool allow_fp8 = true) {
+    std::vector<float> out(numel);
+    switch (storage) {
+        case weights::Storage::f32:
+            if (bytes != numel * 4) throw std::runtime_error(std::string(context) + ": f32 byte mismatch");
+            if (numel > 0) std::memcpy(out.data(), data, bytes);
+            return out;
+        case weights::Storage::bf16:
+            if (bytes != numel * 2) throw std::runtime_error(std::string(context) + ": bf16 byte mismatch");
+            for (std::size_t i = 0; i < numel; ++i) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, data + i * 2, 2);
+                out[i] = bf16_to_f32(bits);
+            }
+            return out;
+        case weights::Storage::f16:
+            if (bytes != numel * 2) throw std::runtime_error(std::string(context) + ": f16 byte mismatch");
+            for (std::size_t i = 0; i < numel; ++i) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, data + i * 2, 2);
+                out[i] = f16_to_f32(bits);
+            }
+            return out;
+        case weights::Storage::fp8_e4m3:
+            if (!allow_fp8) break;
+            if (bytes != numel) throw std::runtime_error(std::string(context) + ": fp8 byte mismatch");
+            for (std::size_t i = 0; i < numel; ++i) {
+                out[i] = fp8_e4m3_to_f32(static_cast<uint8_t>(data[i]));
+            }
+            return out;
+        default:
+            break;
+    }
+    throw std::runtime_error(std::string(context) + ": cannot be decoded as scalar f32");
 }
 
 }  // namespace seppia

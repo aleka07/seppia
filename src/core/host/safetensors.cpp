@@ -49,43 +49,8 @@ bool checked_byte_size(std::span<const int64_t> shape, std::size_t elem_bytes, s
 }
 
 std::vector<float> decode_tensor_f32(const TensorInfo& t) {
-    const weights::Storage s = t.require_storage();
-    const std::size_t n = t.numel();
-    std::vector<float> out(n);
-    switch (s) {
-        case weights::Storage::f32:
-            if (t.bytes != n * 4) throw std::runtime_error("safetensors: f32 byte mismatch");
-            if (n > 0) std::memcpy(out.data(), t.data, t.bytes);
-            return out;
-        case weights::Storage::bf16: {
-            if (t.bytes != n * 2) throw std::runtime_error("safetensors: bf16 byte mismatch");
-            for (std::size_t i = 0; i < n; ++i) {
-                uint16_t bits = 0;
-                std::memcpy(&bits, t.data + i * 2, 2);
-                out[i] = bf16_to_f32(bits);
-            }
-            return out;
-        }
-        case weights::Storage::f16: {
-            if (t.bytes != n * 2) throw std::runtime_error("safetensors: f16 byte mismatch");
-            for (std::size_t i = 0; i < n; ++i) {
-                uint16_t bits = 0;
-                std::memcpy(&bits, t.data + i * 2, 2);
-                out[i] = f16_to_f32(bits);
-            }
-            return out;
-        }
-        case weights::Storage::fp8_e4m3: {
-            if (t.bytes != n) throw std::runtime_error("safetensors: fp8 byte mismatch");
-            for (std::size_t i = 0; i < n; ++i) {
-                out[i] = fp8_e4m3_to_f32(static_cast<uint8_t>(t.data[i]));
-            }
-            return out;
-        }
-        default:
-            throw std::runtime_error("safetensors: tensor " + t.name + " dtype " + t.dtype_name +
-                                     " cannot be decoded as f32");
-    }
+    return decode_scalar_f32(t.require_storage(), t.data, t.bytes, t.numel(),
+                             "safetensors: tensor " + t.name + " dtype " + t.dtype_name, true);
 }
 
 }  // namespace
@@ -272,14 +237,7 @@ std::vector<float> File::read_f32(std::string_view name) const {
 }
 
 void File::advise_dontneed(const std::byte* ptr, std::size_t bytes) const noexcept {
-    if (mapped_.empty()) return;
-    if (ptr == nullptr) {
-        mapped_.advise_dontneed();
-        return;
-    }
-    const std::byte* base = mapped_.data();
-    if (ptr < base || ptr >= base + mapped_.size()) return;
-    mapped_.advise_dontneed(static_cast<std::size_t>(ptr - base), bytes);
+    mapped_.advise_dontneed_range(ptr, bytes);
 }
 
 Bundle::Bundle(const std::filesystem::path& path) : path_(path) {

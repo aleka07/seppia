@@ -29,6 +29,7 @@ class MappedFile {
 
     void advise_sequential() const noexcept;
     void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
+    void advise_dontneed_range(const std::byte* ptr, std::size_t bytes = 0) const noexcept;
 
   private:
     void close() noexcept;
@@ -53,6 +54,10 @@ bool is_tty_stdout() noexcept;
 std::string env_var(const char* name);
 void set_env(const char* name, const char* value);
 void unset_env(const char* name);
+
+uint64_t process_id() noexcept;
+std::string hex_u64(uint64_t value);
+std::filesystem::path unique_temp_path(const std::filesystem::path& target);
 
 }  // namespace seppia::os
 

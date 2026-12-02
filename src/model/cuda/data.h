@@ -3,9 +3,11 @@
 #include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
+#include "core/host/check.h"
 #include "core/host/math.h"
 #include "kernels/attn/attn.h"
 #include "kernels/control/control.h"
+#include "model/host/name_map.h"
 #include "seppia/arch.h"
 #include "seppia/edit.h"
 #include "seppia/gpu.h"
@@ -61,10 +63,6 @@ struct Visit {
     int pass = 0;
 };
 
-constexpr bool is_full_layer_idx(int layer) noexcept {
-    return layer == 5 || layer == 11 || layer == 17 || layer == 23;
-}
-
 inline constexpr std::array<Visit, arch::k_visits> k_visits = [] {
     std::array<Visit, arch::k_visits> plan{};
     int v = 0;
@@ -80,7 +78,7 @@ inline constexpr std::array<int, arch::k_visits> k_ring_index = [] {
     std::array<int, arch::k_visits> out{};
     int n = 0;
     for (int v = 0; v < arch::k_visits; ++v) {
-        out[v] = is_full_layer_idx(k_visits[v].layer) ? -1 : n++;
+        out[v] = is_full_layer(k_visits[v].layer) ? -1 : n++;
     }
     return out;
 }();
@@ -89,7 +87,7 @@ inline constexpr std::array<int, arch::k_visits> k_full_index = [] {
     std::array<int, arch::k_visits> out{};
     int n = 0;
     for (int v = 0; v < arch::k_visits; ++v) {
-        out[v] = is_full_layer_idx(k_visits[v].layer) ? n++ : -1;
+        out[v] = is_full_layer(k_visits[v].layer) ? n++ : -1;
     }
     return out;
 }();
@@ -146,14 +144,8 @@ struct Layer {
     bool full = false;
     bool loop = false;
 
-    const float* q_norm = nullptr;
-    const float* k_norm = nullptr;
-    const float* v_norm = nullptr;
-    const float* attn_norm = nullptr;
-    const float* mlp_norm = nullptr;
     const float* attn_norm3 = nullptr;
-    const float* attn_norm_mix = nullptr;
-    const float* mlp_norm1 = nullptr;
+    const float* mlp_norm = nullptr;
 
     weights::Dense wproj{};
     weights::Dense wo{};
@@ -247,7 +239,6 @@ struct State {
     kv::CacheView kv_cache_view() const noexcept;
     void map_ctx(int fitted_ctx_tokens, Stream stream);
     std::size_t checkpoint_bytes() const noexcept;
-    std::size_t full_rows_bytes(int tokens) const;
     void save_checkpoint(void* dst_dev, Stream stream) const;
     void restore_checkpoint(const void* src_dev, Stream stream);
     std::vector<ConstDeviceSpan> park_read_spans(const void* ckpt_dev, int tokens) const;
@@ -256,6 +247,40 @@ struct State {
                       const kernels::control::VerifyBackup& backup,
                       const float* const hist[4], Stream stream);
 };
+
+struct BlockTables {
+    std::array<const float* const*, arch::k_visits> attn_blocks_dev{};
+    std::array<int, arch::k_visits> attn_nblocks{};
+    std::array<const float* const*, arch::k_visits> mlp_blocks_dev{};
+    std::array<int, arch::k_visits> mlp_nblocks{};
+    std::array<const float* const*, arch::k_loop_passes> msg_blocks_dev{};
+    const float* const* final_blocks_dev = nullptr;
+};
+
+struct VisitInputs {
+    float* hid = nullptr;
+    const float* base = nullptr;
+    const float* write = nullptr;
+};
+
+template <class Buf>
+inline VisitInputs visit_inputs(const Buf& b, int v, int l, int p) noexcept {
+    if (v == 0) return {b.b0, b.b0, nullptr};
+    if (l == arch::k_loop_start && p > 0) return {b.b1, b.b1, nullptr};
+    float* hid = l == 6    ? b.b1
+                 : l == 12 ? b.b2[static_cast<std::size_t>(p)]
+                 : l == 18 ? b.e[2]
+                           : b.hid;
+    return {hid, b.part, b.y2};
+}
+
+inline kernels::control::Widths pack_verify_widths(std::span<const int> widths) {
+    SEPPIA_CHECK(widths.size() <= 3, "model: too many verify widths");
+    kernels::control::Widths w{};
+    w.n = static_cast<int>(widths.size());
+    for (int i = 0; i < w.n; ++i) w.w[i] = widths[static_cast<std::size_t>(i)];
+    return w;
+}
 
 struct Buffers {
     int m = 0;
@@ -287,22 +312,7 @@ struct Buffers {
     float* hist_mlp = nullptr;
     float* hist_k = nullptr;
     float* hist_v = nullptr;
-
-    std::array<const float* const*, arch::k_visits> attn_blocks_dev{};
-    std::array<int, arch::k_visits> attn_nblocks{};
-    std::array<const float* const*, arch::k_visits> mlp_blocks_dev{};
-    std::array<int, arch::k_visits> mlp_nblocks{};
-    std::array<const float* const*, arch::k_loop_passes> msg_blocks_dev{};
-    const float* const* final_blocks_dev = nullptr;
-};
-
-struct BlockTables {
-    std::array<const float* const*, arch::k_visits> attn_blocks_dev{};
-    std::array<int, arch::k_visits> attn_nblocks{};
-    std::array<const float* const*, arch::k_visits> mlp_blocks_dev{};
-    std::array<int, arch::k_visits> mlp_nblocks{};
-    std::array<const float* const*, arch::k_loop_passes> msg_blocks_dev{};
-    const float* const* final_blocks_dev = nullptr;
+    BlockTables block_tables{};
 };
 
 struct TreeSpecRuntime {
@@ -362,9 +372,6 @@ class Decoder {
 
 std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
                                       const weights::Policy& policy, Stream stream);
-
-Layer load_layer(const std::filesystem::path& model_path, int layer_idx,
-                 const weights::Policy& policy, Stream stream, cuda::Heap& heap);
 
 std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stream stream);
 

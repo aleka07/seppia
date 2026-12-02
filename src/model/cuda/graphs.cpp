@@ -23,16 +23,6 @@ namespace {
 
 namespace ctrl = kernels::control;
 
-#if CUDART_VERSION >= 12080
-ctrl::Widths make_verify_widths(std::span<const int> widths) {
-    SEPPIA_CHECK(!widths.empty() && widths.size() <= 3, "graphs: invalid verify_widths count");
-    ctrl::Widths w{};
-    w.n = static_cast<int>(widths.size());
-    for (int i = 0; i < w.n; ++i) w.w[i] = widths[static_cast<std::size_t>(i)];
-    return w;
-}
-#endif
-
 }  // namespace
 
 Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan,
@@ -132,10 +122,6 @@ draft::SharedWeights Runtime::shared_drafter_weights() const noexcept {
         sw.unembed = weights_->unembed;
     }
     return sw;
-}
-
-kv::CacheView Runtime::kv_cache_view() const noexcept {
-    return state_ != nullptr ? state_->kv_cache_view() : kv::CacheView{};
 }
 
 void Runtime::bind_drafter(draft::Drafter* drafter) {
@@ -254,7 +240,8 @@ void Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
         if (has_cond && !coop_blocks && has_draft) {
             const draft::Proposal fixed_prop = drafter_->proposal_buffers();
             if (fixed_prop.tokens_dev != nullptr && fixed_prop.max_tokens >= 1) {
-                const ctrl::Widths widths = make_verify_widths(verify_widths_);
+                SEPPIA_CHECK(!verify_widths_.empty(), "graphs: empty verify_widths");
+                const ctrl::Widths widths = pack_verify_widths(verify_widths_);
                 const int max_d =
                     std::min(fixed_prop.max_tokens, ctrl::k_max_draft_tokens);
                 auto* mapped_dev = static_cast<MappedControlBlock*>(chain_host_.device_ptr());

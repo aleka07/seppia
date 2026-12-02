@@ -5,19 +5,13 @@
 #include "core/host/parse.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <utility>
-
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 namespace seppia::qcache {
 namespace {
@@ -31,20 +25,6 @@ constexpr uint64_t entry_id(uint32_t role, int32_t layer) noexcept {
 
 bool is_row_quant_format(weights::DenseFormat fmt) noexcept {
     return fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::fp8;
-}
-
-std::string hex_u64(uint64_t value) {
-    char buf[17]{};
-    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
-    return std::string(buf, 16);
-}
-
-uint64_t process_id() noexcept {
-#if defined(_WIN32)
-    return 0;
-#else
-    return static_cast<uint64_t>(::getpid());
-#endif
 }
 
 uint64_t hash_file_meta(uint64_t h, const std::filesystem::path& p) {
@@ -147,9 +127,7 @@ uint64_t fingerprint(const std::filesystem::path& model_path) {
 }
 
 uint64_t key(uint64_t model_fingerprint, weights::DenseFormat format) noexcept {
-    uint64_t h = math::hash_combine(model_fingerprint, static_cast<uint64_t>(format));
-    h = math::hash_combine(h, static_cast<uint64_t>(k_version));
-    return math::hash_combine(h, sizeof(Header));
+    return key(model_fingerprint, static_cast<uint64_t>(format));
 }
 
 uint64_t key(uint64_t model_fingerprint, uint64_t policy_hash) noexcept {
@@ -159,7 +137,7 @@ uint64_t key(uint64_t model_fingerprint, uint64_t policy_hash) noexcept {
 }
 
 std::filesystem::path path(const std::filesystem::path& dir, uint64_t cache_key) {
-    return dir / (hex_u64(cache_key) + ".qcache");
+    return dir / (os::hex_u64(cache_key) + ".qcache");
 }
 
 std::optional<Archive> load(const std::filesystem::path& file_path, uint64_t expected_key) {
@@ -288,14 +266,13 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     hdr.total_file_bytes = cursor;
     hdr.entry_count = static_cast<uint32_t>(records.size());
 
-    static std::atomic<uint64_t> seq{0};
-    const uint64_t tag = seq.fetch_add(1, std::memory_order_relaxed);
-    const std::filesystem::path tmp_path =
-        file_path.string() + ".tmp." + std::to_string(process_id()) + "." + std::to_string(tag);
+    const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
 
-    auto cleanup_tmp = [&]() noexcept {
+    auto fail_write = [&](std::string_view detail) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp_path, rm_ec);
+        log::warn("qcache: " + std::string(detail) + " " + file_path.string());
+        return false;
     };
 
     std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
@@ -313,18 +290,14 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
 
     for (std::size_t i = 0; i < blobs.size(); ++i) {
         if (!write_zeros(out, static_cast<std::size_t>(records[i].data_offset_bytes - written))) {
-            cleanup_tmp();
-            log::warn("qcache: write failed for " + file_path.string());
-            return false;
+            return fail_write("write failed for");
         }
         out.write(reinterpret_cast<const char*>(blobs[i].data.data()),
                   static_cast<std::streamsize>(blobs[i].data.size()));
         written = records[i].data_offset_bytes + blobs[i].data.size();
 
         if (!write_zeros(out, static_cast<std::size_t>(records[i].scales_offset_bytes - written))) {
-            cleanup_tmp();
-            log::warn("qcache: write failed for " + file_path.string());
-            return false;
+            return fail_write("write failed for");
         }
         out.write(reinterpret_cast<const char*>(blobs[i].scales.data()),
                   static_cast<std::streamsize>(blobs[i].scales.size()));
@@ -332,25 +305,15 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     }
 
     if (!write_zeros(out, static_cast<std::size_t>(hdr.total_file_bytes - written)) || !out.good()) {
-        cleanup_tmp();
-        log::warn("qcache: write failed for " + file_path.string());
-        return false;
+        return fail_write("write failed for");
     }
 
     out.flush();
     out.close();
-    if (!out.good()) {
-        cleanup_tmp();
-        log::warn("qcache: flush failed for " + file_path.string());
-        return false;
-    }
+    if (!out.good()) return fail_write("flush failed for");
 
     std::filesystem::rename(tmp_path, file_path, ec);
-    if (ec) {
-        cleanup_tmp();
-        log::warn("qcache: rename failed for " + file_path.string() + ": " + ec.message());
-        return false;
-    }
+    if (ec) return fail_write("rename failed (" + ec.message() + ") for");
     return true;
 }
 

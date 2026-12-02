@@ -22,7 +22,7 @@ struct Gate {
     bool warn_off = false;
     const char* reason = nullptr;
 
-        void hit(bool active, const char* off_reason = nullptr, bool is_warn = true) noexcept {
+    void hit(bool active, const char* off_reason = nullptr, bool is_warn = true) noexcept {
         seen = true;
         if (!active && (!off || (is_warn && !warn_off))) {
             off = true;

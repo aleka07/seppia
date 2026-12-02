@@ -52,13 +52,6 @@ void sample_one_logit_row(const float* logits_dev, const head::SamplingParams& p
     }
 }
 
-ctrl::Widths pack_widths(std::span<const int> widths) noexcept {
-    ctrl::Widths w{};
-    w.n = static_cast<int>(widths.size());
-    for (int i = 0; i < w.n; ++i) w.w[i] = widths[static_cast<std::size_t>(i)];
-    return w;
-}
-
 int pick_host_width(int draft_count, int rem_ctx, std::span<const int> verify_widths) noexcept {
     if (draft_count <= 0 || rem_ctx < 2 || verify_widths.empty()) return 1;
     const int want = std::min(draft_count + 1, rem_ctx);
@@ -282,7 +275,7 @@ SpecStats Runtime::run_spec_decode(
 
     const bool forced = !sampling.forced.empty();
     const bool greedy = (sp.temperature <= 0.0f) || forced;
-    const ctrl::Widths widths = pack_widths(verify_widths_);
+    const ctrl::Widths widths = pack_verify_widths(verify_widths_);
     const int max_verify_w = verify_widths_.back();
 
     int32_t initial = 0;
@@ -321,15 +314,36 @@ SpecStats Runtime::run_spec_decode(
         (fixed_prop.tokens_dev != nullptr);
 
 #if CUDART_VERSION >= 12080
+    auto emit_greedy_verify_branch = [&](Stream cs, int m, const draft::Proposal& branch_prop,
+                                         int32_t* argmax_dst, bool is_forced) {
+        const Buffers& b = ws_->buffers(m);
+        if (pruned_unembed_.ready && !is_forced) {
+            head::pruned::argmax(b.xf, m, pruned_unembed_.unpadded_weights, pruned_unembed_.index,
+                                 argmax_dst, pruned_unembed_.ws, cs);
+            head::verify_accept_greedy(argmax_dst, m, branch_prop, ws_->accept_result_dev, cs);
+        } else {
+            if (!is_forced) {
+                dense::head(b.xf, m, weights_->unembed, b.logits, cfg_.facts,
+                            cfg_.profile.precision.paths, cs);
+            }
+            const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f};
+            head::SamplerRng dummy_rng{};
+            head::VerifyScratch vsc{};
+            vsc.probs_f32 = ds.verify_probs;
+            vsc.resid_f32 = ds.verify_resid;
+            vsc.forced_target_dev = is_forced ? dev_blk->forced_window : nullptr;
+            head::verify_accept(b.logits, m, k_vocab_unpadded, k_logits_stride, branch_prop,
+                                greedy_sp, dummy_rng, vsc, ws_->accept_result_dev, ds.head, cs);
+        }
+        const float* hist[4]{};
+        hist_ptrs_for(b, hist);
+        ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev, 0,
+                              &ws_->accept_result_dev->accepted, 0, m, cs);
+    };
+
     if (use_greedy_switch &&
         (!ws_->has_greedy_accept_graph || ws_->greedy_accept_forced != forced)) {
         ws_->greedy_accept_graph.reset();
-        const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f};
-        head::SamplerRng dummy_rng{};
-        head::VerifyScratch vsc{};
-        vsc.probs_f32 = ds.verify_probs;
-        vsc.resid_f32 = ds.verify_resid;
-        vsc.forced_target_dev = forced ? dev_blk->forced_window : nullptr;
         ws_->greedy_accept_graph = cuda::Graph::capture_switch(
             capture_stream_.get(), s, widths.n,
             [&](Stream cs, cuda::Graph::ConditionalHandle h) {
@@ -338,26 +352,7 @@ SpecStats Runtime::run_spec_decode(
             },
             [&](Stream cs, int branch_idx) {
                 const int m = verify_widths_[static_cast<std::size_t>(branch_idx)];
-                const Buffers& b = ws_->buffers(m);
-                if (pruned_unembed_.ready && !forced) {
-                    head::pruned::argmax(b.xf, m, pruned_unembed_.unpadded_weights,
-                                         pruned_unembed_.index, ws_->sampled_dev,
-                                         pruned_unembed_.ws, cs);
-                    head::verify_accept_greedy(ws_->sampled_dev, m, fixed_prop,
-                                               ws_->accept_result_dev, cs);
-                } else {
-                    if (!forced) {
-                        dense::head(b.xf, m, weights_->unembed, b.logits, cfg_.facts,
-                                    cfg_.profile.precision.paths, cs);
-                    }
-                    head::verify_accept(b.logits, m, k_vocab_unpadded, k_logits_stride, fixed_prop,
-                                        greedy_sp, dummy_rng, vsc, ws_->accept_result_dev, ds.head,
-                                        cs);
-                }
-                const float* hist[4]{};
-                hist_ptrs_for(b, hist);
-                ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev, 0,
-                                      &ws_->accept_result_dev->accepted, 0, m, cs);
+                emit_greedy_verify_branch(cs, m, fixed_prop, ws_->sampled_dev, forced);
                 ctrl::verify_publish(&dev_blk->selected_width, &ws_->accept_result_dev->accepted,
                                      &ws_->accept_result_dev->next, ws_->token_dev,
                                      &dev_blk->verify_record, cs);
@@ -379,11 +374,6 @@ SpecStats Runtime::run_spec_decode(
     if (use_tree_spec && !decoder_->tree_spec().accept_ready) {
         auto& ts = decoder_->tree_spec();
         const auto* tprop = dspark->tree_proposal_dev();
-        const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f};
-        head::SamplerRng dummy_rng{};
-        head::VerifyScratch vsc{};
-        vsc.probs_f32 = ds.verify_probs;
-        vsc.resid_f32 = ds.verify_resid;
         ts.accept_graph = cuda::Graph::capture_switch(
             capture_stream_.get(), s, 5,
             [&](Stream cs, cuda::Graph::ConditionalHandle h) {
@@ -395,27 +385,11 @@ SpecStats Runtime::run_spec_decode(
                 if (br < 3) {
                     draft::Proposal tree_lin_prop = fixed_prop;
                     tree_lin_prop.tokens_dev = tprop->tokens + 1;
-                    if (pruned_unembed_.ready) {
-                        head::pruned::argmax(b.xf, bm, pruned_unembed_.unpadded_weights,
-                                             pruned_unembed_.index, ts.argmax_dev(),
-                                             pruned_unembed_.ws, cs);
-                        head::verify_accept_greedy(ts.argmax_dev(), bm, tree_lin_prop,
-                                                   ws_->accept_result_dev, cs);
-                    } else {
-                        dense::head(b.xf, bm, weights_->unembed, b.logits, cfg_.facts,
-                                    cfg_.profile.precision.paths, cs);
-                        head::verify_accept(b.logits, bm, k_vocab_unpadded, k_logits_stride,
-                                            tree_lin_prop, greedy_sp, dummy_rng, vsc,
-                                            ws_->accept_result_dev, ds.head, cs);
-                    }
-                    const float* hist[4]{};
-                    hist_ptrs_for(b, hist);
-                    ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev,
-                                          0, &ws_->accept_result_dev->accepted, 0, bm, cs);
-                    kernels::draft::tree_publish_linear(&dev_blk->selected_width,
-                                                        &ws_->accept_result_dev->accepted,
-                                                        &ws_->accept_result_dev->next,
-                                                        ws_->token_dev, static_cast<kernels::draft::TreeAcceptRecord*>(ts.record_dev_ptr()), cs);
+                    emit_greedy_verify_branch(cs, bm, tree_lin_prop, ts.argmax_dev(), false);
+                    kernels::draft::tree_publish_linear(
+                        &dev_blk->selected_width, &ws_->accept_result_dev->accepted,
+                        &ws_->accept_result_dev->next, ws_->token_dev,
+                        static_cast<kernels::draft::TreeAcceptRecord*>(ts.record_dev_ptr()), cs);
                 } else {
                     if (pruned_unembed_.ready) {
                         head::pruned::argmax(b.xf, bm, pruned_unembed_.unpadded_weights,
@@ -656,13 +630,16 @@ SpecStats Runtime::run_spec_decode(
         const bool terminal = hit_stop || hit_len || hit_cancel || hit_ctx;
 
         const uint16_t* taps_m = drafter.has_taps() ? ws_->buffers(m).taps : nullptr;
+        auto compact_tree_path = [&](int path_len) {
+            const float* hist[4]{};
+            hist_ptrs_for(ws_->buffers(m), hist);
+            state_->compact_tree(pos, m, round_path.data(), path_len, ws_->backup, hist, s);
+        };
 
         if (terminal) {
             const int keep_acc = emit_n - 1;
             if (round_is_tree) {
-                const float* hist[4]{};
-                hist_ptrs_for(ws_->buffers(m), hist);
-                state_->compact_tree(pos, m, round_path.data(), keep_acc + 1, ws_->backup, hist, s);
+                compact_tree_path(keep_acc + 1);
             } else if (m > 1 && keep_acc < acc) {
                 const float* hist[4]{};
                 hist_ptrs_for(ws_->buffers(m), hist);
@@ -688,11 +665,7 @@ SpecStats Runtime::run_spec_decode(
             break;
         }
 
-        if (round_is_tree) {
-            const float* hist[4]{};
-            hist_ptrs_for(ws_->buffers(m), hist);
-            state_->compact_tree(pos, m, round_path.data(), acc + 1, ws_->backup, hist, s);
-        }
+        if (round_is_tree) compact_tree_path(acc + 1);
 
         if (overlap) {
             dspark->finish_overlapped(
