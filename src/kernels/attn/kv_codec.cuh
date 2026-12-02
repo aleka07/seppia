@@ -51,10 +51,6 @@ inline constexpr float k_step = 0.3352f;
 inline constexpr int k_k_bytes = k_lb_blk * k_d / 2 + k_lb_blk * 2;
 inline constexpr int k_v_bytes = k_lb_blk * k_d / 2;
 
-__device__ __forceinline__ constexpr int k_dim(int kk, int t4, int nib) {
-    return 32 * kk + 2 * t4 + (nib & 3) * 8 + (nib >> 2);
-}
-
 __device__ __forceinline__ constexpr int k_word(int j, int kk, int t4) {
     return ((j & 7) * 4 + t4) * 8 + kk * 2 + (j >> 3);
 }
@@ -236,7 +232,6 @@ __device__ __forceinline__ uint32_t i8_hi_f16x2(uint32_t w) {
     return u_of(__hsub2(h2_of(__byte_perm(w, 0x64646464u, 0x4342u)), h2_of(0x64806480u)));
 }
 
-// Warp-register shuffle packers (zero SMEM): lane holds 4 nibbles packed in bits [15:0].
 __device__ __forceinline__ void pack_k4_shfl(uint32_t nibs4, int lane, int j, char* k_blk) {
     const int kk = lane >> 2;
     const int t4 = lane & 3;
@@ -345,7 +340,6 @@ __device__ __forceinline__ uint32_t encode_fp4_nibs(const float (&y)[4], int lan
     return nibs4;
 }
 
-// Per-block register cache views for K and V codecs (zero-SMEM double-buffered decode / shared decode prefill).
 struct K4Regs {
     uint32_t k[8];
     uint32_t ks;
@@ -497,7 +491,6 @@ struct BlockPair : KRegs, VRegs {
     }
 };
 
-// Blueprint v4 MMA-aligned KV codec contract specialized for int8, k8v4, int4, fp4.
 template <kv::Format Fmt>
 struct KvCodec;
 

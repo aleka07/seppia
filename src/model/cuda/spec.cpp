@@ -74,6 +74,34 @@ void hist_ptrs_for(const Buffers& b, const float* (&out)[4]) noexcept {
     out[3] = b.hist_mlp;
 }
 
+int32_t sample_host_token(const float* logits_dev, const head::SamplingParams& sp,
+                          head::SamplerRng& rng, MappedControlBlock* host_blk,
+                          MappedControlBlock* dev_blk, cuda::Event& done,
+                          const head::Workspace& ws, Stream stream) {
+    sample_one_logit_row(logits_dev, sp, rng, &dev_blk->chain_tokens[0], ws, stream);
+    done.record(stream);
+    done.sync();
+    return static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
+}
+
+ctrl::VerifyRecord unpack_verify_record(const MappedControlBlock* host_blk,
+                                        std::array<int32_t, 8>& round_tokens) noexcept {
+    ctrl::VerifyRecord rec{};
+    std::memcpy(&rec, &host_blk->verify_record, sizeof(rec));
+    for (int i = 0; i < rec.accepted; ++i) {
+        round_tokens[static_cast<std::size_t>(i)] = rec.drafts[i];
+    }
+    round_tokens[static_cast<std::size_t>(rec.accepted)] = rec.next;
+    return rec;
+}
+
+FinishReason finish_reason_of(bool cancel, bool stop, bool len) noexcept {
+    return cancel ? FinishReason::cancelled
+           : stop ? FinishReason::stop
+           : len  ? FinishReason::length
+                  : FinishReason::ctx_limit;
+}
+
 }  // namespace
 
 SpecStats Runtime::run_plain_decode(
@@ -113,10 +141,8 @@ SpecStats Runtime::run_plain_decode(
             if (static_cast<std::size_t>(i) < sampling.forced.size()) {
                 tok = sampling.forced[static_cast<std::size_t>(i)];
             } else {
-                sample_one_logit_row(cur_logits, sp, rng, &dev_blk->chain_tokens[0], ds.head, s);
-                chain_done_[0].record(s);
-                chain_done_[0].sync();
-                tok = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
+                tok = sample_host_token(cur_logits, sp, rng, host_blk, dev_blk, chain_done_[0],
+                                        ds.head, s);
             }
             ++stats.generated_tokens;
             const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
@@ -188,10 +214,7 @@ SpecStats Runtime::run_plain_decode(
                                  s);
                 inflight_step = false;
             }
-            stats.finish = hit_cancel ? FinishReason::cancelled
-                           : hit_stop ? FinishReason::stop
-                           : hit_len  ? FinishReason::length
-                                      : FinishReason::ctx_limit;
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             state_->length = pos;
             break;
         }
@@ -249,15 +272,11 @@ SpecStats Runtime::run_spec_decode(
     const ctrl::Widths widths = pack_widths(verify_widths_);
     const int max_verify_w = verify_widths_.back();
 
-    int32_t anchor = 0;
-    if (forced) {
-        anchor = sampling.forced[0];
-    } else {
-        sample_one_logit_row(first_logits_dev, sp, rng, &dev_blk->chain_tokens[0], ds.head, s);
-        chain_done_[0].record(s);
-        chain_done_[0].sync();
-        anchor = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
-    }
+    const int32_t initial =
+        forced ? sampling.forced[0]
+               : sample_host_token(first_logits_dev, sp, rng, host_blk, dev_blk, chain_done_[0],
+                                   ds.head, s);
+    int32_t anchor = initial;
 
     ++stats.generated_tokens;
     const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
@@ -355,13 +374,10 @@ SpecStats Runtime::run_spec_decode(
             chain_done_[0].record(s);
             chain_done_[0].sync();
 
-            ctrl::VerifyRecord rec{};
-            std::memcpy(&rec, &host_blk->verify_record, sizeof(rec));
+            const ctrl::VerifyRecord rec = unpack_verify_record(host_blk, round_tokens);
             m = rec.m;
             acc = rec.accepted;
             bonus = rec.next;
-            for (int i = 0; i < acc; ++i) round_tokens[static_cast<std::size_t>(i)] = rec.drafts[i];
-            round_tokens[static_cast<std::size_t>(acc)] = bonus;
         } else {
             if (can_switch) {
                 verify_switch_graph_.launch(s);
@@ -409,11 +425,8 @@ SpecStats Runtime::run_spec_decode(
                                   sampling.forced.size()) {
                     bonus = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
                 } else {
-                    sample_one_logit_row(buf_m.logits, sp, rng, &dev_blk->chain_tokens[0], ds.head,
-                                         s);
-                    chain_done_[0].record(s);
-                    chain_done_[0].sync();
-                    bonus = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
+                    bonus = sample_host_token(buf_m.logits, sp, rng, host_blk, dev_blk,
+                                              chain_done_[0], ds.head, s);
                 }
                 acc = 0;
                 round_tokens[0] = bonus;
@@ -434,14 +447,9 @@ SpecStats Runtime::run_spec_decode(
                 chain_done_[0].record(s);
                 chain_done_[0].sync();
 
-                ctrl::VerifyRecord rec{};
-                std::memcpy(&rec, &host_blk->verify_record, sizeof(rec));
+                const ctrl::VerifyRecord rec = unpack_verify_record(host_blk, round_tokens);
                 acc = rec.accepted;
                 bonus = rec.next;
-                for (int i = 0; i < acc; ++i) {
-                    round_tokens[static_cast<std::size_t>(i)] = rec.drafts[i];
-                }
-                round_tokens[static_cast<std::size_t>(acc)] = bonus;
             }
         }
 
@@ -491,10 +499,7 @@ SpecStats Runtime::run_spec_decode(
                 std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(keep_acc)),
                 keep_acc > 0 ? dev_blk->verified_tokens : nullptr, taps_m, pos + 1, s);
             state_->length = pos + keep_acc + 1;
-            stats.finish = hit_cancel ? FinishReason::cancelled
-                           : hit_stop ? FinishReason::stop
-                           : hit_len  ? FinishReason::length
-                                      : FinishReason::ctx_limit;
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             break;
         }
 

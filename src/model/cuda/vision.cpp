@@ -5,6 +5,7 @@
 #include "core/host/bump.h"
 #include "core/host/check.h"
 #include "core/host/checkpoint.h"
+#include "core/host/convert.h"
 #include "core/host/math.h"
 #include "kernels/blas/blas.h"
 #include "seppia/arch.h"
@@ -24,13 +25,6 @@ namespace seppia::model {
 namespace {
 
 namespace vk = kernels::vision;
-
-uint16_t f32_to_bf16(float f) noexcept {
-    uint32_t w = 0;
-    std::memcpy(&w, &f, 4);
-    if ((w & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((w >> 16) | 0x40u);
-    return static_cast<uint16_t>((w + 0x7FFFu + ((w >> 16) & 1u)) >> 16);
-}
 
 const checkpoint::TensorInfo* find_first(const checkpoint::Bundle& b,
                                          std::initializer_list<std::string_view> names) noexcept {

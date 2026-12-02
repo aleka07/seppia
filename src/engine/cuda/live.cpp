@@ -1,7 +1,6 @@
 #include "seppia/engine.h"
 
 #include "core/cuda/check.h"
-#include "core/host/check.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
@@ -342,18 +341,8 @@ class LiveEngine final : public Engine {
             .ttft_s = stats.ttft_s,
         });
 
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        const bool have_mem = cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess;
-        const tier::Stats parking = store_ ? store_->stats() : tier::Stats{};
-
+        refresh_vram_cache();
         std::lock_guard lock(stats_mu_);
-        if (have_mem) {
-            cached_stats_.vram_used_bytes = total_bytes - free_bytes;
-            cached_stats_.vram_total_bytes = total_bytes;
-        }
-        cached_stats_.used_ctx_tokens = session_->used_ctx_tokens();
-        cached_stats_.parking = parking;
         cached_stats_.last_request = stats;
     }
 

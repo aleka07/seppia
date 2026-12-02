@@ -24,7 +24,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 namespace seppia::model {
@@ -165,45 +164,7 @@ struct Workspace {
         return total;
     }
 
-    static std::size_t measure_decode_buffers(int m, bool has_history) {
-        Bump b = Bump::measure();
-        const std::size_t mh = static_cast<std::size_t>(m) * k_hidden;
-        b.alloc<float>(mh);
-        b.alloc<float>(mh);
-        for (int p = 0; p < arch::k_loop_passes; ++p) {
-            b.alloc<float>(mh);
-            b.alloc<float>(mh);
-        }
-        b.alloc<float>(mh);
-        b.alloc<float>(mh);
-        b.alloc<float>(mh);
-        b.alloc<float>(mh);
-        b.alloc<uint16_t>(3 * mh);
-        b.alloc<float>(3 * mh);
-        b.alloc<float>(4 * mh);
-        b.alloc<uint16_t>(mh);
-        b.alloc<float>(mh);
-        b.alloc<float>(static_cast<std::size_t>(m) * k_proj_rows_sliding);
-        b.alloc<float>(static_cast<std::size_t>(m) * k_proj_rows_full);
-        b.alloc<uint16_t>(static_cast<std::size_t>(m) * k_q_heads * k_head_dim);
-        b.alloc<int32_t>(static_cast<std::size_t>(m) * k_top_k);
-        b.alloc<float>(static_cast<std::size_t>(m) * k_top_k);
-        b.alloc<uint16_t>(static_cast<std::size_t>(m) * k_top_k * k_inter);
-        b.alloc<uint16_t>(mh);
-        b.alloc<float>(static_cast<std::size_t>(m) * k_logits_stride);
-        b.alloc<uint16_t>(static_cast<std::size_t>(m) * k_num_taps * k_hidden);
-        if (has_history) {
-            b.alloc<float>(static_cast<std::size_t>(arch::k_visits) * mh);
-            b.alloc<float>(static_cast<std::size_t>(arch::k_visits) * mh);
-            b.alloc<float>(static_cast<std::size_t>(arch::k_visits) * m * k_kv_dim);
-            b.alloc<float>(static_cast<std::size_t>(arch::k_visits) * m * k_kv_dim);
-        }
-        return b.used_bytes(k_align);
-    }
-
-    static Buffers bind_decode_buffers(void* base, std::size_t bytes, int m, bool has_history,
-                                       int64_t* shared_token) {
-        Bump b = Bump::over(base, bytes);
+    static Buffers layout_decode_buffers(Bump& b, int m, bool has_history, int64_t* shared_token) {
         Buffers out{};
         out.m = m;
         out.has_history = has_history;
@@ -242,66 +203,24 @@ struct Workspace {
         return out;
     }
 
-    static std::size_t measure_prefill(int max_chunk, bool need_wscratch, bool need_taps) {
-        const int l_tot = k_window + max_chunk;
-        const int kpos_rows =
-            math::align_up(l_tot, kernels::attn::k_prefill_key_tile);
-        const std::size_t c = static_cast<std::size_t>(max_chunk);
+    static std::size_t measure_decode_buffers(int m, bool has_history) {
         Bump b = Bump::measure();
-        b.alloc<float>(c * k_hidden);
-        b.alloc<float>(c * k_hidden);
-        for (int p = 0; p < arch::k_loop_passes; ++p) {
-            b.alloc<float>(c * k_hidden);
-            b.alloc<float>(c * k_hidden);
-        }
-        b.alloc<float>(c * k_hidden);
-        b.alloc<float>(c * k_hidden);
-        b.alloc<float>(c * k_hidden);
-        b.alloc<float>(c * k_hidden);
-        b.alloc<uint16_t>(3 * c * k_hidden);
-        b.alloc<uint16_t>(c * k_hidden);
-        b.alloc<float>(3 * c * k_hidden);
-        b.alloc<float>(4 * c * k_hidden);
-        b.alloc<uint16_t>(c * k_proj_rows_full);
-        b.alloc<uint16_t>(c * k_q_heads * k_head_dim);
-        b.alloc<uint16_t>(c * k_q_heads * k_d_rel);
-        b.alloc<uint16_t>(c * k_q_heads * k_rel_extent);
-        b.alloc<uint16_t>(static_cast<std::size_t>(kpos_rows) * k_kv_dim);
-        b.alloc<uint16_t>(static_cast<std::size_t>(kpos_rows) * k_kv_dim);
-        b.alloc<int32_t>(static_cast<std::size_t>(kpos_rows));
-        b.alloc<std::byte>(static_cast<std::size_t>(kpos_rows / kernels::attn::k_prefill_key_tile) *
-                           16);
-        b.alloc<uint16_t>(c * k_gate_rank);
-        b.alloc<float>(c * k_experts);
-        b.alloc<float>(c * k_top_k);
-        b.alloc<int32_t>(c * k_top_k);
-        b.alloc<uint16_t>(c * k_top_k * k_inter);
-        b.alloc<int64_t>(c);
-        b.alloc<int32_t>(c);
-        if (need_taps) b.alloc<uint16_t>(c * k_num_taps * k_hidden);
-        const std::size_t wrows =
-            std::max(static_cast<std::size_t>(k_proj_rows_full) * k_hidden,
-                     static_cast<std::size_t>(k_hidden) * k_q_heads * k_head_dim);
-        if (need_wscratch && wrows > c * k_q_heads * k_rel_extent) b.alloc<uint16_t>(wrows);
-        b.alloc<std::byte>(kernels::moe::route_scratch_bytes(max_chunk));
-        b.alloc<std::byte>(kernels::blas::k_default_workspace_bytes);
+        (void)layout_decode_buffers(b, m, has_history, nullptr);
         return b.used_bytes(k_align);
     }
 
-    static PrefillSlice bind_prefill(void* base, std::size_t bytes, int max_chunk,
-                                     bool need_wscratch, bool need_taps) {
-        const int l_tot = k_window + max_chunk;
-        const int kpos_rows = math::align_up(l_tot, kernels::attn::k_prefill_key_tile);
-        SEPPIA_CHECK(kpos_rows / kernels::attn::k_prefill_key_tile <=
-                         kernels::attn::k_prefill_max_tiles,
-                     "workspace: prefill_chunk_tokens exceeds attention key-tile limit");
-        const std::size_t c = static_cast<std::size_t>(max_chunk);
+    static Buffers bind_decode_buffers(void* base, std::size_t bytes, int m, bool has_history,
+                                       int64_t* shared_token) {
         Bump b = Bump::over(base, bytes);
+        return layout_decode_buffers(b, m, has_history, shared_token);
+    }
+
+    static PrefillSlice layout_prefill(Bump& b, int max_chunk, int kpos_rows, bool need_wscratch,
+                                       bool need_taps) {
+        const std::size_t c = static_cast<std::size_t>(max_chunk);
         PrefillSlice pf{};
         pf.max_chunk = max_chunk;
         pf.kpos_rows = kpos_rows;
-        pf.base = base;
-        pf.bytes = bytes;
         pf.b0 = b.alloc<float>(c * k_hidden);
         pf.b1 = b.alloc<float>(c * k_hidden);
         for (int p = 0; p < arch::k_loop_passes; ++p) {
@@ -343,6 +262,26 @@ struct Workspace {
         pf.moe_route_scratch = b.alloc<std::byte>(pf.moe_route_bytes);
         pf.blas_ws_bytes = kernels::blas::k_default_workspace_bytes;
         pf.blas_ws = b.alloc<std::byte>(pf.blas_ws_bytes);
+        return pf;
+    }
+
+    static std::size_t measure_prefill(int max_chunk, bool need_wscratch, bool need_taps) {
+        const int kpos_rows = math::align_up(k_window + max_chunk, kernels::attn::k_prefill_key_tile);
+        Bump b = Bump::measure();
+        (void)layout_prefill(b, max_chunk, kpos_rows, need_wscratch, need_taps);
+        return b.used_bytes(k_align);
+    }
+
+    static PrefillSlice bind_prefill(void* base, std::size_t bytes, int max_chunk,
+                                     bool need_wscratch, bool need_taps) {
+        const int kpos_rows = math::align_up(k_window + max_chunk, kernels::attn::k_prefill_key_tile);
+        SEPPIA_CHECK(kpos_rows / kernels::attn::k_prefill_key_tile <=
+                         kernels::attn::k_prefill_max_tiles,
+                     "workspace: prefill_chunk_tokens exceeds attention key-tile limit");
+        Bump b = Bump::over(base, bytes);
+        PrefillSlice pf = layout_prefill(b, max_chunk, kpos_rows, need_wscratch, need_taps);
+        pf.base = base;
+        pf.bytes = bytes;
 
         static_assert(k_q_heads * k_head_dim * 2 <= k_hidden * 4);
         static_assert(2 * k_hidden * 2 <= k_hidden * 4);
@@ -351,6 +290,7 @@ struct Workspace {
         static_assert(k_top_k * k_hidden * 2 <= k_q_heads * k_rel_extent * 2);
         static_assert(2 * k_hidden * 4 <= k_top_k * k_inter * 2);
 
+        const std::size_t c = static_cast<std::size_t>(max_chunk);
         pf.attn_out = reinterpret_cast<uint16_t*>(pf.mixf + 2 * c * k_hidden);
         pf.mixm = pf.mixf;
         pf.xm = reinterpret_cast<uint16_t*>(pf.mixf + c * k_hidden);

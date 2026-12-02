@@ -510,16 +510,10 @@ __global__ void __launch_bounds__(256) pack_fp8_kernel(const uint4* __restrict__
     unpack_bf16x8(k[idx], fk);
     unpack_bf16x8(v[idx], fv);
     const std::size_t dst = static_cast<std::size_t>(pos0) * k_vecs_per_tok + idx;
-    kc[dst] = make_uint2(
-        static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fk[0], fk[1])) |
-            (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fk[2], fk[3])) << 16),
-        static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fk[4], fk[5])) |
-            (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fk[6], fk[7])) << 16));
-    vc[dst] = make_uint2(
-        static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fv[0], fv[1])) |
-            (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fv[2], fv[3])) << 16),
-        static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fv[4], fv[5])) |
-            (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(fv[6], fv[7])) << 16));
+    kc[dst] = make_uint2(fp8x::f32x4_to_e4m3x4(fk[0], fk[1], fk[2], fk[3]),
+                         fp8x::f32x4_to_e4m3x4(fk[4], fk[5], fk[6], fk[7]));
+    vc[dst] = make_uint2(fp8x::f32x4_to_e4m3x4(fv[0], fv[1], fv[2], fv[3]),
+                         fp8x::f32x4_to_e4m3x4(fv[4], fv[5], fv[6], fv[7]));
 }
 
 template <int M, class Codec, l2::Evict Evict>

@@ -549,36 +549,24 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
     auto* w = static_cast<const uint8_t*>(expert.w2);
     auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
-    if (!use_split) {
-        if (evict_first) {
-            CUDA_CHECK(pdl_launch(moe_down_fused_fast_kernel<k_fmt, l2::Evict::first>,
-                                  dim3(k_down_tiles), dim3(k_down_warps * 32), 0, stream,
-                                  enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state, out,
-                                  conv_hist));
-        } else {
-            CUDA_CHECK(pdl_launch(moe_down_fused_fast_kernel<k_fmt, l2::Evict::none>,
-                                  dim3(k_down_tiles), dim3(k_down_warps * 32), 0, stream,
-                                  enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state, out,
-                                  conv_hist));
+    auto launch_evict = [&](auto evict_c) {
+        constexpr l2::Evict k_evict = decltype(evict_c)::value;
+        if (!use_split) {
+            CUDA_CHECK(pdl_launch(moe_down_fused_fast_kernel<k_fmt, k_evict>, dim3(k_down_tiles),
+                                  dim3(k_down_warps * 32), 0, stream, enable_pdl, act, idx, wts,
+                                  w, sc, wf, m, conv_w, conv_state, out, conv_hist));
+            return;
         }
-        return;
-    }
-    const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
-    const bool loop = gy < m * k_topk;
-    auto* down_y = static_cast<uint16_t*>(ws.scratch);
-    if (evict_first) {
-        auto fn = loop ? moe_down_split_fast_kernel<k_fmt, true, l2::Evict::first>
-                       : moe_down_split_fast_kernel<k_fmt, false, l2::Evict::first>;
+        const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
+        const bool loop = gy < m * k_topk;
+        auto fn = loop ? moe_down_split_fast_kernel<k_fmt, true, k_evict>
+                       : moe_down_split_fast_kernel<k_fmt, false, k_evict>;
         CUDA_CHECK(pdl_launch(fn, dim3(k_down_tiles, gy), dim3(k_split_warps * 32), 0, stream,
                               false, act, idx, wts, w, sc, wf, m, conv_w, conv_state, out,
-                              conv_hist, down_y, ws.counters));
-    } else {
-        auto fn = loop ? moe_down_split_fast_kernel<k_fmt, true, l2::Evict::none>
-                       : moe_down_split_fast_kernel<k_fmt, false, l2::Evict::none>;
-        CUDA_CHECK(pdl_launch(fn, dim3(k_down_tiles, gy), dim3(k_split_warps * 32), 0, stream,
-                              false, act, idx, wts, w, sc, wf, m, conv_w, conv_state, out,
-                              conv_hist, down_y, ws.counters));
-    }
+                              conv_hist, static_cast<uint16_t*>(ws.scratch), ws.counters));
+    };
+    if (evict_first) launch_evict(std::integral_constant<l2::Evict, l2::Evict::first>{});
+    else launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
 }
 
 template <weights::ExpertFormat k_fmt>
@@ -651,6 +639,11 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
     const bool evict_first =
         paths.l2_hints == gpu::L2HintMode::evict_first && facts.has_l2_evict_first;
 
+    auto run_generic = [&](auto fmt_tag) {
+        launch_down_generic<decltype(fmt_tag)::value>(act_bf16, m, idx, wts, expert, conv_w,
+                                                      conv_state, out_f32, conv_hist_f32, ws,
+                                                      use_split, enable_pdl, stream);
+    };
     switch (fmt) {
         case weights::ExpertFormat::nvfp4:
             launch_down_fast<0>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
@@ -660,30 +653,14 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
             launch_down_fast<1>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                 conv_hist_f32, ws, use_split, evict_first, enable_pdl, stream);
             return;
-        case weights::ExpertFormat::bf16:
-            launch_down_generic<weights::ExpertFormat::bf16>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, ws, use_split, enable_pdl, stream);
-            return;
-        case weights::ExpertFormat::fp8:
-            launch_down_generic<weights::ExpertFormat::fp8>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, ws, use_split, enable_pdl, stream);
-            return;
-        case weights::ExpertFormat::int8:
-            launch_down_generic<weights::ExpertFormat::int8>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, ws, use_split, enable_pdl, stream);
-            return;
-        case weights::ExpertFormat::q4_0:
-            launch_down_generic<weights::ExpertFormat::q4_0>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, ws, use_split, enable_pdl, stream);
-            return;
-        case weights::ExpertFormat::q5_0:
-            launch_down_generic<weights::ExpertFormat::q5_0>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, ws, use_split, enable_pdl, stream);
-            return;
-        case weights::ExpertFormat::q8_0:
-            launch_down_generic<weights::ExpertFormat::q8_0>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, ws, use_split, enable_pdl, stream);
-            return;
-        case weights::ExpertFormat::iq4_nl:
-            launch_down_generic<weights::ExpertFormat::iq4_nl>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, ws, use_split, enable_pdl, stream);
-            return;
-        case weights::ExpertFormat::mxfp4:
-            launch_down_generic<weights::ExpertFormat::mxfp4>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, ws, use_split, enable_pdl, stream);
-            return;
+        case weights::ExpertFormat::bf16:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::bf16>{}); return;
+        case weights::ExpertFormat::fp8:    run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::fp8>{}); return;
+        case weights::ExpertFormat::int8:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::int8>{}); return;
+        case weights::ExpertFormat::q4_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q4_0>{}); return;
+        case weights::ExpertFormat::q5_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q5_0>{}); return;
+        case weights::ExpertFormat::q8_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q8_0>{}); return;
+        case weights::ExpertFormat::iq4_nl: run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_nl>{}); return;
+        case weights::ExpertFormat::mxfp4:  run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::mxfp4>{}); return;
         case weights::ExpertFormat::q4_k:
         case weights::ExpertFormat::q5_k:
         case weights::ExpertFormat::q6_k:

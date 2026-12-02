@@ -562,6 +562,23 @@ bool fast_smem_fits(const gpu::Facts& facts, int smem_bytes) noexcept {
     return facts.smem_block_optin_bytes == 0 || facts.smem_block_optin_bytes >= smem_bytes;
 }
 
+template <WgemmMode k_mode, int k_k>
+bool try_launch_fast(weights::ExpertFormat fmt, const WgemmArgs& g, int tr, int grid,
+                     const gpu::Facts& facts, Stream stream) {
+    auto try_fmt = [&](auto fmt_c) -> bool {
+        constexpr int k_fmt = decltype(fmt_c)::value;
+        const int need_smem =
+            tr == 32 ? WgemmCfg<k_fmt, k_k, 32>::k_smem : WgemmCfg<k_fmt, k_k, 128>::k_smem;
+        if (!fast_smem_fits(facts, need_smem)) return false;
+        if (tr == 32) launch_fast<k_fmt, k_mode, k_k, 32>(g, grid, stream);
+        else launch_fast<k_fmt, k_mode, k_k, 128>(g, grid, stream);
+        return true;
+    };
+    if (fmt == weights::ExpertFormat::nvfp4) return try_fmt(std::integral_constant<int, k_fmt_nvfp4>{});
+    if (fmt == weights::ExpertFormat::mxfp8) return try_fmt(std::integral_constant<int, k_fmt_mxfp8>{});
+    return false;
+}
+
 }  // namespace
 
 void wgemm_gate_up(const weights::Expert& expert, const uint16_t* x_bf16, int tokens,
@@ -596,24 +613,7 @@ void wgemm_gate_up(const weights::Expert& expert, const uint16_t* x_bf16, int to
     g.w = work;
     g.out = act_bf16;
 
-    if (!split && fmt == weights::ExpertFormat::nvfp4) {
-        const int need_smem =
-            tr == 32 ? WgemmCfg<k_fmt_nvfp4, k_h, 32>::k_smem : WgemmCfg<k_fmt_nvfp4, k_h, 128>::k_smem;
-        if (fast_smem_fits(facts, need_smem)) {
-            if (tr == 32) launch_fast<k_fmt_nvfp4, WgemmMode::up, k_h, 32>(g, grid, stream);
-            else launch_fast<k_fmt_nvfp4, WgemmMode::up, k_h, 128>(g, grid, stream);
-            return;
-        }
-    }
-    if (!split && fmt == weights::ExpertFormat::mxfp8) {
-        const int need_smem =
-            tr == 32 ? WgemmCfg<k_fmt_mxfp8, k_h, 32>::k_smem : WgemmCfg<k_fmt_mxfp8, k_h, 128>::k_smem;
-        if (fast_smem_fits(facts, need_smem)) {
-            if (tr == 32) launch_fast<k_fmt_mxfp8, WgemmMode::up, k_h, 32>(g, grid, stream);
-            else launch_fast<k_fmt_mxfp8, WgemmMode::up, k_h, 128>(g, grid, stream);
-            return;
-        }
-    }
+    if (!split && try_launch_fast<WgemmMode::up, k_h>(fmt, g, tr, grid, facts, stream)) return;
 
     dispatch_generic<WgemmMode::up, k_h>(fmt, split, g, tr, grid, stream);
 }
@@ -649,24 +649,7 @@ void wgemm_down(const weights::Expert& expert, const uint16_t* act_bf16, int tok
     g.w = work;
     g.out = down_bf16;
 
-    if (fmt == weights::ExpertFormat::nvfp4) {
-        const int need_smem =
-            tr == 32 ? WgemmCfg<k_fmt_nvfp4, k_i, 32>::k_smem : WgemmCfg<k_fmt_nvfp4, k_i, 128>::k_smem;
-        if (fast_smem_fits(facts, need_smem)) {
-            if (tr == 32) launch_fast<k_fmt_nvfp4, WgemmMode::down, k_i, 32>(g, grid, stream);
-            else launch_fast<k_fmt_nvfp4, WgemmMode::down, k_i, 128>(g, grid, stream);
-            return;
-        }
-    }
-    if (fmt == weights::ExpertFormat::mxfp8) {
-        const int need_smem =
-            tr == 32 ? WgemmCfg<k_fmt_mxfp8, k_i, 32>::k_smem : WgemmCfg<k_fmt_mxfp8, k_i, 128>::k_smem;
-        if (fast_smem_fits(facts, need_smem)) {
-            if (tr == 32) launch_fast<k_fmt_mxfp8, WgemmMode::down, k_i, 32>(g, grid, stream);
-            else launch_fast<k_fmt_mxfp8, WgemmMode::down, k_i, 128>(g, grid, stream);
-            return;
-        }
-    }
+    if (try_launch_fast<WgemmMode::down, k_i>(fmt, g, tr, grid, facts, stream)) return;
 
     dispatch_generic<WgemmMode::down, k_i>(fmt, false, g, tr, grid, stream);
 }

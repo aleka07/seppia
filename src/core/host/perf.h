@@ -1,7 +1,5 @@
 #pragma once
 
-// Model- and seam-agnostic fast-path telemetry & NVTX3 RAII range (zero includes from include/seppia/).
-
 #include <cstddef>
 #include <mutex>
 #include <string>

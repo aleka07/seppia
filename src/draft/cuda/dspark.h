@@ -98,6 +98,7 @@ class Dspark final : public Drafter {
     void mark_global_written(int begin_pos, int end_pos) noexcept;
     int bucket_for(int pos) const noexcept;
     std::size_t checkpoint_total_bytes() const noexcept;
+    void transfer_checkpoint(bool save, bool transfer_global, int token_len, Stream stream);
     Proposal make_proposal() const noexcept;
 
     gpu::Facts facts_{};

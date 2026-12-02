@@ -155,13 +155,10 @@ void stage_bf16_upload(const checkpoint::Bundle& bundle, const checkpoint::Tenso
 
 void copy_small_host_pinned(void* dst_dev, const void* src_host, std::size_t bytes, Stream stream) {
     if (bytes == 0) return;
-    if (std::optional<cuda::PinnedHost> stage = cuda::try_pin(bytes)) {
-        std::memcpy(stage->data(), src_host, bytes);
-        CUDA_CHECK(cudaMemcpyAsync(dst_dev, stage->data(), bytes, cudaMemcpyHostToDevice, stream));
-        cuda::sync_setup(stream);
-        return;
-    }
-    CUDA_CHECK(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, stream));
+    std::optional<cuda::PinnedHost> stage = cuda::try_pin(bytes);
+    if (stage) std::memcpy(stage->data(), src_host, bytes);
+    CUDA_CHECK(cudaMemcpyAsync(dst_dev, stage ? stage->data() : src_host, bytes,
+                               cudaMemcpyHostToDevice, stream));
     cuda::sync_setup(stream);
 }
 
@@ -960,13 +957,13 @@ void Dspark::finish_round(std::span<const int32_t> accepted_tokens,
     commit_taps(verified_taps_bf16_dev, commit_rows, commit_start, stream);
 }
 
-void Dspark::save_checkpoint(Stream stream) {
-    last_stream_ = stream;
+void Dspark::transfer_checkpoint(bool save, bool transfer_global, int token_len, Stream stream) {
     std::size_t off = 0;
-    auto copy_d2d = [&](const void* src, std::size_t bytes) {
+    auto copy_d2d = [&](void* dev, std::size_t bytes) {
         if (bytes > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(checkpoint_buf_ + off, src, bytes, cudaMemcpyDeviceToDevice,
-                                       stream));
+            void* dst = save ? static_cast<void*>(checkpoint_buf_ + off) : dev;
+            const void* src = save ? dev : static_cast<const void*>(checkpoint_buf_ + off);
+            CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
         }
         off += bytes;
     };
@@ -979,13 +976,24 @@ void Dspark::save_checkpoint(Stream stream) {
                  std::size_t(kd::k_window) * sizeof(int32_t));
     }
     copy_d2d(f_rnn_, std::size_t(k_hidden) * sizeof(uint16_t));
-    const std::size_t live = std::size_t(std::min(length_, ctx_)) * k_global_slot_bytes;
-    if (live > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(checkpoint_buf_ + off, layers_[1].k_ctx, live,
-                                   cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(checkpoint_buf_ + off + std::size_t(ctx_) * k_global_slot_bytes,
-                                   layers_[1].v_ctx, live, cudaMemcpyDeviceToDevice, stream));
+    if (transfer_global) {
+        const std::size_t live = std::size_t(std::min(token_len, ctx_)) * k_global_slot_bytes;
+        if (live > 0) {
+            void* k_buf = checkpoint_buf_ + off;
+            void* v_buf = checkpoint_buf_ + off + std::size_t(ctx_) * k_global_slot_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(save ? k_buf : layers_[1].k_ctx,
+                                       save ? layers_[1].k_ctx : k_buf, live,
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(save ? v_buf : layers_[1].v_ctx,
+                                       save ? layers_[1].v_ctx : v_buf, live,
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
     }
+}
+
+void Dspark::save_checkpoint(Stream stream) {
+    last_stream_ = stream;
+    transfer_checkpoint(true, true, length_, stream);
     has_checkpoint_ = true;
     checkpoint_length_ = length_;
     checkpoint_clobbered_ = false;
@@ -995,34 +1003,7 @@ void Dspark::save_checkpoint(Stream stream) {
 void Dspark::restore_checkpoint(Stream stream) {
     last_stream_ = stream;
     SEPPIA_CHECK(has_checkpoint_, "draft::dspark::restore_checkpoint: no saved checkpoint");
-    std::size_t off = 0;
-    auto copy_d2d = [&](void* dst, std::size_t bytes) {
-        if (bytes > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(dst, checkpoint_buf_ + off, bytes, cudaMemcpyDeviceToDevice,
-                                       stream));
-        }
-        off += bytes;
-    };
-    for (int l : {0, 2}) {
-        copy_d2d(layers_[static_cast<std::size_t>(l)].k_ctx, k_local_ring_bytes);
-        copy_d2d(layers_[static_cast<std::size_t>(l)].v_ctx, k_local_ring_bytes);
-    }
-    for (int l : {0, 2}) {
-        copy_d2d(layers_[static_cast<std::size_t>(l)].ctx_pos,
-                 std::size_t(kd::k_window) * sizeof(int32_t));
-    }
-    copy_d2d(f_rnn_, std::size_t(k_hidden) * sizeof(uint16_t));
-    if (checkpoint_clobbered_) {
-        const std::size_t live =
-            std::size_t(std::min(checkpoint_length_, ctx_)) * k_global_slot_bytes;
-        if (live > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(layers_[1].k_ctx, checkpoint_buf_ + off, live,
-                                       cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(
-                layers_[1].v_ctx, checkpoint_buf_ + off + std::size_t(ctx_) * k_global_slot_bytes,
-                live, cudaMemcpyDeviceToDevice, stream));
-        }
-    }
+    transfer_checkpoint(false, checkpoint_clobbered_, checkpoint_length_, stream);
     length_ = checkpoint_length_;
     checkpoint_clobbered_ = false;
     has_seed_ = false;

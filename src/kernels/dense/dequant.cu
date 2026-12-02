@@ -65,28 +65,8 @@ __global__ void __launch_bounds__(256) int8_rows_kernel(const __nv_bfloat16* __r
     }
 }
 
-__global__ void __launch_bounds__(256) dequant_fp8_rows_kernel(const uint4* __restrict__ q,
-                                                               const float* __restrict__ scales,
-                                                               const int32_t* __restrict__ row_map,
-                                                               int cols, int64_t total16,
-                                                               __nv_bfloat16* __restrict__ out) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total16) return;
-    const int64_t row = (i * 16) / cols;
-    const int64_t col16 = (i * 16) % cols;
-    const int64_t phys_row = row_map ? static_cast<int64_t>(__ldg(row_map + row)) : row;
-    const float s = __ldg(scales + phys_row);
-    const uint4 u = __ldg(q + phys_row * (cols / 16) + col16 / 16);
-    float f[16];
-    fp8x::unpack_e4m3x16(u, f);
-    uint4* dst = reinterpret_cast<uint4*>(out + i * 16);
-    dst[0] = make_uint4(pack_bf16x2(f[0] * s, f[1] * s), pack_bf16x2(f[2] * s, f[3] * s),
-                        pack_bf16x2(f[4] * s, f[5] * s), pack_bf16x2(f[6] * s, f[7] * s));
-    dst[1] = make_uint4(pack_bf16x2(f[8] * s, f[9] * s), pack_bf16x2(f[10] * s, f[11] * s),
-                        pack_bf16x2(f[12] * s, f[13] * s), pack_bf16x2(f[14] * s, f[15] * s));
-}
-
-__global__ void __launch_bounds__(256) dequant_int8_rows_kernel(const uint4* __restrict__ q,
+template <bool IsFp8>
+__global__ void __launch_bounds__(256) dequant_8bit_rows_kernel(const uint4* __restrict__ q,
                                                                 const float* __restrict__ scales,
                                                                 const int32_t* __restrict__ row_map,
                                                                 int cols, int64_t total16,
@@ -96,10 +76,11 @@ __global__ void __launch_bounds__(256) dequant_int8_rows_kernel(const uint4* __r
     const int64_t row = (i * 16) / cols;
     const int64_t col16 = (i * 16) % cols;
     const int64_t phys_row = row_map ? static_cast<int64_t>(__ldg(row_map + row)) : row;
-    const float s = __ldg(scales + phys_row) * k_int8_sm_unit;
+    const float s = __ldg(scales + phys_row) * (IsFp8 ? 1.0f : k_int8_sm_unit);
     const uint4 u = __ldg(q + phys_row * (cols / 16) + col16 / 16);
     float f[16];
-    unpack_i8_sm_x16(u, f);
+    if constexpr (IsFp8) fp8x::unpack_e4m3x16(u, f);
+    else unpack_i8_sm_x16(u, f);
     uint4* dst = reinterpret_cast<uint4*>(out + i * 16);
     dst[0] = make_uint4(pack_bf16x2(f[0] * s, f[1] * s), pack_bf16x2(f[2] * s, f[3] * s),
                         pack_bf16x2(f[4] * s, f[5] * s), pack_bf16x2(f[6] * s, f[7] * s));
@@ -130,19 +111,12 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
     if (w.rows == 0) return;
     SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr, "dense::dequant_rows: null pointer");
 
-    if (w.format == weights::DenseFormat::fp8) {
-        SEPPIA_CHECK(w.scales != nullptr && (w.cols % 16 == 0), "dense::dequant_rows fp8: bad layout");
+    if (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8) {
+        SEPPIA_CHECK(w.scales != nullptr && (w.cols % 16 == 0), "dense::dequant_rows 8bit: bad layout");
         const int64_t total16 = static_cast<int64_t>(w.rows) * (w.cols / 16);
-        dequant_fp8_rows_kernel<<<static_cast<unsigned>((total16 + 255) / 256), 256, 0, stream>>>(
-            static_cast<const uint4*>(w.data), static_cast<const float*>(w.scales), w.row_map,
-            w.cols, total16, static_cast<__nv_bfloat16*>(out_bf16));
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
-    if (w.format == weights::DenseFormat::int8) {
-        SEPPIA_CHECK(w.scales != nullptr && (w.cols % 16 == 0), "dense::dequant_rows int8: bad layout");
-        const int64_t total16 = static_cast<int64_t>(w.rows) * (w.cols / 16);
-        dequant_int8_rows_kernel<<<static_cast<unsigned>((total16 + 255) / 256), 256, 0, stream>>>(
+        auto fn = w.format == weights::DenseFormat::fp8 ? dequant_8bit_rows_kernel<true>
+                                                        : dequant_8bit_rows_kernel<false>;
+        fn<<<static_cast<unsigned>((total16 + 255) / 256), 256, 0, stream>>>(
             static_cast<const uint4*>(w.data), static_cast<const float*>(w.scales), w.row_map,
             w.cols, total16, static_cast<__nv_bfloat16*>(out_bf16));
         CUDA_CHECK(cudaGetLastError());
@@ -152,52 +126,30 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
     const int64_t total8 = static_cast<int64_t>(w.rows) * (w.cols / 8);
     const unsigned grid = static_cast<unsigned>((total8 + 255) / 256);
     auto* dst = static_cast<uint4*>(out_bf16);
-
-    switch (w.format) {
-        case weights::DenseFormat::bf16:
-            dequant_tile_rows_kernel<weights::DenseFormat::bf16><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::int4:
+    auto launch = [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
+        using Tile = WeightTile<k_fmt>;
+        if constexpr (k_fmt == weights::DenseFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0),
                          "dense::dequant_rows int4: requires group_elems == 128 and cols % 128 == 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::int4><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::q4_0:
-            SEPPIA_CHECK((w.cols % 32) == 0, "dense::dequant_rows q4_0: cols % 32 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::q4_0><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::q5_0:
-            SEPPIA_CHECK((w.cols % 32) == 0, "dense::dequant_rows q5_0: cols % 32 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::q5_0><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::q8_0:
-            SEPPIA_CHECK((w.cols % 32) == 0, "dense::dequant_rows q8_0: cols % 32 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::q8_0><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::q4_k:
-            SEPPIA_CHECK((w.cols % 256) == 0, "dense::dequant_rows q4_k: cols % 256 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::q4_k><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::q5_k:
-            SEPPIA_CHECK((w.cols % 256) == 0, "dense::dequant_rows q5_k: cols % 256 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::q5_k><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::q6_k:
-            SEPPIA_CHECK((w.cols % 256) == 0, "dense::dequant_rows q6_k: cols % 256 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::q6_k><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::iq4_nl:
-            SEPPIA_CHECK((w.cols % 32) == 0, "dense::dequant_rows iq4_nl: cols % 32 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::iq4_nl><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::iq4_xs:
-            SEPPIA_CHECK((w.cols % 256) == 0, "dense::dequant_rows iq4_xs: cols % 256 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::iq4_xs><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
-        case weights::DenseFormat::mxfp4:
-            SEPPIA_CHECK((w.cols % 32) == 0, "dense::dequant_rows mxfp4: cols % 32 != 0");
-            dequant_tile_rows_kernel<weights::DenseFormat::mxfp4><<<grid, 256, 0, stream>>>(w, total8, dst);
-            break;
+        } else if constexpr (Tile::k_block_k > 8) {
+            SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, "dense::dequant_rows: bad cols alignment");
+        }
+        dequant_tile_rows_kernel<k_fmt><<<grid, 256, 0, stream>>>(w, total8, dst);
+    };
+
+    switch (w.format) {
+        case weights::DenseFormat::bf16:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{}); break;
+        case weights::DenseFormat::int4:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int4>{}); break;
+        case weights::DenseFormat::q4_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q4_0>{}); break;
+        case weights::DenseFormat::q5_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q5_0>{}); break;
+        case weights::DenseFormat::q8_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q8_0>{}); break;
+        case weights::DenseFormat::q4_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q4_k>{}); break;
+        case weights::DenseFormat::q5_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q5_k>{}); break;
+        case weights::DenseFormat::q6_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q6_k>{}); break;
+        case weights::DenseFormat::iq4_nl: launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_nl>{}); break;
+        case weights::DenseFormat::iq4_xs: launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_xs>{}); break;
+        case weights::DenseFormat::mxfp4:  launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp4>{}); break;
         default:
             SEPPIA_CHECK(false, "dense::dequant_rows: unsupported format");
     }

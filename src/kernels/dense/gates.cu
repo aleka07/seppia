@@ -43,7 +43,6 @@ struct GateCfg {
     static_assert(k_cpc <= k_nt && k_row % 16 == 0 && k_rpc == 4);
 };
 
-// Stage 1 (non_coop): row norms + down projection -> ws_down[g][m][rank * 4 .. +3].
 template <int Cl, int M>
 __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_down_kernel(GateKernelArgs a) {
     using C = GateCfg<Cl>;
@@ -144,7 +143,6 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_down_kernel(GateKerne
     }
 }
 
-// Stage 2 (non_coop): forget/gain apply + per-CTA partial sum of squares -> ws_ss & gated_dst.
 template <int Cl, int M>
 __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fg_kernel(GateKernelArgs a) {
     using C = GateCfg<Cl>;
@@ -243,7 +241,6 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fg_kernel(GateKernelA
     }
 }
 
-// Stage 3 (non_coop): deterministic sum of Cl partials + weighted RMS norm -> out_bf16.
 template <int Cl, int M>
 __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_norm_kernel(GateKernelArgs a) {
     using C = GateCfg<Cl>;
@@ -270,7 +267,6 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_norm_kernel(GateKerne
     }
 }
 
-// Single-launch fused kernel for coop_grid and cluster_reduce paths (caller Workspace::scratch, zero globals).
 template <int Cl, int M, bool UseCluster>
 __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKernelArgs a) {
     using C = GateCfg<Cl>;

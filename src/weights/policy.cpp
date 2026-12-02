@@ -1,7 +1,8 @@
 #include "seppia/weights_policy.h"
 
-#include <algorithm>
-#include <cctype>
+#include "core/host/math.h"
+#include "core/host/parse.h"
+
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -11,20 +12,6 @@
 
 namespace seppia::weights {
 namespace {
-
-std::string_view trim_ascii(std::string_view s) noexcept {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
-    return s;
-}
-
-std::string ascii_lower(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
-    }
-    return out;
-}
 
 int parse_layer_index(std::string_view token, std::string_view full_entry) {
     if (token.empty()) {
@@ -79,23 +66,11 @@ void append_runs(std::string& out, std::string_view prefix,
     }
 }
 
-uint64_t fnv1a_byte(uint64_t h, uint8_t b) noexcept {
-    constexpr uint64_t k_prime = 1099511628211ULL;
-    return (h ^ static_cast<uint64_t>(b)) * k_prime;
-}
-
-uint64_t splitmix64(uint64_t x) noexcept {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-}
-
 }  // namespace
 
 LayerOverrides parse_overrides(std::string_view spec) {
     LayerOverrides out{};
-    spec = trim_ascii(spec);
+    spec = parse::trim_ascii(spec);
     if (spec.empty()) return out;
 
     std::size_t pos = 0;
@@ -103,7 +78,7 @@ LayerOverrides parse_overrides(std::string_view spec) {
         const std::size_t comma = spec.find(',', pos);
         const std::string_view raw_entry =
             comma == std::string_view::npos ? spec.substr(pos) : spec.substr(pos, comma - pos);
-        const std::string_view entry = trim_ascii(raw_entry);
+        const std::string_view entry = parse::trim_ascii(raw_entry);
         if (entry.empty()) {
             throw std::invalid_argument("weights::parse_overrides: empty entry in '" +
                                         std::string(spec) + "'");
@@ -113,8 +88,8 @@ LayerOverrides parse_overrides(std::string_view spec) {
             throw std::invalid_argument("weights::parse_overrides: expected target:format in '" +
                                         std::string(entry) + "'");
         }
-        const std::string target = ascii_lower(trim_ascii(entry.substr(0, colon)));
-        const std::string fmt_str = ascii_lower(trim_ascii(entry.substr(colon + 1)));
+        const std::string target = parse::ascii_lower(parse::trim_ascii(entry.substr(0, colon)));
+        const std::string fmt_str = parse::ascii_lower(parse::trim_ascii(entry.substr(colon + 1)));
         const auto fmt = parse_dense(fmt_str);
         if (!fmt) {
             throw std::invalid_argument("weights::parse_overrides: unknown dense format '" +
@@ -195,22 +170,21 @@ std::string summarize(const Policy& policy) {
 }
 
 uint64_t hash(const Policy& policy) noexcept {
-    constexpr uint64_t k_offset_basis = 14695981039346656037ULL;
-    uint64_t h = k_offset_basis;
-    for (DenseFormat f : policy.wproj) h = fnv1a_byte(h, static_cast<uint8_t>(f));
-    for (DenseFormat f : policy.wo) h = fnv1a_byte(h, static_cast<uint8_t>(f));
-    for (ExpertFormat f : policy.w13_expert) h = fnv1a_byte(h, static_cast<uint8_t>(f));
-    for (ExpertFormat f : policy.w2_expert) h = fnv1a_byte(h, static_cast<uint8_t>(f));
-    h = fnv1a_byte(h, static_cast<uint8_t>(policy.head));
-    h = fnv1a_byte(h, static_cast<uint8_t>(policy.embed));
-    h = fnv1a_byte(h, static_cast<uint8_t>(policy.quant_override_dir.has_value() ? 1 : 0));
+    uint64_t h = math::k_fnv1a64_offset;
+    auto mix = [&](const void* data, std::size_t n) noexcept { h = math::fnv1a64(data, n, h); };
+    auto mix_byte = [&](uint8_t b) noexcept { mix(&b, 1); };
+    for (DenseFormat f : policy.wproj) mix_byte(static_cast<uint8_t>(f));
+    for (DenseFormat f : policy.wo) mix_byte(static_cast<uint8_t>(f));
+    for (ExpertFormat f : policy.w13_expert) mix_byte(static_cast<uint8_t>(f));
+    for (ExpertFormat f : policy.w2_expert) mix_byte(static_cast<uint8_t>(f));
+    mix_byte(static_cast<uint8_t>(policy.head));
+    mix_byte(static_cast<uint8_t>(policy.embed));
+    mix_byte(static_cast<uint8_t>(policy.quant_override_dir.has_value() ? 1 : 0));
     if (policy.quant_override_dir) {
         const auto& native = policy.quant_override_dir->native();
-        const auto* bytes = reinterpret_cast<const uint8_t*>(native.data());
-        const std::size_t n = native.size() * sizeof(std::filesystem::path::value_type);
-        for (std::size_t i = 0; i < n; ++i) h = fnv1a_byte(h, bytes[i]);
+        mix(native.data(), native.size() * sizeof(std::filesystem::path::value_type));
     }
-    return splitmix64(h);
+    return math::splitmix64(h);
 }
 
 }  // namespace seppia::weights

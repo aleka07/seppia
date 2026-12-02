@@ -74,15 +74,6 @@ __device__ __forceinline__ void unpack8_kv(uint2 u, float (&f)[8]) {
     fp8x::unpack_e4m3x4(u.y, f + 4);
 }
 
-__device__ __forceinline__ float e4m3_round(float x) {
-    return __half2float(__half(
-        __nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
-}
-
-__device__ __forceinline__ uint32_t pack_e4m3x2_f(float a, float b) {
-    return static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(a, b));
-}
-
 template <class KvVec>
 struct M1Buf {
     KvVec k[k_u];
@@ -270,7 +261,7 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
             float y[4] = {x.x * f, x.y * f, x.z * f, x.w * f};
             if constexpr (F8) {
 #pragma unroll
-                for (int e = 0; e < 4; ++e) y[e] = e4m3_round(round_bf16(y[e]));
+                for (int e = 0; e < 4; ++e) y[e] = fp8x::e4m3_round(round_bf16(y[e]));
             }
             reinterpret_cast<uint2*>(&s_nkv[kv][0][0])[lane] =
                 make_uint2(pack_bf16x2(y[0], y[1]), pack_bf16x2(y[2], y[3]));
@@ -429,8 +420,8 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
                 float f[8];
                 unpack_bf16x8(u, f);
                 reinterpret_cast<uint2*>(dst)[c8] = make_uint2(
-                    pack_e4m3x2_f(f[0], f[1]) | (pack_e4m3x2_f(f[2], f[3]) << 16),
-                    pack_e4m3x2_f(f[4], f[5]) | (pack_e4m3x2_f(f[6], f[7]) << 16));
+                    fp8x::f32x4_to_e4m3x4(f[0], f[1], f[2], f[3]),
+                    fp8x::f32x4_to_e4m3x4(f[4], f[5], f[6], f[7]));
             } else {
                 reinterpret_cast<uint4*>(dst)[c8] = u;
             }
@@ -444,7 +435,6 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
         if (!Full && g == 0 && tid == 0) p.kpos[p0 & (k_window - 1)] = p0;
     };
 
-    // Single-split FlashInfer-style writethrough: skip workspace partials and atomic counters.
     if (cs == 1) {
         for (int idx = tid; idx < k_gqa * (k_d / 4); idx += k_nt) {
             const int row = idx / (k_d / 4);

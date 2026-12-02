@@ -2,6 +2,7 @@
 #include "core/cuda/uploader.h"
 #include "core/host/check.h"
 #include "core/host/checkpoint.h"
+#include "core/host/convert.h"
 #include "core/host/math.h"
 #include "kernels/dense/dense.h"
 #include "model/cuda/data.h"
@@ -12,7 +13,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,39 +23,6 @@
 
 namespace seppia::model {
 namespace {
-
-uint16_t f32_to_bf16(float f) noexcept {
-    uint32_t w = 0;
-    std::memcpy(&w, &f, 4);
-    if ((w & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((w >> 16) | 0x40u);
-    return static_cast<uint16_t>((w + 0x7FFFu + ((w >> 16) & 1u)) >> 16);
-}
-
-uint16_t f32_to_f16(float f) noexcept {
-    uint32_t x = 0;
-    std::memcpy(&x, &f, 4);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    const uint32_t exp = (x >> 23) & 0xFFu;
-    const uint32_t frac = x & 0x7FFFFFu;
-    if (exp == 0xFFu) return static_cast<uint16_t>(sign | 0x7C00u | (frac ? 0x0200u : 0u));
-    const int e = static_cast<int>(exp) - 127 + 15;
-    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    if (e <= 0) {
-        if (e < -10) return static_cast<uint16_t>(sign);
-        const uint32_t m = frac | 0x800000u;
-        const int shift = 14 - e;
-        const uint32_t round_bit = uint32_t{1} << (shift - 1);
-        const uint32_t rounded = m + round_bit - 1u + ((m >> shift) & 1u);
-        return static_cast<uint16_t>(sign | (rounded >> shift));
-    }
-    const uint32_t rounded = frac + 0x0FFFu + ((frac >> 13) & 1u);
-    if (rounded >= 0x800000u) {
-        const int e2 = e + 1;
-        if (e2 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e2) << 10));
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | (rounded >> 13));
-}
 
 std::optional<weights::DenseFormat> storage_to_dense_format(weights::Storage s) noexcept {
     switch (s) {
@@ -530,81 +497,56 @@ class Loader {
             return ex;
         }
 
-        if (w13.storage == weights::Storage::nvfp4_ggml) {
-            constexpr std::size_t k_w13_codes =
-                static_cast<std::size_t>(k_experts) * (2 * k_inter) * (k_hidden / 2);
-            constexpr std::size_t k_w13_scales =
-                static_cast<std::size_t>(k_experts) * (2 * k_inter) * (k_hidden / 16);
-            std::vector<uint8_t> codes(k_w13_codes);
-            std::vector<uint8_t> scales(k_w13_scales);
-            reorder_nvfp4_gate_up_experts(w13.data, k_experts, k_inter, k_hidden, codes.data(),
-                                          scales.data());
-            void* d_codes = heap_.alloc(codes.size(), 256);
-            void* d_scales = heap_.alloc(scales.size(), 256);
-            CUDA_CHECK(cudaMemcpyAsync(d_codes, codes.data(), codes.size(), cudaMemcpyHostToDevice,
-                                       stream_));
-            CUDA_CHECK(cudaMemcpyAsync(d_scales, scales.data(), scales.size(),
-                                       cudaMemcpyHostToDevice, stream_));
-            std::vector<float> gguf_sc;
-            const std::string sc_name = gguf_scale_name(w13.name);
-            if (bundle_.contains(sc_name)) gguf_sc = bundle_.read_f32(sc_name);
-            std::vector<float> factors(k_experts);
-            resolve_nvfp4_factors(gguf_sc, k_experts, factors);
-            ex.w13 = d_codes;
-            ex.w13_scale = d_scales;
-            ex.w13_factor = upload_f32(factors);
-            ex.w13_format = weights::ExpertFormat::nvfp4;
-            ex.gate_up = weights::GateUpLayout::interleaved;
-        } else {
-            ex.gate_up = weights::GateUpLayout::split;
-            if (is_float_storage(w13.storage) && w13.storage != weights::Storage::bf16) {
-                const std::vector<float> fvals = bundle_.read_f32(w13.name);
-                ex.w13 = upload_bf16_from_f32(fvals);
-                ex.w13_format = weights::ExpertFormat::bf16;
-            } else {
-                const auto fmt = storage_to_expert_format(w13.storage);
-                SEPPIA_CHECK(fmt.has_value(), "weights: unsupported gguf w13 expert format");
-                ex.w13 = raw_upload(w13);
-                ex.w13_format = *fmt;
+        auto load_gguf_expert = [&](const checkpoint::TensorInfo& t, int rows, int cols,
+                                    auto&& reorder_fn, const void*& out_w, const void*& out_sc,
+                                    const float*& out_fac, weights::ExpertFormat& out_fmt) {
+            if (t.storage == weights::Storage::nvfp4_ggml) {
+                std::vector<uint8_t> codes(static_cast<std::size_t>(k_experts) * rows * (cols / 2));
+                std::vector<uint8_t> scales(static_cast<std::size_t>(k_experts) * rows * (cols / 16));
+                reorder_fn(t.data, codes.data(), scales.data());
+                void* d_codes = heap_.alloc(codes.size(), 256);
+                void* d_scales = heap_.alloc(scales.size(), 256);
+                CUDA_CHECK(cudaMemcpyAsync(d_codes, codes.data(), codes.size(),
+                                           cudaMemcpyHostToDevice, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(d_scales, scales.data(), scales.size(),
+                                           cudaMemcpyHostToDevice, stream_));
+                std::vector<float> gguf_sc;
+                const std::string sc_name = gguf_scale_name(t.name);
+                if (bundle_.contains(sc_name)) gguf_sc = bundle_.read_f32(sc_name);
+                std::vector<float> factors(k_experts);
+                resolve_nvfp4_factors(gguf_sc, k_experts, factors);
+                out_w = d_codes;
+                out_sc = d_scales;
+                out_fac = upload_f32(factors);
+                out_fmt = weights::ExpertFormat::nvfp4;
+                return;
             }
-        }
+            if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
+                out_w = upload_bf16_from_f32(bundle_.read_f32(t.name));
+                out_fmt = weights::ExpertFormat::bf16;
+                return;
+            }
+            const auto fmt = storage_to_expert_format(t.storage);
+            SEPPIA_CHECK(fmt.has_value(), "weights: unsupported gguf expert format");
+            out_w = raw_upload(t);
+            out_fmt = *fmt;
+        };
 
-        if (w2.storage == weights::Storage::nvfp4_ggml) {
-            constexpr std::size_t k_w2_codes =
-                static_cast<std::size_t>(k_experts) * k_hidden * (k_inter / 2);
-            constexpr std::size_t k_w2_scales =
-                static_cast<std::size_t>(k_experts) * k_hidden * (k_inter / 16);
-            std::vector<uint8_t> codes(k_w2_codes);
-            std::vector<uint8_t> scales(k_w2_scales);
-            reorder_nvfp4_down_experts(w2.data, k_experts, k_hidden, k_inter, codes.data(),
-                                       scales.data());
-            void* d_codes = heap_.alloc(codes.size(), 256);
-            void* d_scales = heap_.alloc(scales.size(), 256);
-            CUDA_CHECK(cudaMemcpyAsync(d_codes, codes.data(), codes.size(), cudaMemcpyHostToDevice,
-                                       stream_));
-            CUDA_CHECK(cudaMemcpyAsync(d_scales, scales.data(), scales.size(),
-                                       cudaMemcpyHostToDevice, stream_));
-            std::vector<float> gguf_sc;
-            const std::string sc_name = gguf_scale_name(w2.name);
-            if (bundle_.contains(sc_name)) gguf_sc = bundle_.read_f32(sc_name);
-            std::vector<float> factors(k_experts);
-            resolve_nvfp4_factors(gguf_sc, k_experts, factors);
-            ex.w2 = d_codes;
-            ex.w2_scale = d_scales;
-            ex.w2_factor = upload_f32(factors);
-            ex.w2_format = weights::ExpertFormat::nvfp4;
-        } else {
-            if (is_float_storage(w2.storage) && w2.storage != weights::Storage::bf16) {
-                const std::vector<float> fvals = bundle_.read_f32(w2.name);
-                ex.w2 = upload_bf16_from_f32(fvals);
-                ex.w2_format = weights::ExpertFormat::bf16;
-            } else {
-                const auto fmt = storage_to_expert_format(w2.storage);
-                SEPPIA_CHECK(fmt.has_value(), "weights: unsupported gguf w2 expert format");
-                ex.w2 = raw_upload(w2);
-                ex.w2_format = *fmt;
-            }
-        }
+        ex.gate_up = (w13.storage == weights::Storage::nvfp4_ggml)
+                         ? weights::GateUpLayout::interleaved
+                         : weights::GateUpLayout::split;
+        load_gguf_expert(
+            w13, 2 * k_inter, k_hidden,
+            [](const void* src, uint8_t* codes, uint8_t* scales) {
+                reorder_nvfp4_gate_up_experts(src, k_experts, k_inter, k_hidden, codes, scales);
+            },
+            ex.w13, ex.w13_scale, ex.w13_factor, ex.w13_format);
+        load_gguf_expert(
+            w2, k_hidden, k_inter,
+            [](const void* src, uint8_t* codes, uint8_t* scales) {
+                reorder_nvfp4_down_experts(src, k_experts, k_hidden, k_inter, codes, scales);
+            },
+            ex.w2, ex.w2_scale, ex.w2_factor, ex.w2_format);
         return ex;
     }
 

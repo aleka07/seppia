@@ -393,50 +393,30 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
                  "dense::head_logits: invalid argument");
     const auto* xs = static_cast<const uint16_t*>(x_bf16);
     const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
-    switch (w.format) {
-        case weights::DenseFormat::bf16:
-            head_logits_kernel<weights::DenseFormat::bf16><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::fp8:
-            SEPPIA_CHECK(w.scales != nullptr, "dense::head_logits fp8: scales required");
-            head_logits_kernel<weights::DenseFormat::fp8><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::int8:
-            SEPPIA_CHECK(w.scales != nullptr, "dense::head_logits int8: scales required");
-            head_logits_kernel<weights::DenseFormat::int8><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::int4:
+    auto launch = [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
+        if constexpr (k_fmt == weights::DenseFormat::fp8 || k_fmt == weights::DenseFormat::int8) {
+            SEPPIA_CHECK(w.scales != nullptr, "dense::head_logits: scales required");
+        } else if constexpr (k_fmt == weights::DenseFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr,
                          "dense::head_logits int4: requires group_elems == 128");
-            head_logits_kernel<weights::DenseFormat::int4><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::q4_0:
-            head_logits_kernel<weights::DenseFormat::q4_0><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::q5_0:
-            head_logits_kernel<weights::DenseFormat::q5_0><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::q8_0:
-            head_logits_kernel<weights::DenseFormat::q8_0><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::q4_k:
-            head_logits_kernel<weights::DenseFormat::q4_k><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::q5_k:
-            head_logits_kernel<weights::DenseFormat::q5_k><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::q6_k:
-            head_logits_kernel<weights::DenseFormat::q6_k><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::iq4_nl:
-            head_logits_kernel<weights::DenseFormat::iq4_nl><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::iq4_xs:
-            head_logits_kernel<weights::DenseFormat::iq4_xs><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
-        case weights::DenseFormat::mxfp4:
-            head_logits_kernel<weights::DenseFormat::mxfp4><<<grid, 256, 0, stream>>>(xs, w, out);
-            break;
+        }
+        head_logits_kernel<k_fmt><<<grid, 256, 0, stream>>>(xs, w, out);
+    };
+    switch (w.format) {
+        case weights::DenseFormat::bf16:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{}); break;
+        case weights::DenseFormat::fp8:    launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8>{}); break;
+        case weights::DenseFormat::int8:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int8>{}); break;
+        case weights::DenseFormat::int4:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int4>{}); break;
+        case weights::DenseFormat::q4_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q4_0>{}); break;
+        case weights::DenseFormat::q5_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q5_0>{}); break;
+        case weights::DenseFormat::q8_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q8_0>{}); break;
+        case weights::DenseFormat::q4_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q4_k>{}); break;
+        case weights::DenseFormat::q5_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q5_k>{}); break;
+        case weights::DenseFormat::q6_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q6_k>{}); break;
+        case weights::DenseFormat::iq4_nl: launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_nl>{}); break;
+        case weights::DenseFormat::iq4_xs: launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_xs>{}); break;
+        case weights::DenseFormat::mxfp4:  launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp4>{}); break;
         default:
             SEPPIA_CHECK(false, "dense::head_logits: unsupported format");
     }

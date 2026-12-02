@@ -81,4 +81,14 @@ __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float lo, float hi) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t f32x4_to_e4m3x4(float a, float b, float c, float d) {
+    return static_cast<uint32_t>(f32x2_to_e4m3x2(a, b)) |
+           (static_cast<uint32_t>(f32x2_to_e4m3x2(c, d)) << 16);
+}
+
+__device__ __forceinline__ float e4m3_round(float x) {
+    return __half2float(__half(
+        __nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
+}
+
 }  // namespace seppia::kernels::fp8x

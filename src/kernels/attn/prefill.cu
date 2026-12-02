@@ -549,8 +549,7 @@ __global__ void __launch_bounds__(256) prep_kernel(const Prep p) {
         }
         void* dst = kv == 0 ? p.k_out : p.v_out;
         if (p.out_fp8) {
-            const uint32_t b = static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(y[0], y[1])) |
-                               (static_cast<uint32_t>(fp8x::f32x2_to_e4m3x2(y[2], y[3])) << 16);
+            const uint32_t b = fp8x::f32x4_to_e4m3x4(y[0], y[1], y[2], y[3]);
             *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst) +
                                          static_cast<std::size_t>(t) * k_conv_c + c) = b;
         } else {

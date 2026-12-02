@@ -275,6 +275,34 @@ std::vector<std::int32_t> read_gguf_token_types(const gguf::File& file, std::siz
   return {};
 }
 
+void insert_merge_pair(BpeMergeTable& merges, const StringIdMap& by_symbol, std::string_view left,
+                       std::string_view right, std::string& merged, std::int32_t rank,
+                       const char* prefix) {
+  merged.clear();
+  merged.reserve(left.size() + right.size());
+  merged.append(left);
+  merged.append(right);
+  const auto l = by_symbol.find(left);
+  const auto r = by_symbol.find(right);
+  const auto m = by_symbol.find(std::string_view(merged));
+  if (l == by_symbol.end() || r == by_symbol.end() || m == by_symbol.end()) {
+    throw std::invalid_argument(std::string(prefix) + "merge references a symbol outside the vocabulary");
+  }
+  if (!merges.insert(pair_key(l->second, r->second), rank, m->second)) {
+    throw std::invalid_argument(std::string(prefix) + "duplicate merge");
+  }
+}
+
+void populate_byte_ids(std::array<std::int32_t, 256>& byte_ids, const StringIdMap& by_symbol,
+                       const std::array<std::int32_t, 256>& b2c, const char* prefix) {
+  for (int b = 0; b < 256; ++b) {
+    const std::string sym = uni::codepoint_to_utf8(b2c[static_cast<std::size_t>(b)]);
+    const auto it = by_symbol.find(std::string_view(sym));
+    if (it == by_symbol.end()) throw std::invalid_argument(std::string(prefix) + "byte token missing");
+    byte_ids[static_cast<std::size_t>(b)] = it->second;
+  }
+}
+
 }  // namespace
 
 void BpeMergeTable::reset(std::size_t rule_count) {
@@ -385,26 +413,9 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
       left = pair.substr(0, space);
       right = pair.substr(space + 1);
     }
-    merged.clear();
-    merged.reserve(left.size() + right.size());
-    merged.append(left);
-    merged.append(right);
-    const auto l = by_symbol.find(left);
-    const auto r = by_symbol.find(right);
-    const auto m = by_symbol.find(std::string_view(merged));
-    if (l == by_symbol.end() || r == by_symbol.end() || m == by_symbol.end()) {
-      throw std::invalid_argument("tokenizer.json: merge references a symbol outside the vocabulary");
-    }
-    if (!tok.merges_.insert(pair_key(l->second, r->second), rank++, m->second)) {
-      throw std::invalid_argument("tokenizer.json: duplicate merge");
-    }
+    insert_merge_pair(tok.merges_, by_symbol, left, right, merged, rank++, "tokenizer.json: ");
   }
-  for (int b = 0; b < 256; ++b) {
-    const std::string sym = uni::codepoint_to_utf8(b2c[static_cast<std::size_t>(b)]);
-    const auto it = by_symbol.find(std::string_view(sym));
-    if (it == by_symbol.end()) throw std::invalid_argument("tokenizer.json: byte token missing");
-    tok.byte_ids_[static_cast<std::size_t>(b)] = it->second;
-  }
+  populate_byte_ids(tok.byte_ids_, by_symbol, b2c, "tokenizer.json: ");
   return tok;
 }
 
@@ -482,30 +493,13 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
       if (space == std::string_view::npos) throw std::invalid_argument("gguf: malformed merge");
       const std::string_view left = sv.substr(0, space);
       const std::string_view right = sv.substr(space + 1);
-      merged.clear();
-      merged.reserve(left.size() + right.size());
-      merged.append(left);
-      merged.append(right);
-      const auto l = by_symbol.find(left);
-      const auto r = by_symbol.find(right);
-      const auto m = by_symbol.find(std::string_view(merged));
-      if (l == by_symbol.end() || r == by_symbol.end() || m == by_symbol.end()) {
-        throw std::invalid_argument("gguf: merge references a symbol outside the vocabulary");
-      }
-      if (!tok.merges_.insert(pair_key(l->second, r->second), rank++, m->second)) {
-        throw std::invalid_argument("gguf: duplicate merge");
-      }
+      insert_merge_pair(tok.merges_, by_symbol, left, right, merged, rank++, "gguf: ");
     }
   } else {
     tok.merges_.reset(0);
   }
 
-  for (int b = 0; b < 256; ++b) {
-    const std::string sym = uni::codepoint_to_utf8(b2c[static_cast<std::size_t>(b)]);
-    const auto it = by_symbol.find(std::string_view(sym));
-    if (it == by_symbol.end()) throw std::invalid_argument("gguf: byte token missing");
-    tok.byte_ids_[static_cast<std::size_t>(b)] = it->second;
-  }
+  populate_byte_ids(tok.byte_ids_, by_symbol, b2c, "gguf: ");
   return tok;
 }
 

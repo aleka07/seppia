@@ -390,7 +390,6 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
 
 #undef SEPPIA_GEMV_MMA_BOUNDS
 
-// Generic WeightTile<Fmt> warp-per-row GEMV covering GPTQ INT4 and all GGUF K/IQ/MXFP4 formats.
 template <weights::DenseFormat Fmt, int M, class Epi, bool Gather>
 __global__ void __launch_bounds__(256) gemv_tile_kernel(weights::Dense w, uint32_t zero_opaque,
                                                         Epi epi) {
@@ -574,6 +573,19 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
     }
 }
 
+template <int K, int Block, int SplitK, int Uq, template <int> class Epi, bool AllowInt8TcHint,
+          class Make>
+void dispatch_gemv(const weights::Dense& w, int m, const gpu::Facts& facts,
+                   const gpu::Paths& paths, Stream stream, Make make) {
+    if (w.row_map != nullptr) {
+        dispatch_gemv_impl<K, Block, SplitK, Uq, Epi, true, AllowInt8TcHint>(w, m, facts, paths,
+                                                                            stream, make);
+    } else {
+        dispatch_gemv_impl<K, Block, SplitK, Uq, Epi, false, AllowInt8TcHint>(w, m, facts, paths,
+                                                                             stream, make);
+    }
+}
+
 }  // namespace
 
 void proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments, int nseg,
@@ -584,13 +596,8 @@ void proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segme
         constexpr int MM = decltype(mc)::value;
         return ProjEpi<MM>{static_cast<const __nv_bfloat16*>(xin_bf16), segments, nseg, w.rows, out};
     };
-    if (w.row_map != nullptr) {
-        dispatch_gemv_impl<k_h, 256, k_proj_splitk, k_mma_u_q, ProjEpi, true, true>(
-            w, m, facts, paths, stream, make);
-    } else {
-        dispatch_gemv_impl<k_h, 256, k_proj_splitk, k_mma_u_q, ProjEpi, false, true>(
-            w, m, facts, paths, stream, make);
-    }
+    dispatch_gemv<k_h, 256, k_proj_splitk, k_mma_u_q, ProjEpi, true>(w, m, facts, paths, stream,
+                                                                     make);
 }
 
 void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
@@ -615,13 +622,8 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
         constexpr int MM = decltype(mc)::value;
         return HeadEpi<MM>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out};
     };
-    if (w.row_map != nullptr) {
-        dispatch_gemv_impl<k_h, 256, k_head_splitk, k_mma_u_q, HeadEpi, true, false>(
-            w, m, facts, paths, stream, make);
-    } else {
-        dispatch_gemv_impl<k_h, 256, k_head_splitk, k_mma_u_q, HeadEpi, false, false>(
-            w, m, facts, paths, stream, make);
-    }
+    dispatch_gemv<k_h, 256, k_head_splitk, k_mma_u_q, HeadEpi, false>(w, m, facts, paths, stream,
+                                                                      make);
 }
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
@@ -633,29 +635,12 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
         return GemvEpi<MM>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out};
     };
     if (k == 2304) {
-        if (w.row_map != nullptr) {
-            dispatch_gemv_impl<2304, 256, k_proj_splitk, k_mma_u_q, GemvEpi, true, false>(
-                w, m, facts, paths, stream, make);
-        } else {
-            dispatch_gemv_impl<2304, 256, k_proj_splitk, k_mma_u_q, GemvEpi, false, false>(
-                w, m, facts, paths, stream, make);
-        }
+        dispatch_gemv<2304, 256, k_proj_splitk, k_mma_u_q, GemvEpi, false>(w, m, facts, paths,
+                                                                           stream, make);
     } else if (k == 3072) {
-        if (w.row_map != nullptr) {
-            dispatch_gemv_impl<3072, 32, 16, k_mma_u_q, GemvEpi, true, false>(
-                w, m, facts, paths, stream, make);
-        } else {
-            dispatch_gemv_impl<3072, 32, 16, k_mma_u_q, GemvEpi, false, false>(
-                w, m, facts, paths, stream, make);
-        }
+        dispatch_gemv<3072, 32, 16, k_mma_u_q, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else if (k == 9216) {
-        if (w.row_map != nullptr) {
-            dispatch_gemv_impl<9216, 0, 16, k_mma_u_q, GemvEpi, true, false>(
-                w, m, facts, paths, stream, make);
-        } else {
-            dispatch_gemv_impl<9216, 0, 16, k_mma_u_q, GemvEpi, false, false>(
-                w, m, facts, paths, stream, make);
-        }
+        dispatch_gemv<9216, 0, 16, k_mma_u_q, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else {
         SEPPIA_CHECK(w.format != weights::DenseFormat::bf16 &&
                          w.format != weights::DenseFormat::fp8 &&

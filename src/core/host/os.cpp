@@ -143,12 +143,13 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
     }
 }
 
-std::vector<std::byte> read_file(const std::filesystem::path& path) {
+template <class Out>
+Out read_stream(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) throw std::runtime_error(path.string() + ": cannot open");
     const std::streamoff sz = in.tellg();
     if (sz < 0) throw std::runtime_error(path.string() + ": cannot determine size");
-    std::vector<std::byte> out(static_cast<std::size_t>(sz));
+    Out out(static_cast<std::size_t>(sz), typename Out::value_type{});
     in.seekg(0, std::ios::beg);
     if (sz > 0 && !in.read(reinterpret_cast<char*>(out.data()), sz)) {
         throw std::runtime_error(path.string() + ": read failed");
@@ -156,18 +157,11 @@ std::vector<std::byte> read_file(const std::filesystem::path& path) {
     return out;
 }
 
-std::string read_text(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) throw std::runtime_error(path.string() + ": cannot open");
-    const std::streamoff sz = in.tellg();
-    if (sz < 0) throw std::runtime_error(path.string() + ": cannot determine size");
-    std::string out(static_cast<std::size_t>(sz), '\0');
-    in.seekg(0, std::ios::beg);
-    if (sz > 0 && !in.read(out.data(), sz)) {
-        throw std::runtime_error(path.string() + ": read failed");
-    }
-    return out;
+std::vector<std::byte> read_file(const std::filesystem::path& path) {
+    return read_stream<std::vector<std::byte>>(path);
 }
+
+std::string read_text(const std::filesystem::path& path) { return read_stream<std::string>(path); }
 
 void* alloc_hugepage(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("os::alloc_hugepage: size must be nonzero");

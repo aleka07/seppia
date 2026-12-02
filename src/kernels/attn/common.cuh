@@ -49,19 +49,6 @@ constexpr std::size_t part_bytes(int max_m) noexcept {
     return static_cast<std::size_t>(k_hkv) * k_max_splits * k_gqa * max_m * k_pstr * sizeof(float);
 }
 
-constexpr std::size_t stage_kv_bytes(int max_m) noexcept {
-    return static_cast<std::size_t>(k_hkv) * 2 * max_m * k_d * sizeof(uint16_t);
-}
-
-constexpr std::size_t scratch_bytes_for(int max_m) noexcept {
-    return math::align_up(part_bytes(max_m) + stage_kv_bytes(max_m), std::size_t{256});
-}
-
-constexpr std::size_t counter_bytes_min() noexcept {
-    return std::size_t{256};
-}
-
-// Fixed splitmix64 +/-1 Hadamard diagonal signs shared by pack, decode, and prefill.
 inline constexpr uint64_t k_sign_lo = math::splitmix64(0x534841444B560001ULL);
 inline constexpr uint64_t k_sign_hi = math::splitmix64(0x534841444B560002ULL);
 

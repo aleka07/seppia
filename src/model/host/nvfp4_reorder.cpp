@@ -1,5 +1,7 @@
 #include "model/host/nvfp4_reorder.h"
 
+#include "core/host/convert.h"
+
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -260,22 +262,7 @@ void dequant_nvfp4_ggml(const uint8_t* src, int cols, float* out, float global_s
 
 }  // namespace
 
-float f16_to_f32(uint16_t bits) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(bits >> 15) << 31;
-    const uint32_t exp = (bits >> 10) & 0x1Fu;
-    const uint32_t mant = bits & 0x3FFu;
-    if (exp == 0) {
-        if (mant == 0) return std::bit_cast<float>(sign);
-        const float val = static_cast<float>(mant) * (1.0f / 16777216.0f);
-        return sign ? -val : val;
-    }
-    if (exp == 31) {
-        const uint32_t out = sign | 0x7F800000u | (mant << 13);
-        return std::bit_cast<float>(out);
-    }
-    const uint32_t out = sign | ((exp + 112u) << 23) | (mant << 13);
-    return std::bit_cast<float>(out);
-}
+float f16_to_f32(uint16_t bits) noexcept { return seppia::f16_to_f32(bits); }
 
 float ue4m3_to_f32(uint8_t bits) noexcept {
     const uint8_t mag = bits & 0x7Fu;
