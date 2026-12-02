@@ -227,6 +227,21 @@ __device__ __forceinline__ float gate_blend(float h, float msg, float f, float g
     return __fadd_rn(__fmul_rn(__fsub_rn(1.0f, tanh_fast(f)), h), __fmul_rn(tanh_fast(g), msg));
 }
 
+__device__ __forceinline__ float4 gate_blend4(const float* h, const float* msg, const float* f,
+                                              const float* gn, std::size_t off, uint64_t pol,
+                                              float& ss) {
+    const float4 h4 = __ldg(reinterpret_cast<const float4*>(h + off));
+    const float4 m4 = ld_f4_stream_first(msg + off, pol);
+    const float4 f4 = ld_f4_stream_first(f + off, pol);
+    const float4 g4 = ld_f4_stream_first(gn + off, pol);
+    const float4 y = make_float4(gate_blend(h4.x, m4.x, f4.x, g4.x),
+                                 gate_blend(h4.y, m4.y, f4.y, g4.y),
+                                 gate_blend(h4.z, m4.z, f4.z, g4.z),
+                                 gate_blend(h4.w, m4.w, f4.w, g4.w));
+    ss += dot4_r(y, y);
+    return y;
+}
+
 __global__ void __launch_bounds__(k_row_t8)
 gate_apply_kernel(const float* __restrict__ h, const float* __restrict__ msg,
                   const float* __restrict__ f, const float* __restrict__ gn,
@@ -240,38 +255,9 @@ gate_apply_kernel(const float* __restrict__ h, const float* __restrict__ msg,
     const int c4_1 = c4_0 + 32;
     const std::size_t row = static_cast<std::size_t>(blockIdx.x) * k_h;
 
-    float y0, y1, y2, y3, y4, y5, y6, y7;
     float ss = 0.0f;
-    {
-        const std::size_t off = row + static_cast<std::size_t>(c4_0) * 4;
-        const float4 h4 = __ldg(reinterpret_cast<const float4*>(h + off));
-        const float4 m4 = ld_f4_stream_first(msg + off, pol);
-        const float4 f4 = ld_f4_stream_first(f + off, pol);
-        const float4 g4 = ld_f4_stream_first(gn + off, pol);
-        y0 = gate_blend(h4.x, m4.x, f4.x, g4.x);
-        y1 = gate_blend(h4.y, m4.y, f4.y, g4.y);
-        y2 = gate_blend(h4.z, m4.z, f4.z, g4.z);
-        y3 = gate_blend(h4.w, m4.w, f4.w, g4.w);
-        ss += y0 * y0;
-        ss += y1 * y1;
-        ss += y2 * y2;
-        ss += y3 * y3;
-    }
-    {
-        const std::size_t off = row + static_cast<std::size_t>(c4_1) * 4;
-        const float4 h4 = __ldg(reinterpret_cast<const float4*>(h + off));
-        const float4 m4 = ld_f4_stream_first(msg + off, pol);
-        const float4 f4 = ld_f4_stream_first(f + off, pol);
-        const float4 g4 = ld_f4_stream_first(gn + off, pol);
-        y4 = gate_blend(h4.x, m4.x, f4.x, g4.x);
-        y5 = gate_blend(h4.y, m4.y, f4.y, g4.y);
-        y6 = gate_blend(h4.z, m4.z, f4.z, g4.z);
-        y7 = gate_blend(h4.w, m4.w, f4.w, g4.w);
-        ss += y4 * y4;
-        ss += y5 * y5;
-        ss += y6 * y6;
-        ss += y7 * y7;
-    }
+    const float4 y0 = gate_blend4(h, msg, f, gn, row + static_cast<std::size_t>(c4_0) * 4, pol, ss);
+    const float4 y1 = gate_blend4(h, msg, f, gn, row + static_cast<std::size_t>(c4_1) * 4, pol, ss);
 
     ss = warp_reduce_sum(ss);
     if (lane == 0) red[warp] = ss;
@@ -283,10 +269,10 @@ gate_apply_kernel(const float* __restrict__ h, const float* __restrict__ msg,
     const auto* nw4 = reinterpret_cast<const float4*>(norm_w);
     const float4 w0 = __ldg(nw4 + c4_0);
     const float4 w1 = __ldg(nw4 + c4_1);
-    const uint2 p0 = make_uint2(pack_bf16x2(y0 * r * w0.x, y1 * r * w0.y),
-                                pack_bf16x2(y2 * r * w0.z, y3 * r * w0.w));
-    const uint2 p1 = make_uint2(pack_bf16x2(y4 * r * w1.x, y5 * r * w1.y),
-                                pack_bf16x2(y6 * r * w1.z, y7 * r * w1.w));
+    const uint2 p0 = make_uint2(pack_bf16x2(y0.x * r * w0.x, y0.y * r * w0.y),
+                                pack_bf16x2(y0.z * r * w0.z, y0.w * r * w0.w));
+    const uint2 p1 = make_uint2(pack_bf16x2(y1.x * r * w1.x, y1.y * r * w1.y),
+                                pack_bf16x2(y1.z * r * w1.z, y1.w * r * w1.w));
     reinterpret_cast<uint4*>(out + row)[tid] = pack_bf16x4_pair_to_u4(p0, p1, lane);
 }
 
@@ -364,6 +350,30 @@ __device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, flo
     return cvt(a) | (cvt(b) << 8) | (cvt(c) << 16) | (cvt(d) << 24);
 }
 
+template <bool IsFp8>
+__device__ __forceinline__ uint4 pack_act_8bit_u4(const float (&f0)[8], const float (&f1)[8],
+                                                  float inv_s) {
+    if constexpr (IsFp8) {
+        return make_uint4(
+            fp8x::f32x4_to_e4m3x4(f0[0] * inv_s, f0[1] * inv_s, f0[2] * inv_s, f0[3] * inv_s),
+            fp8x::f32x4_to_e4m3x4(f0[4] * inv_s, f0[5] * inv_s, f0[6] * inv_s, f0[7] * inv_s),
+            fp8x::f32x4_to_e4m3x4(f1[0] * inv_s, f1[1] * inv_s, f1[2] * inv_s, f1[3] * inv_s),
+            fp8x::f32x4_to_e4m3x4(f1[4] * inv_s, f1[5] * inv_s, f1[6] * inv_s, f1[7] * inv_s));
+    }
+    return make_uint4(f32x4_to_i8x4(f0[0], f0[1], f0[2], f0[3], inv_s),
+                      f32x4_to_i8x4(f0[4], f0[5], f0[6], f0[7], inv_s),
+                      f32x4_to_i8x4(f1[0], f1[1], f1[2], f1[3], inv_s),
+                      f32x4_to_i8x4(f1[4], f1[5], f1[6], f1[7], inv_s));
+}
+
+__device__ __forceinline__ uint4 pack_scaled_bf16x8_u4(const float (&f)[8], float rs, float4 cs0,
+                                                       float4 cs1) {
+    return make_uint4(pack_bf16x2(f[0] * (rs * cs0.x), f[1] * (rs * cs0.y)),
+                      pack_bf16x2(f[2] * (rs * cs0.z), f[3] * (rs * cs0.w)),
+                      pack_bf16x2(f[4] * (rs * cs1.x), f[5] * (rs * cs1.y)),
+                      pack_bf16x2(f[6] * (rs * cs1.z), f[7] * (rs * cs1.w)));
+}
+
 template <bool IsFp8, int BlockThreads>
 __global__ void __launch_bounds__(BlockThreads)
 quantize_act_8bit_fast_kernel(const uint16_t* __restrict__ x, int slots, int slot_rows,
@@ -414,18 +424,7 @@ quantize_act_8bit_fast_kernel(const uint16_t* __restrict__ x, int slots, int slo
     if (tid == 0) scales[out_row] = s;
     if (tid >= cols16) return;
 
-    if constexpr (IsFp8) {
-        qr[tid] = make_uint4(
-            fp8x::f32x4_to_e4m3x4(f0[0] * inv_s, f0[1] * inv_s, f0[2] * inv_s, f0[3] * inv_s),
-            fp8x::f32x4_to_e4m3x4(f0[4] * inv_s, f0[5] * inv_s, f0[6] * inv_s, f0[7] * inv_s),
-            fp8x::f32x4_to_e4m3x4(f1[0] * inv_s, f1[1] * inv_s, f1[2] * inv_s, f1[3] * inv_s),
-            fp8x::f32x4_to_e4m3x4(f1[4] * inv_s, f1[5] * inv_s, f1[6] * inv_s, f1[7] * inv_s));
-    } else {
-        qr[tid] = make_uint4(f32x4_to_i8x4(f0[0], f0[1], f0[2], f0[3], inv_s),
-                             f32x4_to_i8x4(f0[4], f0[5], f0[6], f0[7], inv_s),
-                             f32x4_to_i8x4(f1[0], f1[1], f1[2], f1[3], inv_s),
-                             f32x4_to_i8x4(f1[4], f1[5], f1[6], f1[7], inv_s));
-    }
+    qr[tid] = pack_act_8bit_u4<IsFp8>(f0, f1, inv_s);
 }
 
 template <bool IsFp8>
@@ -470,18 +469,7 @@ quantize_act_8bit_kernel(const uint16_t* __restrict__ x, int slots, int slot_row
         float f0[8], f1[8];
         unpack_bf16x8(v0, f0);
         unpack_bf16x8(v1, f1);
-        if constexpr (IsFp8) {
-            qr[i] = make_uint4(
-                fp8x::f32x4_to_e4m3x4(f0[0] * inv_s, f0[1] * inv_s, f0[2] * inv_s, f0[3] * inv_s),
-                fp8x::f32x4_to_e4m3x4(f0[4] * inv_s, f0[5] * inv_s, f0[6] * inv_s, f0[7] * inv_s),
-                fp8x::f32x4_to_e4m3x4(f1[0] * inv_s, f1[1] * inv_s, f1[2] * inv_s, f1[3] * inv_s),
-                fp8x::f32x4_to_e4m3x4(f1[4] * inv_s, f1[5] * inv_s, f1[6] * inv_s, f1[7] * inv_s));
-        } else {
-            qr[i] = make_uint4(f32x4_to_i8x4(f0[0], f0[1], f0[2], f0[3], inv_s),
-                               f32x4_to_i8x4(f0[4], f0[5], f0[6], f0[7], inv_s),
-                               f32x4_to_i8x4(f1[0], f1[1], f1[2], f1[3], inv_s),
-                               f32x4_to_i8x4(f1[4], f1[5], f1[6], f1[7], inv_s));
-        }
+        qr[i] = pack_act_8bit_u4<IsFp8>(f0, f1, inv_s);
     }
 }
 
@@ -509,10 +497,7 @@ scale_bf16_kernel(uint16_t* __restrict__ y, int ldy, const float* __restrict__ r
     uint4* p = reinterpret_cast<uint4*>(y + static_cast<std::size_t>(r) * ldy) + c8;
     float f[8];
     unpack_bf16x8(*p, f);
-    *p = make_uint4(pack_bf16x2(f[0] * (rs * cs0.x), f[1] * (rs * cs0.y)),
-                    pack_bf16x2(f[2] * (rs * cs0.z), f[3] * (rs * cs0.w)),
-                    pack_bf16x2(f[4] * (rs * cs1.x), f[5] * (rs * cs1.y)),
-                    pack_bf16x2(f[6] * (rs * cs1.z), f[7] * (rs * cs1.w)));
+    *p = pack_scaled_bf16x8_u4(f, rs, cs0, cs1);
 }
 
 __global__ void __launch_bounds__(128)
@@ -531,14 +516,11 @@ scale_i32_to_bf16_kernel(const int32_t* __restrict__ src, int src_ld, uint16_t* 
     const int4 a = ld_i4_l2_first(s4 + 2 * c8, pol);
     const int4 b = ld_i4_l2_first(s4 + 2 * c8 + 1, pol);
     uint4* d = reinterpret_cast<uint4*>(dst + static_cast<std::size_t>(r) * dst_ld) + c8;
-    *d = make_uint4(pack_bf16x2(static_cast<float>(a.x) * (rs * cs0.x),
-                                static_cast<float>(a.y) * (rs * cs0.y)),
-                    pack_bf16x2(static_cast<float>(a.z) * (rs * cs0.z),
-                                static_cast<float>(a.w) * (rs * cs0.w)),
-                    pack_bf16x2(static_cast<float>(b.x) * (rs * cs1.x),
-                                static_cast<float>(b.y) * (rs * cs1.y)),
-                    pack_bf16x2(static_cast<float>(b.z) * (rs * cs1.z),
-                                static_cast<float>(b.w) * (rs * cs1.w)));
+    const float f[8] = {static_cast<float>(a.x), static_cast<float>(a.y),
+                        static_cast<float>(a.z), static_cast<float>(a.w),
+                        static_cast<float>(b.x), static_cast<float>(b.y),
+                        static_cast<float>(b.z), static_cast<float>(b.w)};
+    *d = pack_scaled_bf16x8_u4(f, rs, cs0, cs1);
 }
 
 template <bool IsFp8>
@@ -667,23 +649,7 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
         }
         head_logits_kernel<k_fmt><<<grid, 256, 0, stream>>>(xs, w, out);
     };
-    switch (w.format) {
-        case weights::DenseFormat::bf16:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{}); break;
-        case weights::DenseFormat::fp8:    launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8>{}); break;
-        case weights::DenseFormat::int8:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int8>{}); break;
-        case weights::DenseFormat::int4:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int4>{}); break;
-        case weights::DenseFormat::q4_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q4_0>{}); break;
-        case weights::DenseFormat::q5_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q5_0>{}); break;
-        case weights::DenseFormat::q8_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q8_0>{}); break;
-        case weights::DenseFormat::q4_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q4_k>{}); break;
-        case weights::DenseFormat::q5_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q5_k>{}); break;
-        case weights::DenseFormat::q6_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q6_k>{}); break;
-        case weights::DenseFormat::iq4_nl: launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_nl>{}); break;
-        case weights::DenseFormat::iq4_xs: launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_xs>{}); break;
-        case weights::DenseFormat::mxfp4:  launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp4>{}); break;
-        default:
-            SEPPIA_CHECK(false, "dense::head_logits: unsupported format");
-    }
+    dispatch_dense_format(w.format, "dense::head_logits: unsupported format", launch);
     CUDA_CHECK(cudaGetLastError());
 }
 

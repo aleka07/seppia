@@ -19,29 +19,6 @@ __host__ __device__ __forceinline__ int residual_blocks(int vocab) {
     return (vocab + k_res_span - 1) / k_res_span;
 }
 
-__host__ __device__ __forceinline__ int fast_parts_for(int rows) {
-    return rows <= 1 ? 128 : (rows <= 2 ? 64 : 32);
-}
-
-__device__ __forceinline__ void check_vec4(const float4& q, int base_idx, float& bv, int& bi) {
-    if (better(q.x, base_idx + 0, bv, bi)) {
-        bv = q.x;
-        bi = base_idx + 0;
-    }
-    if (better(q.y, base_idx + 1, bv, bi)) {
-        bv = q.y;
-        bi = base_idx + 1;
-    }
-    if (better(q.z, base_idx + 2, bv, bi)) {
-        bv = q.z;
-        bi = base_idx + 2;
-    }
-    if (better(q.w, base_idx + 3, bv, bi)) {
-        bv = q.w;
-        bi = base_idx + 3;
-    }
-}
-
 __global__ void __launch_bounds__(k_block)
 argmax_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stride,
                          int32_t* __restrict__ out) {
@@ -52,46 +29,17 @@ argmax_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t st
     float bv = -CUDART_INF_F;
     int bi = INT_MAX;
     for (int q = threadIdx.x; q < v4; q += k_block) {
-        check_vec4(row4[q], q << 2, bv, bi);
+        const float4 f = row4[q];
+        const int base = q << 2;
+        update_best(f.x, base + 0, bv, bi);
+        update_best(f.y, base + 1, bv, bi);
+        update_best(f.z, base + 2, bv, bi);
+        update_best(f.w, base + 3, bv, bi);
     }
     const int tail_v = (v4 << 2) + threadIdx.x;
-    if (tail_v < vocab) {
-        const float x = row[tail_v];
-        if (better(x, tail_v, bv, bi)) {
-            bv = x;
-            bi = tail_v;
-        }
-    }
+    if (tail_v < vocab) update_best(row[tail_v], tail_v, bv, bi);
     const int best = block_argmax(bv, bi, red);
     if (threadIdx.x == 0) out[blockIdx.x] = best == INT_MAX ? 0 : best;
-}
-
-template <class Fn>
-__device__ __forceinline__ void for_each_part_idx(const float* __restrict__ row, int vocab,
-                                                  int parts, int b, Fn&& fn) {
-    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            const int base = q << 2;
-            fn(f.x, base + 0);
-            fn(f.y, base + 1);
-            fn(f.z, base + 2);
-            fn(f.w, base + 3);
-        }
-        if (b == parts - 1) {
-            const int tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) fn(row[tv], tv);
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) fn(row[v], v);
-    }
 }
 
 __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, float bv, int bi,
@@ -128,35 +76,11 @@ argmax_fast_kernel(const float* __restrict__ logits, int vocab, int64_t stride, 
     const float* row = logits + static_cast<int64_t>(r) * stride;
     float bv = -CUDART_INF_F;
     int bi = INT_MAX;
-    for_each_part_idx(row, vocab, parts, b, [&](float x, int idx) {
-        if (better(x, idx, bv, bi)) { bv = x; bi = idx; }
-    });
+    for_each_part(row, vocab, parts, b, [&](float x, int idx) { update_best(x, idx, bv, bi); });
     finalize_part_argmax(r, b, parts, bv, bi, red, part, done, out);
 }
 
 enum class SelectScore { gumbel_logit, gumbel_prob };
-
-template <SelectScore k_score>
-__device__ __forceinline__ void eval_gumbel_elem(float x, int v, int r, float softcap,
-                                                 float inv_softcap, float inv_t,
-                                                 unsigned long long seed,
-                                                 unsigned long long counter, bool has_thr,
-                                                 uint32_t thr_r, float& bv, int& bi) {
-    float s = 0.0f;
-    if constexpr (k_score == SelectScore::gumbel_logit) {
-        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
-        if (has_thr && fkey(z) < thr_r) return;
-        s = __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
-    } else {
-        if (!(x > 0.0f)) return;
-        s = __fadd_rn(logf(x),
-                      gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
-    }
-    if (better(s, v, bv, bi)) {
-        bv = s;
-        bi = v;
-    }
-}
 
 template <SelectScore k_score>
 __global__ void __launch_bounds__(k_fast)
@@ -174,36 +98,20 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     float bv = -CUDART_INF_F;
     int bi = INT_MAX;
 
-    for_each_part_idx(row, vocab, parts, b, [&](float x, int idx) {
-        eval_gumbel_elem<k_score>(x, idx, r, softcap, inv_softcap, inv_t, seed, counter,
-                                  has_thr, thr_r, bv, bi);
+    for_each_part(row, vocab, parts, b, [&](float x, int v) {
+        float s = 0.0f;
+        if constexpr (k_score == SelectScore::gumbel_logit) {
+            const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+            if (has_thr && float_order_key(z) < thr_r) return;
+            s = __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
+        } else {
+            if (!(x > 0.0f)) return;
+            s = __fadd_rn(logf(x),
+                          gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
+        }
+        update_best(s, v, bv, bi);
     });
     finalize_part_argmax(r, b, parts, bv, bi, red, part, done, out);
-}
-
-__global__ void __launch_bounds__(k_block)
-multinomial_kernel(const float* __restrict__ probs, int vocab, int64_t stride,
-                   unsigned long long seed, unsigned long long counter,
-                   int32_t* __restrict__ out) {
-    __shared__ Reduce red;
-    const int r = blockIdx.x;
-    const float* row = probs + static_cast<int64_t>(r) * stride;
-    float bv = -CUDART_INF_F;
-    int bi = INT_MAX;
-    for (int v = threadIdx.x; v < vocab; v += k_block) {
-        const float p = row[v];
-        if (p > 0.0f) {
-            const float score =
-                __fadd_rn(logf(p),
-                          gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
-            if (better(score, v, bv, bi)) {
-                bv = score;
-                bi = v;
-            }
-        }
-    }
-    const int best = block_argmax(bv, bi, red);
-    if (threadIdx.x == 0) out[r] = best == INT_MAX ? 0 : best;
 }
 
 __global__ void uniform_kernel(int n, unsigned long long seed, unsigned long long counter,
@@ -227,8 +135,7 @@ __global__ void greedy_accept_kernel(const int32_t* __restrict__ target,
 }
 
 __device__ __forceinline__ float res_block_sum(float v, float* smem) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    v = warp_reduce_sum(v);
     if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = v;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -246,37 +153,41 @@ __device__ __forceinline__ float q_of(const float* draft_logits, int64_t draft_s
     return __fdiv_rn(expf(__fsub_rn(s, qstats[2 * r])), qstats[2 * r + 1]);
 }
 
+template <bool Dist>
 __global__ void __launch_bounds__(k_res_threads)
-residual_distribution_kernel(const float* __restrict__ p, const float* __restrict__ draft_logits,
-                             int vocab, int64_t draft_stride, const int32_t* __restrict__ drafts,
-                             const int32_t* __restrict__ count_dev, int n_cap, float temperature,
-                             const float* __restrict__ qstats, const float* __restrict__ u,
-                             float* __restrict__ ws_sum, float* __restrict__ resid,
-                             AcceptResult* __restrict__ out) {
+residual_kernel(const float* __restrict__ p, const float* __restrict__ draft_logits, int vocab,
+                int64_t draft_stride, const int32_t* __restrict__ drafts,
+                const int32_t* __restrict__ count_dev, int n_cap, float temperature,
+                const float* __restrict__ qstats, const float* __restrict__ u,
+                float* __restrict__ ws_sum, float* __restrict__ resid,
+                AcceptResult* __restrict__ out) {
     __shared__ int sh_acc;
-    __shared__ int sh_n;
+    __shared__ int sh_aux;
     __shared__ float scratch[k_res_threads / 32];
     if (threadIdx.x == 0) {
         const int n = count_dev != nullptr ? min(max(*count_dev, 0), n_cap) : n_cap;
         int acc = 0;
         for (; acc < n; ++acc) {
             const int d = drafts[acc];
-            const float qd = q_of(draft_logits, draft_stride, acc, d, temperature, qstats);
             const float pd = p[static_cast<std::size_t>(acc) * vocab + d];
-            if (!(__fmul_rn(u[acc], qd) < pd)) break;
+            const float lhs = Dist ? __fmul_rn(u[acc], q_of(draft_logits, draft_stride, acc, d,
+                                                            temperature, qstats))
+                                   : u[acc];
+            if (!(lhs < pd)) break;
         }
         sh_acc = acc;
-        sh_n = n;
+        sh_aux = Dist ? n : (acc < n ? drafts[acc] : -1);
         if (blockIdx.x == 0) out->accepted = acc;
     }
     __syncthreads();
 
     const int a = sh_acc;
-    const int n = sh_n;
     const float* pa = p + static_cast<std::size_t>(a) * vocab;
-    const float* da = (a < n) ? (draft_logits + static_cast<std::size_t>(a) * draft_stride) : nullptr;
-    const float qm = (a < n) ? qstats[2 * a] : 0.0f;
-    const float qs = (a < n) ? qstats[2 * a + 1] : 1.0f;
+    const float* da = (Dist && a < sh_aux)
+                          ? (draft_logits + static_cast<std::size_t>(a) * draft_stride)
+                          : nullptr;
+    const float qm = (Dist && a < sh_aux) ? qstats[2 * a] : 0.0f;
+    const float qs = (Dist && a < sh_aux) ? qstats[2 * a + 1] : 1.0f;
     float s = 0.0f;
     const int x0 = blockIdx.x * k_res_span;
 #pragma unroll
@@ -284,49 +195,15 @@ residual_distribution_kernel(const float* __restrict__ p, const float* __restric
         const int x = x0 + j * k_res_threads + threadIdx.x;
         if (x >= vocab) break;
         const float px = pa[x];
-        const float w = (a < n) ? fmaxf(__fsub_rn(px, __fdiv_rn(expf(__fsub_rn(__fdiv_rn(da[x], temperature), qm)), qs)),
-                                        0.0f)
-                                : px;
-        resid[x] = w;
-        s += w;
-    }
-    s = res_block_sum(s, scratch);
-    if (threadIdx.x == 0) ws_sum[blockIdx.x] = s;
-}
-
-__global__ void __launch_bounds__(k_res_threads)
-residual_point_mass_kernel(const float* __restrict__ p, int vocab,
-                           const int32_t* __restrict__ drafts,
-                           const int32_t* __restrict__ count_dev, int n_cap,
-                           const float* __restrict__ u, float* __restrict__ ws_sum,
-                           float* __restrict__ resid, AcceptResult* __restrict__ out) {
-    __shared__ int sh_acc;
-    __shared__ int sh_rej_tok;
-    __shared__ float scratch[k_res_threads / 32];
-    if (threadIdx.x == 0) {
-        const int n = count_dev != nullptr ? min(max(*count_dev, 0), n_cap) : n_cap;
-        int acc = 0;
-        for (; acc < n; ++acc) {
-            const int d = drafts[acc];
-            const float pd = p[static_cast<std::size_t>(acc) * vocab + d];
-            if (!(u[acc] < pd)) break;
+        float w = px;
+        if constexpr (Dist) {
+            if (a < sh_aux) {
+                w = fmaxf(__fsub_rn(px, __fdiv_rn(expf(__fsub_rn(__fdiv_rn(da[x], temperature), qm)), qs)),
+                          0.0f);
+            }
+        } else if (x == sh_aux) {
+            w = 0.0f;
         }
-        sh_acc = acc;
-        sh_rej_tok = acc < n ? drafts[acc] : -1;
-        if (blockIdx.x == 0) out->accepted = acc;
-    }
-    __syncthreads();
-
-    const int a = sh_acc;
-    const int rej = sh_rej_tok;
-    const float* pa = p + static_cast<std::size_t>(a) * vocab;
-    float s = 0.0f;
-    const int x0 = blockIdx.x * k_res_span;
-#pragma unroll
-    for (int j = 0; j < k_res_per; ++j) {
-        const int x = x0 + j * k_res_threads + threadIdx.x;
-        if (x >= vocab) break;
-        const float w = (x == rej) ? 0.0f : pa[x];
         resid[x] = w;
         s += w;
     }
@@ -360,11 +237,10 @@ void launch_select_gumbel_logit(const float* logits, int rows, int vocab, int64_
                                 unsigned long long counter, const uint32_t* thr,
                                 const WorkspaceView& ws, int32_t* out, Stream stream) {
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
-    const int parts = k_fast_parts;
     select_gumbel_kernel<SelectScore::gumbel_logit>
-        <<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(rows)), k_fast, 0, stream>>>(
-            logits, vocab, stride, parts, softcap, inv_softcap, inv_t, seed, counter, ws.select,
-            ws.select_done, out, thr);
+        <<<dim3(static_cast<unsigned>(k_fast_parts), static_cast<unsigned>(rows)), k_fast, 0,
+           stream>>>(logits, vocab, stride, k_fast_parts, softcap, inv_softcap, inv_t, seed, counter,
+                     ws.select, ws.select_done, out, thr);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -389,26 +265,6 @@ void argmax(const float* logits, int rows, int vocab, int64_t logits_stride_elem
     } else {
         argmax_single_cta_kernel<<<static_cast<unsigned>(rows), k_block, 0, stream>>>(
             logits, vocab, logits_stride_elems, out);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void sample_from_probs(const float* probs, int rows, int vocab, int64_t probs_stride_elems,
-                       SamplerRng& rng, int32_t* out, const Workspace& ws, Stream stream) {
-    SEPPIA_CHECK(rows >= 0 && vocab > 0 && probs_stride_elems >= vocab,
-                 "head::sample_from_probs: invalid dimensions");
-    if (rows == 0) return;
-    SEPPIA_CHECK(probs != nullptr && out != nullptr, "head::sample_from_probs: null pointer");
-    if (rows <= k_fast_max_rows) {
-        const WorkspaceView wv = bind_workspace(ws, rows);
-        const int parts = k_fast_parts;
-        select_gumbel_kernel<SelectScore::gumbel_prob>
-            <<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(rows)), k_fast, 0, stream>>>(
-                probs, vocab, probs_stride_elems, parts, 0.0f, 0.0f, 1.0f, rng.seed, rng.counter++,
-                wv.select, wv.select_done, out, nullptr);
-    } else {
-        multinomial_kernel<<<static_cast<unsigned>(rows), k_block, 0, stream>>>(
-            probs, vocab, probs_stride_elems, rng.seed, rng.counter++, out);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -458,8 +314,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
                      "head::verify_accept: proposal.tokens_dev required when m > 1");
     }
 
-    const bool greedy = params.temperature <= 0.0f || scratch.forced_target_dev != nullptr;
-    if (greedy) {
+    if (params.temperature <= 0.0f || scratch.forced_target_dev != nullptr) {
         argmax(target_logits, m, vocab, target_stride_elems, wv.verify->target_argmax, ws, stream);
         const int32_t* tgt = scratch.forced_target_dev != nullptr ? scratch.forced_target_dev
                                                                   : wv.verify->target_argmax;
@@ -493,23 +348,26 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
                           params.temperature, wv, wv.verify->qstats, stream);
             qstats = wv.verify->qstats;
         }
-        residual_distribution_kernel<<<blocks, k_res_threads, 0, stream>>>(
+        residual_kernel<true><<<blocks, k_res_threads, 0, stream>>>(
             scratch.probs_f32, proposal.logits_dev, vocab, proposal.logits_stride_elems,
             proposal.tokens_dev, proposal.count_dev, n_cap, params.temperature, qstats,
             wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
-        CUDA_CHECK(cudaGetLastError());
     } else {
-        residual_point_mass_kernel<<<blocks, k_res_threads, 0, stream>>>(
-            scratch.probs_f32, vocab, proposal.tokens_dev, proposal.count_dev, n_cap,
-            wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
-        CUDA_CHECK(cudaGetLastError());
+        residual_kernel<false><<<blocks, k_res_threads, 0, stream>>>(
+            scratch.probs_f32, nullptr, vocab, 0, proposal.tokens_dev, proposal.count_dev, n_cap,
+            0.0f, nullptr, wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
     }
+    CUDA_CHECK(cudaGetLastError());
 
     residual_fallback_kernel<<<blocks, k_res_threads, 0, stream>>>(
         scratch.probs_f32, vocab, wv.verify->residual_ws, scratch.resid_f32, out);
     CUDA_CHECK(cudaGetLastError());
 
-    sample_from_probs(scratch.resid_f32, 1, vocab, vocab, rng, &out->next, ws, stream);
+    select_gumbel_kernel<SelectScore::gumbel_prob>
+        <<<dim3(static_cast<unsigned>(k_fast_parts), 1u), k_fast, 0, stream>>>(
+            scratch.resid_f32, vocab, vocab, k_fast_parts, 0.0f, 0.0f, 1.0f, rng.seed,
+            rng.counter++, wv.select, wv.select_done, &out->next, nullptr);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::kernels::head

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/host/check.h"
+#include "kernels/common/convert.cuh"
 #include "kernels/head/head.h"
 
 #include <cuda_runtime.h>
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::head::detail {
 
@@ -53,9 +55,8 @@ inline WorkspaceView bind_workspace(const Workspace& ws, int rows) {
     return v;
 }
 
-__device__ __forceinline__ uint32_t fkey(float x) {
-    const uint32_t u = __float_as_uint(x);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+__host__ __device__ __forceinline__ int fast_parts_for(int rows) {
+    return rows <= 1 ? 128 : (rows <= 2 ? 64 : 32);
 }
 
 __host__ __device__ __forceinline__ unsigned long long splitmix64_u64(unsigned long long x) {
@@ -92,14 +93,52 @@ __device__ __forceinline__ float gumbel(unsigned long long seed, unsigned long l
 
 __device__ __forceinline__ float transform_logit(float x, float softcap, float inv_softcap,
                                                  float inv_t) {
-    if (softcap > 0.0f) {
-        x = __fmul_rn(tanhf(__fmul_rn(x, inv_softcap)), softcap);
-    }
+    if (softcap > 0.0f) x = __fmul_rn(tanhf(__fmul_rn(x, inv_softcap)), softcap);
     return __fmul_rn(x, inv_t);
 }
 
 __device__ __forceinline__ bool better(float value, int index, float best_value, int best_index) {
     return value > best_value || (value == best_value && index < best_index);
+}
+
+__device__ __forceinline__ void update_best(float value, int index, float& best_value,
+                                            int& best_index) {
+    if (better(value, index, best_value, best_index)) {
+        best_value = value;
+        best_index = index;
+    }
+}
+
+template <class Fn>
+__device__ __forceinline__ void for_each_part(const float* __restrict__ row, int vocab, int parts,
+                                              int b, Fn&& fn) {
+    auto emit = [&](float x, int idx) {
+        if constexpr (std::is_invocable_v<Fn, float, int>) fn(x, idx);
+        else fn(x);
+    };
+    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            const int base = q << 2;
+            emit(f.x, base + 0);
+            emit(f.y, base + 1);
+            emit(f.z, base + 2);
+            emit(f.w, base + 3);
+        }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) emit(row[tv], tv);
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) emit(row[v], v);
+    }
 }
 
 struct Reduce {
@@ -115,9 +154,17 @@ struct FastReduce {
     bool last;
 };
 
-__device__ __forceinline__ float block_sum(float v, Reduce& r) {
+__device__ __forceinline__ void warp_argmax(float& v, int& i) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, o);
+        const int oi = __shfl_xor_sync(0xFFFFFFFFu, i, o);
+        update_best(ov, oi, v, i);
+    }
+}
+
+__device__ __forceinline__ float block_sum(float v, Reduce& r) {
+    v = warp_reduce_sum(v);
     if ((threadIdx.x & 31) == 0) r.f[threadIdx.x >> 5] = v;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -130,8 +177,7 @@ __device__ __forceinline__ float block_sum(float v, Reduce& r) {
 }
 
 __device__ __forceinline__ float block_max(float v, Reduce& r) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    v = warp_reduce_max(v);
     if ((threadIdx.x & 31) == 0) r.f[threadIdx.x >> 5] = v;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -144,15 +190,7 @@ __device__ __forceinline__ float block_max(float v, Reduce& r) {
 }
 
 __device__ __forceinline__ int block_argmax(float v, int i, Reduce& r) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, o);
-        const int oi = __shfl_xor_sync(0xFFFFFFFFu, i, o);
-        if (better(ov, oi, v, i)) {
-            v = ov;
-            i = oi;
-        }
-    }
+    warp_argmax(v, i);
     if ((threadIdx.x & 31) == 0) {
         r.f[threadIdx.x >> 5] = v;
         r.i[threadIdx.x >> 5] = i;
@@ -161,12 +199,7 @@ __device__ __forceinline__ int block_argmax(float v, int i, Reduce& r) {
     if (threadIdx.x == 0) {
         float bv = r.f[0];
         int bi = r.i[0];
-        for (int w = 1; w < k_warps; ++w) {
-            if (better(r.f[w], r.i[w], bv, bi)) {
-                bv = r.f[w];
-                bi = r.i[w];
-            }
-        }
+        for (int w = 1; w < k_warps; ++w) update_best(r.f[w], r.i[w], bv, bi);
         r.bi = bi;
     }
     __syncthreads();
@@ -174,27 +207,14 @@ __device__ __forceinline__ int block_argmax(float v, int i, Reduce& r) {
 }
 
 __device__ __forceinline__ void fast_argmax(float& v, int& i, FastReduce& r) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, o);
-        const int oi = __shfl_xor_sync(0xFFFFFFFFu, i, o);
-        if (better(ov, oi, v, i)) {
-            v = ov;
-            i = oi;
-        }
-    }
+    warp_argmax(v, i);
     if ((threadIdx.x & 31) == 0) {
         r.f[threadIdx.x >> 5] = v;
         r.i[threadIdx.x >> 5] = i;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        for (int w = 1; w < k_fast_warps; ++w) {
-            if (better(r.f[w], r.i[w], v, i)) {
-                v = r.f[w];
-                i = r.i[w];
-            }
-        }
+        for (int w = 1; w < k_fast_warps; ++w) update_best(r.f[w], r.i[w], v, i);
     }
 }
 
@@ -210,8 +230,7 @@ __device__ __forceinline__ bool finish_nparts(uint32_t* done, int parts, FastRed
 }
 
 __device__ __forceinline__ float fast_max(float v, FastReduce& r) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    v = warp_reduce_max(v);
     __syncthreads();
     if ((threadIdx.x & 31) == 0) r.f[threadIdx.x >> 5] = v;
     __syncthreads();
@@ -221,8 +240,7 @@ __device__ __forceinline__ float fast_max(float v, FastReduce& r) {
 }
 
 __device__ __forceinline__ float fast_sum(float v, FastReduce& r) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    v = warp_reduce_sum(v);
     __syncthreads();
     if ((threadIdx.x & 31) == 0) r.f[threadIdx.x >> 5] = v;
     __syncthreads();

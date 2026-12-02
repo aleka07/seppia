@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/host/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -11,6 +12,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 namespace seppia::kernels::dense {
 
@@ -85,6 +88,19 @@ __device__ __forceinline__ void unpack_e4m3x16(const uint4& v, float (&out)[16])
 }
 
 }  // namespace detail
+
+template <class MapFn>
+__device__ __forceinline__ void decode8_nibble_half(const uint8_t* qs, int rem, float scale,
+                                                    MapFn&& map, float (&out)[8]) {
+    const bool hi = rem >= 16;
+    const uint8_t* q = qs + (hi ? (rem - 16) : rem);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t b = __ldg(q + i);
+        const uint8_t nib = hi ? static_cast<uint8_t>(b >> 4) : static_cast<uint8_t>(b & 0x0Fu);
+        out[i] = map(nib) * scale;
+    }
+}
 
 template <class Block>
 __device__ __forceinline__ const uint8_t* block_ptr(const weights::Dense& w, int phys_row,
@@ -242,14 +258,7 @@ struct WeightTile<weights::DenseFormat::int8> {
                                                        float (&out)[8]) {
         uint32_t bf[4];
         decode8(st, sub_k, bf);
-        out[0] = bf16_lo_to_f32(bf[0]);
-        out[1] = bf16_hi_to_f32(bf[0]);
-        out[2] = bf16_lo_to_f32(bf[1]);
-        out[3] = bf16_hi_to_f32(bf[1]);
-        out[4] = bf16_lo_to_f32(bf[2]);
-        out[5] = bf16_hi_to_f32(bf[2]);
-        out[6] = bf16_lo_to_f32(bf[3]);
-        out[7] = bf16_hi_to_f32(bf[3]);
+        unpack_bf16x8(make_uint4(bf[0], bf[1], bf[2], bf[3]), out);
     }
 
     __device__ __forceinline__ static float dot8(const BlockState& st, int sub_k,
@@ -321,14 +330,9 @@ struct WeightTile<weights::DenseFormat::q4_0>
 
     __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,
                                                        float (&out)[8]) {
-        const bool hi = sub_k >= 16;
-        const int base = hi ? (sub_k - 16) : sub_k;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint8_t b = __ldg(st.qs + base + i);
-            const int q = hi ? static_cast<int>(b >> 4) : static_cast<int>(b & 0x0Fu);
-            out[i] = static_cast<float>(q - 8) * st.d;
-        }
+        decode8_nibble_half(st.qs, sub_k, st.d,
+                            [](uint8_t nib) { return static_cast<float>(static_cast<int>(nib) - 8); },
+                            out);
     }
 };
 
@@ -525,14 +529,8 @@ struct WeightTile<weights::DenseFormat::iq4_nl>
 
     __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,
                                                        float (&out)[8]) {
-        const bool hi = sub_k >= 16;
-        const int base = hi ? (sub_k - 16) : sub_k;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint8_t b = __ldg(st.qs + base + i);
-            const uint8_t nib = hi ? static_cast<uint8_t>(b >> 4) : static_cast<uint8_t>(b & 0x0Fu);
-            out[i] = st.d * static_cast<float>(iq4nl_value(nib));
-        }
+        decode8_nibble_half(st.qs, sub_k, st.d,
+                            [](uint8_t nib) { return static_cast<float>(iq4nl_value(nib)); }, out);
     }
 };
 
@@ -561,14 +559,8 @@ struct WeightTile<weights::DenseFormat::iq4_xs>
         const int ls = static_cast<int>(((st.scales_l >> (4 * ib)) & 0x0Fu) |
                                         (((st.scales_h >> (2 * ib)) & 3u) << 4));
         const float dl = st.d * static_cast<float>(ls - 32);
-        const bool hi = rem >= 16;
-        const uint8_t* q = st.qs + ib * 16 + (hi ? (rem - 16) : rem);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint8_t b = __ldg(q + i);
-            const uint8_t nib = hi ? static_cast<uint8_t>(b >> 4) : static_cast<uint8_t>(b & 0x0Fu);
-            out[i] = dl * static_cast<float>(iq4nl_value(nib));
-        }
+        decode8_nibble_half(st.qs + ib * 16, rem, dl,
+                            [](uint8_t nib) { return static_cast<float>(iq4nl_value(nib)); }, out);
     }
 };
 
@@ -589,15 +581,38 @@ struct WeightTile<weights::DenseFormat::mxfp4>
 
     __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,
                                                        float (&out)[8]) {
-        const bool hi = sub_k >= 16;
-        const int base = hi ? (sub_k - 16) : sub_k;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint8_t b = __ldg(st.qs + base + i);
-            const uint8_t nib = hi ? static_cast<uint8_t>(b >> 4) : static_cast<uint8_t>(b & 0x0Fu);
-            out[i] = static_cast<float>(mxfp4_value(nib)) * st.d;
-        }
+        decode8_nibble_half(st.qs, sub_k, st.d,
+                            [](uint8_t nib) { return static_cast<float>(mxfp4_value(nib)); }, out);
     }
 };
+
+template <class Fn>
+void dispatch_quant_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
+    using F = weights::DenseFormat;
+    switch (fmt) {
+        case F::int4:   fn(std::integral_constant<F, F::int4>{}); break;
+        case F::q4_0:   fn(std::integral_constant<F, F::q4_0>{}); break;
+        case F::q5_0:   fn(std::integral_constant<F, F::q5_0>{}); break;
+        case F::q8_0:   fn(std::integral_constant<F, F::q8_0>{}); break;
+        case F::q4_k:   fn(std::integral_constant<F, F::q4_k>{}); break;
+        case F::q5_k:   fn(std::integral_constant<F, F::q5_k>{}); break;
+        case F::q6_k:   fn(std::integral_constant<F, F::q6_k>{}); break;
+        case F::iq4_nl: fn(std::integral_constant<F, F::iq4_nl>{}); break;
+        case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::mxfp4:  fn(std::integral_constant<F, F::mxfp4>{}); break;
+        default: SEPPIA_CHECK(false, err);
+    }
+}
+
+template <class Fn>
+void dispatch_dense_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
+    using F = weights::DenseFormat;
+    switch (fmt) {
+        case F::bf16: fn(std::integral_constant<F, F::bf16>{}); break;
+        case F::fp8:  fn(std::integral_constant<F, F::fp8>{}); break;
+        case F::int8: fn(std::integral_constant<F, F::int8>{}); break;
+        default: dispatch_quant_format(fmt, err, std::forward<Fn>(fn)); break;
+    }
+}
 
 }  // namespace seppia::kernels::dense

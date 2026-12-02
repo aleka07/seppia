@@ -23,6 +23,12 @@ inline constexpr float k_eps = 1e-6f;
 inline constexpr int k_cl = 16;
 
 template <class Fn>
+void dispatch_bool(bool flag, Fn&& fn) {
+    if (flag) fn(std::true_type{});
+    else fn(std::false_type{});
+}
+
+template <class Fn>
 void dispatch_m(int m, const char* err, Fn&& fn) {
     switch (m) {
         case 1: fn(std::integral_constant<int, 1>{}); break;
@@ -182,25 +188,31 @@ __host__ __device__ constexpr int block_sum_slots() noexcept {
     return N < 6 ? N : 32;
 }
 
-template <int N, int Nw>
-__device__ __forceinline__ void block_sum_bcast(float (&v)[N], float* scratch) {
+template <int N>
+__device__ __forceinline__ void reduce_to_smem(const float (&in)[N], float* scratch, int warp,
+                                               int lane) {
     static_assert(N <= 32);
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
     if constexpr (N < 6) {
+        float vals[N];
 #pragma unroll
-        for (int i = 0; i < N; ++i) v[i] = group_reduce_sum<32>(v[i]);
+        for (int i = 0; i < N; ++i) vals[i] = group_reduce_sum<32>(in[i]);
         if (lane < N) {
-            float mine = v[0];
+            float mine = vals[0];
 #pragma unroll
-            for (int i = 1; i < N; ++i) mine = (lane == i) ? v[i] : mine;
+            for (int i = 1; i < N; ++i) mine = (lane == i) ? vals[i] : mine;
             scratch[warp * 32 + lane] = mine;
         }
     } else {
-        const float part = reduce_scatter<32, N>(v);
+        const float part = reduce_scatter<32, N>(in);
         if (lane < pow2_ceil(N)) scratch[warp * 32 + lane] = part;
     }
     __syncthreads();
+}
+
+template <int N, int Nw>
+__device__ __forceinline__ void block_sum_bcast(float (&v)[N], float* scratch) {
+    const int lane = threadIdx.x & 31;
+    reduce_to_smem<N>(v, scratch, threadIdx.x >> 5, lane);
     float s = 0.0f;
     if (lane < N) {
 #pragma unroll
