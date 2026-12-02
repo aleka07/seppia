@@ -34,7 +34,7 @@ __device__ __forceinline__ void mma_u4_f16(float (&c)[4], const uint4& a, uint32
     mma_m16n8k16_f16(c, r, b0, b1);
 }
 
-template <class Codec>
+template <class Codec, bool FusedRel>
 __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
     using L = PfLbSmem<Codec>;
     using Regs = typename Codec::BlockRegs;
@@ -116,17 +116,31 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
     auto* const dec = reinterpret_cast<uint4*>(smc + L::k_dec) + lane;
     auto* const dks = reinterpret_cast<float2*>(smc + L::k_dks) + lane;
     const auto* const rel = static_cast<const uint16_t*>(p.rel);
+    const auto* const rp = static_cast<const float*>(p.aux);
     auto fix = [&](int kbase, int key, int row, float sc) {
         const int row_idx = rw + row;
         const int t = row_idx / k_gqa;
         const int d = p.pos0 + t - (kbase + key);
         const bool ok = row_idx < rows && d >= 0;
         if (ok && d < k_rel_extent) {
-            sc = fmaf(bf16_bits_to_f32(rel[(static_cast<std::size_t>(t) * k_hq + g * k_gqa +
-                                            (row_idx % k_gqa)) *
-                                               k_rel_extent +
-                                           d]),
-                      k_log2e, sc);
+            const std::size_t h_idx = static_cast<std::size_t>(t) * k_hq + g * k_gqa + (row_idx % k_gqa);
+            float rb;
+            if constexpr (FusedRel) {
+                const uint4* r4 = reinterpret_cast<const uint4*>(rel + h_idx * k_rel_dim);
+                const uint4 v0 = __ldg(r4 + 0);
+                const uint4 v1 = __ldg(r4 + 1);
+                const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                float acc = 0.0f;
+#pragma unroll
+                for (int j = 0; j < k_rel_dim; ++j) {
+                    const float x = (j & 1) ? bf16_hi_to_f32(w[j >> 1]) : bf16_lo_to_f32(w[j >> 1]);
+                    acc = fmaf(x, round_bf16(__ldg(rp + j * k_rel_extent + d)), acc);
+                }
+                rb = round_bf16(acc);
+            } else {
+                rb = bf16_bits_to_f32(rel[h_idx * k_rel_extent + d]);
+            }
+            sc = fmaf(rb, k_log2e, sc);
         }
         return ok ? sc : -INFINITY;
     };
@@ -195,10 +209,9 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
                         mma_u4_f16(s[bb][nn], a[bb], qb[nn][2 * kk + j][0], qb[nn][2 * kk + j][1]);
                     }
             }
-
         if (grp + 1 < ng) decode_stage(grp + 1);
 
-        float mx[k_pf_stage][2][2];
+        float mgrp[2][2] = {{st.m[0][0], st.m[0][1]}, {st.m[1][0], st.m[1][1]}};
 #pragma unroll
         for (int bb = 0; bb < k_pf_stage; ++bb) {
             const int kbase = (grp * k_pf_stage + bb) * k_lb_blk;
@@ -219,40 +232,42 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
                         s[bb][nn][v] = fix(kbase, gid + (v >> 1) * 8, 8 * nn + 2 * t4 + (v & 1), s[bb][nn][v]);
                     }
             }
+            if (bb < nv) {
 #pragma unroll
-            for (int nn = 0; nn < 2; ++nn)
+                for (int nn = 0; nn < 2; ++nn)
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    float m = fmaxf(s[bb][nn][h], s[bb][nn][h + 2]);
+                    for (int h = 0; h < 2; ++h) {
+                        mgrp[nn][h] = fmaxf(mgrp[nn][h], fmaxf(s[bb][nn][h], s[bb][nn][h + 2]));
+                    }
+            }
+        }
+
+        bool grow = false;
+        float fac[2][2];
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
-                    mx[bb][nn][h] = m;
-                }
+        for (int nn = 0; nn < 2; ++nn)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float mn = mgrp[nn][h];
+#pragma unroll
+                for (int o = 4; o < 32; o <<= 1) mn = fmaxf(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, o));
+                fac[nn][h] = exp2f(st.m[nn][h] - mn);
+                grow |= (mn > st.m[nn][h]);
+                st.m[nn][h] = mn;
+                st.l[nn][h] *= fac[nn][h];
+            }
+        if (__any_sync(0xFFFFFFFFu, grow)) {
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+                for (int nn = 0; nn < 2; ++nn)
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) st.acc[dt][nn][v] *= fac[nn][v & 1];
         }
 
 #pragma unroll
         for (int bb = 0; bb < k_pf_stage; ++bb) {
             if (bb >= nv) break;
-            bool grow = false;
-            float fac[2][2];
-#pragma unroll
-            for (int nn = 0; nn < 2; ++nn)
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const float mn = fmaxf(st.m[nn][h], mx[bb][nn][h]);
-                    fac[nn][h] = exp2f(st.m[nn][h] - mn);
-                    grow |= (mn > st.m[nn][h]);
-                    st.m[nn][h] = mn;
-                    st.l[nn][h] *= fac[nn][h];
-                }
-            if (__any_sync(0xFFFFFFFFu, grow)) {
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt)
-#pragma unroll
-                    for (int nn = 0; nn < 2; ++nn)
-#pragma unroll
-                        for (int v = 0; v < 4; ++v) st.acc[dt][nn][v] *= fac[nn][v & 1];
-            }
             uint32_t pb[2][2];
 #pragma unroll
             for (int nn = 0; nn < 2; ++nn)
@@ -315,6 +330,21 @@ __global__ void __launch_bounds__(k_nt, 1) lb_prefill_kernel(const Prefill p) {
     }
 }
 
+template <class Codec, bool FusedRel>
+void launch_prefill_lb(const Prefill& args, cudaStream_t stream) {
+    static const bool attr_ok = [] {
+        CUDA_CHECK(cudaFuncSetAttribute(lb_prefill_kernel<Codec, FusedRel>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(PfLbSmem<Codec>::k_bytes)));
+        return true;
+    }();
+    (void)attr_ok;
+    const dim3 grid(static_cast<unsigned>((k_gqa * args.tokens + k_pf_rows - 1) / k_pf_rows),
+                    static_cast<unsigned>(k_hkv));
+    lb_prefill_kernel<Codec, FusedRel><<<grid, k_nt, PfLbSmem<Codec>::k_bytes, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 void prefill_lb(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths,
@@ -323,17 +353,11 @@ void prefill_lb(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& 
     (void)paths;
     dispatch_lb_format(args.format, [&](auto codec_tag) {
         using Codec = decltype(codec_tag);
-        static const bool attr_ok = [] {
-            CUDA_CHECK(cudaFuncSetAttribute(lb_prefill_kernel<Codec>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(PfLbSmem<Codec>::k_bytes)));
-            return true;
-        }();
-        (void)attr_ok;
-        const dim3 grid(static_cast<unsigned>((k_gqa * args.tokens + k_pf_rows - 1) / k_pf_rows),
-                        static_cast<unsigned>(k_hkv));
-        lb_prefill_kernel<Codec><<<grid, k_nt, PfLbSmem<Codec>::k_bytes, stream>>>(args);
-        CUDA_CHECK(cudaGetLastError());
+        if (Codec::k_aux_block_bytes == 0 && args.aux != nullptr) {
+            launch_prefill_lb<Codec, true>(args, stream);
+        } else {
+            launch_prefill_lb<Codec, false>(args, stream);
+        }
     });
 }
 

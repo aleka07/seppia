@@ -265,28 +265,34 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
 template <int k_fmt>
 void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                       const weights::Expert& expert, const float* conv_w, float* conv_state,
-                      float* out, float* conv_hist, const Workspace& ws, bool use_split,
-                      bool evict_first, bool enable_pdl, Stream stream) {
+                      float* out, float* conv_hist, const gpu::Facts& facts, bool evict_first,
+                      bool enable_pdl, Stream stream) {
     auto* w = static_cast<const uint8_t*>(expert.w2);
     auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
     auto launch_evict = [&](auto evict_c) {
         constexpr l2::Evict k_evict = decltype(evict_c)::value;
-        if (k_fmt == 0 || !use_split) {
-            auto fn = (m == 1) ? moe_down_fused_compact_kernel<k_fmt, true, k_evict>
-                               : moe_down_fused_compact_kernel<k_fmt, false, k_evict>;
-            CUDA_CHECK(pdl_launch(fn, dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream,
-                                  enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state, out,
-                                  conv_hist));
+        if (m == 1) {
+            if constexpr (k_fmt == 0) {
+                CUDA_CHECK(pdl_launch(moe_down_m1_stream6_kernel<0, k_evict>, dim3(k_h / 6),
+                                      dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts, w,
+                                      sc, wf, conv_w, conv_state, out, conv_hist));
+            } else {
+                CUDA_CHECK(pdl_launch(moe_down_m1_warp_kernel<1, k_evict>, dim3(k_h / 8),
+                                      dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts, w,
+                                      sc, wf, conv_w, conv_state, out, conv_hist));
+            }
             return;
         }
-        const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
-        const bool loop = gy < m * k_topk;
-        auto fn = loop ? moe_down_split_fast_kernel<k_fmt, true, k_evict, false>
-                       : moe_down_split_fast_kernel<k_fmt, false, k_evict, false>;
-        CUDA_CHECK(pdl_launch(fn, dim3(k_down_tiles, gy), dim3(k_split_warps * 32), 0, stream,
-                              false, act, idx, wts, w, sc, wf, m, conv_w, conv_state, out,
-                              conv_hist, static_cast<uint16_t*>(ws.scratch), ws.counters));
+        if (facts.sms > 0 && facts.sms < 160) {
+            CUDA_CHECK(pdl_launch(moe_down_fused8_compact_kernel<k_fmt, k_evict>, dim3(k_h / 8),
+                                  dim3(k_split_warps * 32), 0, stream, enable_pdl, act, idx, wts,
+                                  w, sc, wf, m, conv_w, conv_state, out, conv_hist));
+            return;
+        }
+        CUDA_CHECK(pdl_launch(moe_down_fused_compact_kernel<k_fmt, false, k_evict>,
+                              dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream, enable_pdl,
+                              act, idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist));
     };
     if (evict_first) launch_evict(std::integral_constant<l2::Evict, l2::Evict::first>{});
     else launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
@@ -378,11 +384,11 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
     switch (fmt) {
         case weights::ExpertFormat::nvfp4:
             launch_down_fast<0>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                conv_hist_f32, ws, use_split, evict_first, enable_pdl, stream);
+                                conv_hist_f32, facts, evict_first, enable_pdl, stream);
             return;
         case weights::ExpertFormat::mxfp8:
             launch_down_fast<1>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                conv_hist_f32, ws, use_split, evict_first, enable_pdl, stream);
+                                conv_hist_f32, facts, evict_first, enable_pdl, stream);
             return;
         case weights::ExpertFormat::bf16:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::bf16>{}); return;
         case weights::ExpertFormat::fp8:    run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::fp8>{}); return;

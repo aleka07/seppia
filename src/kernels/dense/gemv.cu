@@ -168,7 +168,7 @@ struct ConvEpi {
         __syncwarp(mask);
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            if (gl == 8 + j) state[j * k_h + c] = ext[M + j];
+            if (gl == j) state[j * k_h + c] = ext[M + j];
         }
     }
 
@@ -191,14 +191,12 @@ __device__ __forceinline__ float native_row_scale(const float* scales, std::size
 }
 
 template <weights::DenseFormat Fmt>
-__device__ __forceinline__ void mma_step_dep(float (&c)[4], const uint4& av, const uint4& bv,
-                                             const uint4 (&xv)[Fmt != weights::DenseFormat::bf16 ? 2 : 1],
-                                             uint32_t dep) {
+__device__ __forceinline__ void mma_step_ab(float (&c)[4], const uint4& av, const uint4& bv,
+                                            const uint4& x0, const uint4& x1, uint32_t dep) {
     if constexpr (Fmt == weights::DenseFormat::int8) {
         const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
         const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
-        const uint32_t xw[8] = {xv[0].x, xv[0].y, xv[0].z, xv[0].w,
-                                xv[1].x, xv[1].y, xv[1].z, xv[1].w};
+        const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const uint32_t af[4] = {i8_sm_lo_to_bf16x2(aw[s]), i8_sm_lo_to_bf16x2(bw[s]),
@@ -208,8 +206,7 @@ __device__ __forceinline__ void mma_step_dep(float (&c)[4], const uint4& av, con
     } else if constexpr (Fmt == weights::DenseFormat::fp8) {
         const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
         const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
-        const uint32_t xw[8] = {xv[0].x, xv[0].y, xv[0].z, xv[0].w,
-                                xv[1].x, xv[1].y, xv[1].z, xv[1].w};
+        const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const uint32_t af[4] = {
@@ -219,10 +216,91 @@ __device__ __forceinline__ void mma_step_dep(float (&c)[4], const uint4& av, con
             mma_m16n8k16_bf16(c, af, xw[2 * s] ^ dep, xw[2 * s + 1]);
         }
     } else {
+        (void)x1;
         const uint32_t af0[4] = {av.x, bv.x, av.y, bv.y};
         const uint32_t af1[4] = {av.z, bv.z, av.w, bv.w};
-        mma_m16n8k16_bf16(c, af0, xv[0].x ^ dep, xv[0].y);
-        mma_m16n8k16_bf16(c, af1, xv[0].z ^ dep, xv[0].w);
+        mma_m16n8k16_bf16(c, af0, x0.x ^ dep, x0.y);
+        mma_m16n8k16_bf16(c, af1, x0.z ^ dep, x0.w);
+    }
+}
+
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ void mma_step_a_only(float (&c)[4], const uint4& av,
+                                                const uint4& x0, const uint4& x1, uint32_t dep) {
+    if constexpr (Fmt == weights::DenseFormat::int8) {
+        const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
+        const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t af[4] = {i8_sm_lo_to_bf16x2(aw[s]), 0u,
+                                    i8_sm_hi_to_bf16x2(aw[s]), 0u};
+            mma_m16n8k16_bf16(c, af, xw[2 * s] ^ dep, xw[2 * s + 1]);
+        }
+    } else if constexpr (Fmt == weights::DenseFormat::fp8) {
+        const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
+        const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t af[4] = {fp8x::e4m3x2_to_bf16x2(aw[s]), 0u,
+                                    fp8x::e4m3x2_to_bf16x2(aw[s] >> 16), 0u};
+            mma_m16n8k16_bf16(c, af, xw[2 * s] ^ dep, xw[2 * s + 1]);
+        }
+    } else {
+        (void)x1;
+        const uint32_t af0[4] = {av.x, 0u, av.y, 0u};
+        const uint32_t af1[4] = {av.z, 0u, av.w, 0u};
+        mma_m16n8k16_bf16(c, af0, x0.x ^ dep, x0.y);
+        mma_m16n8k16_bf16(c, af1, x0.z ^ dep, x0.w);
+    }
+}
+
+template <weights::DenseFormat Fmt, int NJ, int U, l2::Evict Evict, bool Pred, bool Use256B>
+__device__ __forceinline__ void mma_k_loop(float (&c)[4], const uint8_t* wa, const uint8_t* wb,
+                                           const __nv_bfloat16* xp, bool la, bool lb, bool lx,
+                                           uint64_t wpol, uint32_t zero_opaque, bool& waited) {
+    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_span = 4 * k_cpl;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_span_bytes = static_cast<std::size_t>(k_span) * k_elem_bytes;
+
+#pragma unroll 1
+    for (int jb = 0; jb < NJ; jb += U) {
+        uint4 a_vec[U], b_vec[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const std::size_t off = static_cast<std::size_t>(jb + u) * k_span_bytes;
+            auto ld_w = [&](const void* p) {
+                if constexpr (Use256B) return l2::ld_stream_256b<Evict>(p, wpol);
+                else return l2::ld_stream<Evict>(p, wpol);
+            };
+            if constexpr (Pred) {
+                a_vec[u] = la ? ld_w(wa + off) : make_uint4(0u, 0u, 0u, 0u);
+                b_vec[u] = lb ? ld_w(wb + off) : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                a_vec[u] = ld_w(wa + off);
+                b_vec[u] = ld_w(wb + off);
+            }
+        }
+        if (!waited) {
+            pdl_fence_and_launch(zero_opaque);
+            waited = true;
+        }
+        // Opaque dependency keeps all U weight loads issued before the first MMA of the batch.
+        uint32_t dep = 0;
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            dep ^= a_vec[u].x ^ a_vec[u].w ^ b_vec[u].x ^ b_vec[u].w;
+        }
+        dep &= zero_opaque;
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const std::size_t xoff = static_cast<std::size_t>(jb + u) * k_span;
+            const uint4 x0 = lx ? load_x_u4(xp + xoff) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 x1 = (Fmt != weights::DenseFormat::bf16 && lx)
+                                 ? load_x_u4(xp + xoff + 8)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            mma_step_ab<Fmt>(c, a_vec[u], b_vec[u], x0, x1, dep);
+        }
     }
 }
 
@@ -267,11 +345,13 @@ __global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restri
     constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
     constexpr int k_ch = K / (k_epc * Lanes);
     static_assert(K % (k_epc * Lanes) == 0);
+    constexpr int k_batch = (M == 1) ? k_ch : ((k_ch % 3 == 0) ? 3 : 1);
     constexpr std::size_t k_row_bytes =
         static_cast<std::size_t>(K) * (Fmt != weights::DenseFormat::bf16 ? 1 : 2);
 
+    const int gid = threadIdx.x / Lanes;
     const int gl = threadIdx.x % Lanes;
-    const int row = (static_cast<int>(blockIdx.x) * Block + static_cast<int>(threadIdx.x)) / Lanes;
+    const int row = static_cast<int>(blockIdx.x) * (Block / Lanes) + gid;
     if (row >= rows) return;
     const int in = epi.input_of(row);
     if (in < 0) return;
@@ -281,24 +361,49 @@ __global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restri
                                     : static_cast<std::size_t>(row);
     const uint8_t* wr = w + wrow * k_row_bytes + static_cast<std::size_t>(gl) * 16;
     const uint64_t wpol = l2::policy<Evict>();
-    uint4 wv[k_ch];
-#pragma unroll
-    for (int i = 0; i < k_ch; ++i) {
-        wv[i] = l2::ld_stream<Evict>(wr + static_cast<std::size_t>(i) * Lanes * 16, wpol);
-    }
-    pdl_fence_and_launch(zero_opaque);
 
     float acc[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+
+    if constexpr (k_batch == k_ch) {
+        uint4 wv[k_ch];
 #pragma unroll
-    for (int i = 0; i < k_ch; ++i) {
-        const int col = (i * Lanes + gl) * k_epc;
-        float wf[k_epc];
-        unpack_vec_weights<Fmt, k_epc>(wv[i], wf);
+        for (int i = 0; i < k_ch; ++i) {
+            wv[i] = l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(i) * Lanes * 16, wpol);
+        }
+        pdl_fence_and_launch(zero_opaque);
 #pragma unroll
-        for (int m = 0; m < M; ++m) {
-            acc[m] = dot_vec_weights<k_epc>(wf, x + static_cast<std::size_t>(m) * K + col, acc[m]);
+        for (int i = 0; i < k_ch; ++i) {
+            const int col = (i * Lanes + gl) * k_epc;
+            float wf[k_epc];
+            unpack_vec_weights<Fmt, k_epc>(wv[i], wf);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                acc[m] = dot_vec_weights<k_epc>(wf, x + static_cast<std::size_t>(m) * K + col, acc[m]);
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int base = 0; base < k_ch; base += k_batch) {
+            uint4 wv[k_batch];
+#pragma unroll
+            for (int b = 0; b < k_batch; ++b) {
+                wv[b] = l2::ld_stream_256b<Evict>(
+                    wr + static_cast<std::size_t>(base + b) * Lanes * 16, wpol);
+            }
+            if (base == 0) pdl_fence_and_launch(zero_opaque);
+#pragma unroll
+            for (int b = 0; b < k_batch; ++b) {
+                const int col = ((base + b) * Lanes + gl) * k_epc;
+                float wf[k_epc];
+                unpack_vec_weights<Fmt, k_epc>(wv[b], wf);
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    acc[m] = dot_vec_weights<k_epc>(wf, x + static_cast<std::size_t>(m) * K + col,
+                                                    acc[m]);
+                }
+            }
         }
     }
 
@@ -316,20 +421,98 @@ __global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restri
     }
 }
 
+template <weights::DenseFormat Fmt, int K, int M, int WarpsPerCta, int U, class Epi, bool Gather,
+          l2::Evict Evict>
+__global__ void __launch_bounds__(32 * WarpsPerCta)
+gemv_mma_nosync_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales, int rows,
+                       uint32_t zero_opaque, Epi epi, const int32_t* __restrict__ row_map) {
+    static_assert(Epi::k_scatter);
+    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_span = 4 * k_cpl;
+    static_assert(K % (k_span * U) == 0);
+    constexpr int k_nj = K / k_span;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_row_bytes = static_cast<std::size_t>(K) * k_elem_bytes;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = (static_cast<int>(blockIdx.x) * WarpsPerCta + warp) * 16;
+    if (r0 >= rows) return;
+
+    const int ra = r0 + g;
+    const int rb = r0 + g + 8;
+    const int ia = ra < rows ? epi.input_of(ra) : -1;
+    const int ib = rb < rows ? epi.input_of(rb) : -1;
+    const std::size_t c0 = static_cast<std::size_t>(t * k_cpl);
+    const std::size_t c0_bytes = c0 * k_elem_bytes;
+
+    const int wra = (Gather && ia >= 0) ? __ldg(row_map + ra) : ra;
+    const int wrb = (Gather && ib >= 0) ? __ldg(row_map + rb) : rb;
+
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint64_t wpol = l2::policy<Evict>();
+    const bool lx = (g < M);
+    bool waited = false;
+
+    const int in0 = (Epi::k_inputs == 1) ? 0 : __shfl_sync(0xFFFFFFFFu, ia, 0);
+    const bool uniform_valid =
+        (Epi::k_inputs == 1) ? (r0 + 16 <= rows)
+                             : ((in0 >= 0) && __all_sync(0xFFFFFFFFu, ia == in0 && ib == in0));
+
+    if (uniform_valid) {
+        const uint8_t* wa = w + static_cast<std::size_t>(wra) * k_row_bytes + c0_bytes;
+        const uint8_t* wb = w + static_cast<std::size_t>(wrb) * k_row_bytes + c0_bytes;
+        const __nv_bfloat16* xp = epi.x_of(in0) + static_cast<std::size_t>(lx ? g : 0) * K + c0;
+        mma_k_loop<Fmt, k_nj, U, Evict, false, true>(c, wa, wb, xp, true, true, lx, wpol, zero_opaque,
+                                                     waited);
+    } else {
+        auto run_pred = [&](int cur) {
+            const bool la = (ia == cur);
+            const bool lb = (ib == cur);
+            const uint8_t* wa = w + static_cast<std::size_t>(la ? wra : 0) * k_row_bytes + c0_bytes;
+            const uint8_t* wb = w + static_cast<std::size_t>(lb ? wrb : 0) * k_row_bytes + c0_bytes;
+            const __nv_bfloat16* xp = epi.x_of(cur) + static_cast<std::size_t>(lx ? g : 0) * K + c0;
+            mma_k_loop<Fmt, k_nj, U, Evict, true, true>(c, wa, wb, xp, la, lb, lx, wpol, zero_opaque,
+                                                        waited);
+        };
+        if constexpr (Epi::k_inputs == 1) {
+            run_pred(0);
+        } else {
+#pragma unroll 1
+            for (int i = 0; i < Epi::k_inputs; ++i) {
+                if (__any_sync(0xFFFFFFFFu, ia == i || ib == i)) run_pred(i);
+            }
+        }
+    }
+
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (ia >= 0) {
+        const float sa = native_row_scale<Fmt>(scales, static_cast<std::size_t>(wra));
+        if (m0 < M) epi.store1(ra, m0, c[0] * sa);
+        if (m1 < M) epi.store1(ra, m1, c[1] * sa);
+    }
+    if (ib >= 0) {
+        const float sb = native_row_scale<Fmt>(scales, static_cast<std::size_t>(wrb));
+        if (m0 < M) epi.store1(rb, m0, c[2] * sb);
+        if (m1 < M) epi.store1(rb, m1, c[3] * sb);
+    }
+}
+
 template <weights::DenseFormat Fmt, int K, int M, int SplitK, int U, class Epi, bool Gather,
           l2::Evict Evict>
 __global__ void __launch_bounds__(32 * SplitK)
 gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales, int rows,
                 uint32_t zero_opaque, Epi epi, const int32_t* __restrict__ row_map) {
     constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
-    constexpr int k_x_vecs = k_cpl / 8;
     constexpr int k_span = 4 * k_cpl;
     constexpr int k_ks = K / SplitK;
     static_assert(k_ks % (k_span * U) == 0);
     constexpr int k_nj = k_ks / k_span;
     constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_row_bytes = static_cast<std::size_t>(K) * k_elem_bytes;
-    constexpr std::size_t k_span_bytes = static_cast<std::size_t>(k_span) * k_elem_bytes;
     // Stride 17 avoids 2-way bank conflicts during MMA store and epilogue coalesced read.
     __shared__ float cs[SplitK][8][17];
 
@@ -345,15 +528,13 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
     const std::size_t c0 = static_cast<std::size_t>(warp * k_ks + t * k_cpl);
     const std::size_t c0_bytes = c0 * k_elem_bytes;
 
-    auto wrow = [&](int r) {
-        return Gather ? static_cast<std::size_t>(__ldg(row_map + r)) : static_cast<std::size_t>(r);
-    };
-    const std::size_t wra = (Gather && ia >= 0) ? wrow(ra) : static_cast<std::size_t>(ra);
-    const std::size_t wrb = (Gather && ib >= 0) ? wrow(rb) : static_cast<std::size_t>(rb);
+    const int wra = (Gather && ia >= 0) ? __ldg(row_map + ra) : ra;
+    const int wrb = (Gather && ib >= 0) ? __ldg(row_map + rb) : rb;
 
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint64_t wpol = l2::policy<Evict>();
     const bool lx = (g < M);
+    bool waited = false;
 
     const int in0 = (Epi::k_inputs == 1) ? 0 : __shfl_sync(0xFFFFFFFFu, ia, 0);
     const bool uniform_valid =
@@ -361,86 +542,20 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                              : ((in0 >= 0) && __all_sync(0xFFFFFFFFu, ia == in0 && ib == in0));
 
     if (uniform_valid) {
-        const uint8_t* wa = w + wra * k_row_bytes + c0_bytes;
-        const uint8_t* wb = w + wrb * k_row_bytes + c0_bytes;
+        const uint8_t* wa = w + static_cast<std::size_t>(wra) * k_row_bytes + c0_bytes;
+        const uint8_t* wb = w + static_cast<std::size_t>(wrb) * k_row_bytes + c0_bytes;
         const __nv_bfloat16* xp = epi.x_of(in0) + static_cast<std::size_t>(lx ? g : 0) * K + c0;
-#pragma unroll 1
-        for (int jb = 0; jb < k_nj; jb += U) {
-            uint4 a_vec[U], b_vec[U], x_vec[U][k_x_vecs];
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                const std::size_t off = static_cast<std::size_t>(jb + u) * k_span_bytes;
-                a_vec[u] = l2::ld_stream<Evict>(wa + off, wpol);
-                b_vec[u] = l2::ld_stream<Evict>(wb + off, wpol);
-            }
-            if (jb == 0) pdl_fence_and_launch(zero_opaque);
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                const std::size_t xoff = static_cast<std::size_t>(jb + u) * k_span;
-#pragma unroll
-                for (int h = 0; h < k_x_vecs; ++h) {
-                    x_vec[u][h] = lx ? load_x_u4(xp + xoff + 8 * h) : make_uint4(0u, 0u, 0u, 0u);
-                }
-            }
-            // Opaque dependency keeps all U weight loads issued before the first MMA of the batch.
-            uint32_t dep = 0;
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                dep ^= a_vec[u].x ^ a_vec[u].w ^ b_vec[u].x ^ b_vec[u].w;
-#pragma unroll
-                for (int h = 0; h < k_x_vecs; ++h) dep ^= x_vec[u][h].x;
-            }
-            dep &= zero_opaque;
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                mma_step_dep<Fmt>(c, a_vec[u], b_vec[u], x_vec[u], dep);
-            }
-        }
+        mma_k_loop<Fmt, k_nj, U, Evict, false, false>(c, wa, wb, xp, true, true, lx, wpol, zero_opaque,
+                                                      waited);
     } else {
-        bool waited = false;
         auto run_pred = [&](int cur) {
             const bool la = (ia == cur);
             const bool lb = (ib == cur);
-            const uint8_t* wa = w + (la ? wra : 0) * k_row_bytes + c0_bytes;
-            const uint8_t* wb = w + (lb ? wrb : 0) * k_row_bytes + c0_bytes;
+            const uint8_t* wa = w + static_cast<std::size_t>(la ? wra : 0) * k_row_bytes + c0_bytes;
+            const uint8_t* wb = w + static_cast<std::size_t>(lb ? wrb : 0) * k_row_bytes + c0_bytes;
             const __nv_bfloat16* xp = epi.x_of(cur) + static_cast<std::size_t>(lx ? g : 0) * K + c0;
-#pragma unroll 1
-            for (int jb = 0; jb < k_nj; jb += U) {
-                uint4 a_vec[U], b_vec[U], x_vec[U][k_x_vecs];
-#pragma unroll
-                for (int u = 0; u < U; ++u) {
-                    const std::size_t off = static_cast<std::size_t>(jb + u) * k_span_bytes;
-                    a_vec[u] = la ? l2::ld_stream<Evict>(wa + off, wpol)
-                                  : make_uint4(0u, 0u, 0u, 0u);
-                    b_vec[u] = lb ? l2::ld_stream<Evict>(wb + off, wpol)
-                                  : make_uint4(0u, 0u, 0u, 0u);
-                }
-                if (!waited) {
-                    pdl_fence_and_launch(zero_opaque);
-                    waited = true;
-                }
-#pragma unroll
-                for (int u = 0; u < U; ++u) {
-                    const std::size_t xoff = static_cast<std::size_t>(jb + u) * k_span;
-#pragma unroll
-                    for (int h = 0; h < k_x_vecs; ++h) {
-                        x_vec[u][h] = lx ? load_x_u4(xp + xoff + 8 * h)
-                                         : make_uint4(0u, 0u, 0u, 0u);
-                    }
-                }
-                uint32_t dep = 0;
-#pragma unroll
-                for (int u = 0; u < U; ++u) {
-                    dep ^= a_vec[u].x ^ a_vec[u].w ^ b_vec[u].x ^ b_vec[u].w;
-#pragma unroll
-                    for (int h = 0; h < k_x_vecs; ++h) dep ^= x_vec[u][h].x;
-                }
-                dep &= zero_opaque;
-#pragma unroll
-                for (int u = 0; u < U; ++u) {
-                    mma_step_dep<Fmt>(c, a_vec[u], b_vec[u], x_vec[u], dep);
-                }
-            }
+            mma_k_loop<Fmt, k_nj, U, Evict, true, false>(c, wa, wb, xp, la, lb, lx, wpol, zero_opaque,
+                                                         waited);
         };
         if constexpr (Epi::k_inputs == 1) {
             run_pred(0);
@@ -464,20 +579,23 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
         for (int k = 0; k < SplitK; ++k) s += cs[k][m][r];
         return s;
     };
+    auto wrow_epi = [&](int r) {
+        return Gather ? static_cast<std::size_t>(__ldg(row_map + r)) : static_cast<std::size_t>(r);
+    };
     if constexpr (Epi::k_scatter) {
         for (int k = threadIdx.x; k < 16 * M; k += 32 * SplitK) {
             const int m = k >> 4;
             const int r = k & 15;
             const int row = r0 + r;
             if (row < rows && (uniform_valid || epi.input_of(row) >= 0)) {
-                epi.store1(row, m, total(r, m) * native_row_scale<Fmt>(scales, wrow(row)));
+                epi.store1(row, m, total(r, m) * native_row_scale<Fmt>(scales, wrow_epi(row)));
             }
         }
-    } else {
+    } else if (threadIdx.x < 16) {
         const int r = threadIdx.x;
         const int row = r0 + r;
-        if (r < 16 && row < rows) {
-            const float scale = native_row_scale<Fmt>(scales, wrow(row));
+        if (row < rows) {
+            const float scale = native_row_scale<Fmt>(scales, wrow_epi(row));
             float y[M];
 #pragma unroll
             for (int m = 0; m < M; ++m) y[m] = total(r, m) * scale;
@@ -486,16 +604,17 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
     }
 }
 
-template <weights::DenseFormat Fmt, int K, int NTile, int SplitK, class Epi, l2::Evict Evict>
+template <weights::DenseFormat Fmt, int K, int M, int NTile, int SplitK, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(NTile * SplitK * 32)
-gemv_wo_m1_splitk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
-                         uint32_t zero_opaque, Epi epi) {
+gemv_wo_vec_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
+                   uint32_t zero_opaque, Epi epi) {
     constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
     constexpr int k_ch = K / (SplitK * 32 * k_epc);
     static_assert(K % (SplitK * 32 * k_epc) == 0);
+    constexpr int k_batch = (M == 1 && k_ch <= 6) ? k_ch : ((k_ch % 3 == 0) ? 3 : 2);
+    static_assert(k_ch % k_batch == 0);
     constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_row_bytes = static_cast<std::size_t>(K) * k_elem_bytes;
-    __shared__ float sm[NTile][SplitK];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -503,47 +622,93 @@ gemv_wo_m1_splitk_kernel(const uint8_t* __restrict__ w, const float* __restrict_
     const int sk = warp % SplitK;
     const int row = static_cast<int>(blockIdx.x) * NTile + lr;
     const uint64_t wpol = l2::policy<Evict>();
+    const __nv_bfloat16* xbase = epi.x_of(0);
 
     const std::size_t c_base = static_cast<std::size_t>(sk * k_ch * 32 + lane) * 16;
     const uint8_t* wr = w + static_cast<std::size_t>(row) * k_row_bytes + c_base;
-    uint4 wv[k_ch];
+
+    float acc[M];
 #pragma unroll
-    for (int i = 0; i < k_ch; ++i) {
-        wv[i] = l2::ld_stream<Evict>(wr + static_cast<std::size_t>(i) * 512, wpol);
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+
+    if constexpr (k_batch == k_ch) {
+        uint4 wv[k_ch];
+#pragma unroll
+        for (int i = 0; i < k_ch; ++i) {
+            wv[i] = l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(i) * 512, wpol);
+        }
+        pdl_fence_and_launch(zero_opaque);
+#pragma unroll
+        for (int i = 0; i < k_ch; ++i) {
+            float wf[k_epc];
+            unpack_vec_weights<Fmt, k_epc>(wv[i], wf);
+            const int col = ((sk * k_ch + i) * 32 + lane) * k_epc;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                acc[m] = dot_vec_weights<k_epc>(wf, xbase + static_cast<std::size_t>(m) * K + col,
+                                                acc[m]);
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int base = 0; base < k_ch; base += k_batch) {
+            uint4 wv[k_batch];
+#pragma unroll
+            for (int b = 0; b < k_batch; ++b) {
+                wv[b] = l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(base + b) * 512,
+                                                  wpol);
+            }
+            if (base == 0) pdl_fence_and_launch(zero_opaque);
+#pragma unroll
+            for (int b = 0; b < k_batch; ++b) {
+                float wf[k_epc];
+                unpack_vec_weights<Fmt, k_epc>(wv[b], wf);
+                const int col = ((sk * k_ch + base + b) * 32 + lane) * k_epc;
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    acc[m] = dot_vec_weights<k_epc>(
+                        wf, xbase + static_cast<std::size_t>(m) * K + col, acc[m]);
+                }
+            }
+        }
     }
-    pdl_fence_and_launch(zero_opaque);
 
-    float acc = 0.0f;
-    const __nv_bfloat16* xbase = epi.x_of(0);
+    if constexpr (SplitK == 1) {
+        const float scale = native_row_scale<Fmt>(scales, static_cast<std::size_t>(row));
+        float y[M];
 #pragma unroll
-    for (int i = 0; i < k_ch; ++i) {
-        float wf[k_epc];
-        unpack_vec_weights<Fmt, k_epc>(wv[i], wf);
-        const int col = ((sk * k_ch + i) * 32 + lane) * k_epc;
-        acc = dot_vec_weights<k_epc>(wf, xbase + col, acc);
-    }
-
-    const float part = warp_reduce_sum(acc);
-    if (lane == 0) sm[lr][sk] = part;
-    __syncthreads();
-
-    if (threadIdx.x < NTile) {
-        const int r = threadIdx.x;
-        const int out_row = static_cast<int>(blockIdx.x) * NTile + r;
-        float s = 0.0f;
+        for (int m = 0; m < M; ++m) y[m] = warp_reduce_sum(acc[m]) * scale;
+        if (lane == 0) epi.store_row(row, y);
+    } else {
+        __shared__ float sm[NTile][SplitK][M];
 #pragma unroll
-        for (int k = 0; k < SplitK; ++k) s += sm[r][k];
-        float y[1] = {s * native_row_scale<Fmt>(scales, static_cast<std::size_t>(out_row))};
-        epi.store_row(out_row, y);
+        for (int m = 0; m < M; ++m) {
+            const float part = warp_reduce_sum(acc[m]);
+            if (lane == 0) sm[lr][sk][m] = part;
+        }
+        __syncthreads();
+        if (threadIdx.x < NTile) {
+            const int r = threadIdx.x;
+            const int out_row = static_cast<int>(blockIdx.x) * NTile + r;
+            const float scale = native_row_scale<Fmt>(scales, static_cast<std::size_t>(out_row));
+            float y[M];
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < SplitK; ++k) s += sm[r][k][m];
+                y[m] = s * scale;
+            }
+            epi.store_row(out_row, y);
+        }
     }
 }
 
 template <weights::DenseFormat Fmt, int K, int M, int SplitK, int U, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(32 * SplitK)
-gemv_wo_mma9_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
+gemv_wo_mma6_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                     uint32_t zero_opaque, Epi epi) {
     constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
-    constexpr int k_x_vecs = k_cpl / 8;
     constexpr int k_span = 4 * k_cpl;
     constexpr int k_ks = K / SplitK;
     static_assert(k_ks % (k_span * U) == 0);
@@ -551,64 +716,54 @@ gemv_wo_mma9_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sca
     constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_row_bytes = static_cast<std::size_t>(K) * k_elem_bytes;
     constexpr std::size_t k_span_bytes = static_cast<std::size_t>(k_span) * k_elem_bytes;
-    __shared__ float cs[SplitK][8][10];
+    __shared__ float cs[SplitK][8][7];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int r0 = static_cast<int>(blockIdx.x) * 9;
+    const int r0 = static_cast<int>(blockIdx.x) * 6;
     const std::size_t c0 = static_cast<std::size_t>(warp * k_ks + t * k_cpl);
     const std::size_t c0_bytes = c0 * k_elem_bytes;
-    const uint8_t* wa = w + static_cast<std::size_t>(r0 + g) * k_row_bytes + c0_bytes;
-    const uint8_t* wb = w + static_cast<std::size_t>(r0 + 8) * k_row_bytes + c0_bytes;
+    const bool has_a = (g < 6);
+    const uint8_t* wa = w + static_cast<std::size_t>(r0 + (has_a ? g : 0)) * k_row_bytes + c0_bytes;
     const bool lx = (g < M);
-    const bool has_b = (g == 0);
     const __nv_bfloat16* xp = epi.x_of(0) + static_cast<std::size_t>(lx ? g : 0) * K + c0;
     const uint64_t wpol = l2::policy<Evict>();
 
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll 1
     for (int jb = 0; jb < k_nj; jb += U) {
-        uint4 a_vec[U], b_vec[U], x_vec[U][k_x_vecs];
+        uint4 a_vec[U];
 #pragma unroll
         for (int u = 0; u < U; ++u) {
             const std::size_t off = static_cast<std::size_t>(jb + u) * k_span_bytes;
-            a_vec[u] = l2::ld_stream<Evict>(wa + off, wpol);
-            b_vec[u] = has_b ? l2::ld_stream<Evict>(wb + off, wpol) : make_uint4(0u, 0u, 0u, 0u);
+            a_vec[u] = has_a ? l2::ld_stream<Evict>(wa + off, wpol)
+                             : make_uint4(0u, 0u, 0u, 0u);
         }
         if (jb == 0) pdl_fence_and_launch(zero_opaque);
-#pragma unroll
-        for (int u = 0; u < U; ++u) {
-            const std::size_t xoff = static_cast<std::size_t>(jb + u) * k_span;
-#pragma unroll
-            for (int h = 0; h < k_x_vecs; ++h) {
-                x_vec[u][h] = lx ? load_x_u4(xp + xoff + 8 * h) : make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
         uint32_t dep = 0;
 #pragma unroll
-        for (int u = 0; u < U; ++u) {
-            dep ^= a_vec[u].x ^ a_vec[u].w ^ b_vec[u].x;
-#pragma unroll
-            for (int h = 0; h < k_x_vecs; ++h) dep ^= x_vec[u][h].x;
-        }
+        for (int u = 0; u < U; ++u) dep ^= a_vec[u].x ^ a_vec[u].w;
         dep &= zero_opaque;
 #pragma unroll
         for (int u = 0; u < U; ++u) {
-            mma_step_dep<Fmt>(c, a_vec[u], b_vec[u], x_vec[u], dep);
+            const std::size_t xoff = static_cast<std::size_t>(jb + u) * k_span;
+            const uint4 x0 = lx ? load_x_u4(xp + xoff) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 x1 = (Fmt != weights::DenseFormat::bf16 && lx)
+                                 ? load_x_u4(xp + xoff + 8)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            mma_step_a_only<Fmt>(c, a_vec[u], x0, x1, dep);
         }
     }
 
-    cs[warp][2 * t][g] = c[0];
-    cs[warp][2 * t + 1][g] = c[1];
-    if (has_b) {
-        cs[warp][2 * t][8] = c[2];
-        cs[warp][2 * t + 1][8] = c[3];
+    if (has_a) {
+        cs[warp][2 * t][g] = c[0];
+        cs[warp][2 * t + 1][g] = c[1];
     }
     __syncthreads();
 
-    if (threadIdx.x < 9) {
+    if (threadIdx.x < 6) {
         const int r = threadIdx.x;
         const int row = r0 + r;
         const float scale = native_row_scale<Fmt>(scales, static_cast<std::size_t>(row));
@@ -628,16 +783,12 @@ template <weights::DenseFormat Fmt, int M, class Epi, bool Gather>
 __global__ void __launch_bounds__(256) gemv_tile_kernel(weights::Dense w, uint32_t zero_opaque,
                                                         Epi epi) {
     using Tile = WeightTile<Fmt>;
+    const int row = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    const int row = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
-                     static_cast<int>(threadIdx.x)) >>
-                    5;
     if (row >= w.rows) return;
     const int in = epi.input_of(row);
     if (in < 0) return;
-
     const int phys_row = Gather ? __ldg(w.row_map + row) : row;
-    const float rscale = Tile::load_row_scale(w, phys_row);
     const __nv_bfloat16* x_base = epi.x_of(in);
     const int cols = w.cols;
 
@@ -667,16 +818,17 @@ __global__ void __launch_bounds__(256) gemv_tile_kernel(weights::Dense w, uint32
         }
     }
 
+    const float scale = Tile::load_row_scale(w, phys_row);
+    float v[M];
 #pragma unroll
-    for (int m = 0; m < M; ++m) acc[m] = warp_reduce_sum(acc[m]) * rscale;
-
+    for (int m = 0; m < M; ++m) v[m] = warp_reduce_sum(acc[m]) * scale;
     if constexpr (Epi::k_scatter) {
         if (lane == 0) {
 #pragma unroll
-            for (int m = 0; m < M; ++m) epi.store1(row, m, acc[m]);
+            for (int m = 0; m < M; ++m) epi.store1(row, m, v[m]);
         }
     } else {
-        epi.store(row, acc, lane, 0xFFFFFFFFu);
+        epi.store(row, v, lane, 0xFFFFFFFFu);
     }
 }
 
@@ -716,7 +868,7 @@ void launch_tile_format(const weights::Dense& w, bool use_pdl, cudaStream_t stre
         case weights::DenseFormat::iq4_nl: run(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_nl>{}); break;
         case weights::DenseFormat::iq4_xs: run(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_xs>{}); break;
         case weights::DenseFormat::mxfp4:  run(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp4>{}); break;
-        default: SEPPIA_CHECK(false, "dense: unexpected format in tile dispatch");
+        default: SEPPIA_CHECK(false, "dense: unsupported tile format");
     }
 }
 
@@ -733,8 +885,8 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
 
     auto go = [&](auto mc) {
         constexpr int MM = decltype(mc)::value;
-        auto epi = make(std::integral_constant<int, MM>{});
-        using E = decltype(epi);
+        using E = Epi<MM>;
+        E epi = make(mc);
 
         if (w.format != weights::DenseFormat::bf16 && w.format != weights::DenseFormat::fp8 &&
             w.format != weights::DenseFormat::int8) {
@@ -742,46 +894,80 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
             return;
         }
 
+        auto with_fmt = [&](auto&& fn) {
+            if (w.format == weights::DenseFormat::fp8) {
+                fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8>{});
+            } else if (w.format == weights::DenseFormat::int8) {
+                fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int8>{});
+            } else {
+                fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
+            }
+        };
+
         auto launch_with_evict = [&](auto evict_tag) {
             constexpr l2::Evict k_evict = decltype(evict_tag)::value;
             constexpr bool k_is_wo = !Gather && !E::k_scatter && (K == 3072);
             if constexpr (k_is_wo) {
-                auto with_fmt = [&](auto&& fn) {
-                    if (w.format == weights::DenseFormat::fp8) {
-                        fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8>{});
-                    } else if (w.format == weights::DenseFormat::int8) {
-                        fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int8>{});
-                    } else {
-                        fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
-                    }
-                };
                 if constexpr (MM == 1) {
                     if (is_wave_balanced(rows, 6, facts)) {
                         const dim3 grid(static_cast<unsigned>(rows / 6));
                         with_fmt([&](auto ft) {
-                            launch_dense(gemv_wo_m1_splitk_kernel<decltype(ft)::value, K, 6, 2, E, k_evict>,
-                                         grid, 6 * 2 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
+                            launch_dense(gemv_wo_vec_kernel<decltype(ft)::value, K, 1, 6, 1, E, k_evict>,
+                                         grid, 6 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
                         });
                         return;
                     }
-                } else if (is_wave_balanced(rows, 9, facts)) {
-                    const dim3 grid(static_cast<unsigned>(rows / 9));
-                    with_fmt([&](auto ft) {
-                        launch_dense(gemv_wo_mma9_kernel<decltype(ft)::value, K, MM, 8, 3, E, k_evict>,
-                                     grid, 8 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
-                    });
+                } else if constexpr (MM == 2) {
+                    if (w.format != weights::DenseFormat::bf16 && is_wave_balanced(rows, 2, facts)) {
+                        const dim3 grid(static_cast<unsigned>(rows / 2));
+                        with_fmt([&](auto ft) {
+                            launch_dense(gemv_wo_vec_kernel<decltype(ft)::value, K, 2, 2, 2, E, k_evict>,
+                                         grid, 2 * 2 * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
+                        });
+                        return;
+                    }
+                }
+                if constexpr (MM >= 2) {
+                    if (is_wave_balanced(rows, 6, facts)) {
+                        constexpr int k_sk = (MM >= 5) ? 4 : 8;
+                        const dim3 grid(static_cast<unsigned>(rows / 6));
+                        with_fmt([&](auto ft) {
+                            launch_dense(gemv_wo_mma6_kernel<decltype(ft)::value, K, MM, k_sk, 3, E, k_evict>,
+                                         grid, k_sk * 32, 0, 1, false, use_pdl, stream, wp, sc, 0u, epi);
+                        });
+                        return;
+                    }
+                }
+            }
+
+            constexpr bool k_vec_m2 = E::k_scatter && (K == 2304) && (Block == 256) && (MM == 2);
+            if constexpr (k_vec_m2) {
+                if (w.format != weights::DenseFormat::bf16 &&
+                    !prefer_int8_m1_tc(facts, paths, AllowInt8TcHint)) {
+                    constexpr int k_b = Block > 0 ? Block : 256;
+                    const dim3 grid(static_cast<unsigned>((rows * 16 + k_b - 1) / k_b));
+                    if (w.format == weights::DenseFormat::int8) {
+                        launch_dense(gemv_vec_kernel<weights::DenseFormat::int8, K, MM, 16, k_b, E, Gather, k_evict>,
+                                     grid, k_b, 0, 1, false, use_pdl, stream, wp, sc, rows, 0u, epi, rm);
+                    } else {
+                        launch_dense(gemv_vec_kernel<weights::DenseFormat::fp8, K, MM, 16, k_b, E, Gather, k_evict>,
+                                     grid, k_b, 0, 1, false, use_pdl, stream, wp, sc, rows, 0u, epi, rm);
+                    }
                     return;
                 }
             }
 
-            constexpr bool k_vec_proj = (E::k_inputs > 1) && (K == 2304) && (Block == 256) && (MM == 2);
-            if constexpr (k_vec_proj) {
-                if (w.format == weights::DenseFormat::int8 &&
-                    !prefer_int8_m1_tc(facts, paths, AllowInt8TcHint)) {
-                    constexpr int k_b = Block > 0 ? Block : 256;
-                    launch_dense(gemv_vec_kernel<weights::DenseFormat::int8, K, MM, 16, k_b, E, Gather, k_evict>,
-                                 dim3(static_cast<unsigned>((rows * 16 + k_b - 1) / k_b)), k_b, 0, 1,
-                                 false, use_pdl, stream, wp, sc, rows, 0u, epi, rm);
+            constexpr bool k_nosync_mma = E::k_scatter && (E::k_inputs == 1) && (K == 2304) && (MM >= 2);
+            if constexpr (k_nosync_mma) {
+                if (facts.sms > 0 && rows >= facts.sms * 16) {
+                    constexpr int k_w = (E::k_inputs > 1) ? 2 : 4;
+                    constexpr int k_u = (E::k_inputs > 1) ? 3 : 4;
+                    const dim3 grid(static_cast<unsigned>((rows + 16 * k_w - 1) / (16 * k_w)));
+                    with_fmt([&](auto ft) {
+                        launch_dense(
+                            gemv_mma_nosync_kernel<decltype(ft)::value, K, MM, k_w, k_u, E, Gather, k_evict>,
+                            grid, k_w * 32, 0, 1, false, use_pdl, stream, wp, sc, rows, 0u, epi, rm);
+                    });
                     return;
                 }
             }

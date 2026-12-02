@@ -22,6 +22,78 @@ inline constexpr int k_h = arch::k_hidden;
 inline constexpr float k_eps = 1e-6f;
 inline constexpr int k_cl = 16;
 
+inline gpu::GatesRouterPath resolve_gates_router_mode(const gpu::Facts& facts,
+                                                      const gpu::Paths& paths) noexcept {
+    gpu::GatesRouterPath mode = paths.gates_router;
+    if (mode == gpu::GatesRouterPath::cluster_reduce && !facts.has_clusters) {
+        mode = gpu::GatesRouterPath::non_coop;
+    }
+    if (mode == gpu::GatesRouterPath::coop_grid && !facts.has_coop_launch) {
+        mode = gpu::GatesRouterPath::non_coop;
+    }
+    return mode;
+}
+
+template <bool GlobalCg>
+__device__ __forceinline__ void warp_select_top8(int m, const float* __restrict__ logits,
+                                                 const float* __restrict__ bias,
+                                                 int* __restrict__ idx, float* __restrict__ wts) {
+    constexpr int k_exp = arch::k_experts;
+    constexpr int k_tk = arch::k_top_k;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    float s[4];
+    uint64_t k[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int e = r * 32 + lane;
+        const float l = GlobalCg ? __ldcg(logits + e) : logits[e];
+        const float b = __ldg(bias + e);
+        s[r] = 1.0f / (1.0f + expf(-l));
+        const uint32_t o = float_order_key(s[r] + b + 0.0f);
+        k[r] = (static_cast<uint64_t>(o) << 7) | static_cast<uint64_t>(k_exp - 1 - e);
+    }
+
+    int sel_e = 0;
+    float sel_s = 0.0f;
+#pragma unroll
+    for (int rank = 0; rank < k_tk; ++rank) {
+        uint64_t best = k[0] > k[1] ? k[0] : k[1];
+        const uint64_t b23 = k[2] > k[3] ? k[2] : k[3];
+        if (b23 > best) best = b23;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, off);
+            if (other > best) best = other;
+        }
+        const int win_e = (k_exp - 1) - static_cast<int>(best & 127u);
+        const int win_lane = win_e & 31;
+        const int win_slot = win_e >> 5;
+        float my_s = s[0];
+        if (win_slot == 1) my_s = s[1];
+        else if (win_slot == 2) my_s = s[2];
+        else if (win_slot == 3) my_s = s[3];
+        if (lane == win_lane) {
+            if (win_slot == 0) k[0] = 0ULL;
+            else if (win_slot == 1) k[1] = 0ULL;
+            else if (win_slot == 2) k[2] = 0ULL;
+            else k[3] = 0ULL;
+        }
+        const float win_s = __shfl_sync(0xFFFFFFFFu, my_s, win_lane);
+        if (lane == rank) {
+            sel_e = win_e;
+            sel_s = win_s;
+        }
+    }
+
+    if (lane < k_tk) {
+        float sum = sel_s;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFu, sum, off);
+        idx[m * k_tk + lane] = sel_e;
+        wts[m * k_tk + lane] = sel_s / (sum + 1e-20f) * 8.0f;
+    }
+}
+
 constexpr std::size_t gates_down_bytes(int max_m) noexcept {
     return math::align_up(static_cast<std::size_t>(k_max_gates) * max_m * k_gate_rank * sizeof(float),
                           std::size_t{256});

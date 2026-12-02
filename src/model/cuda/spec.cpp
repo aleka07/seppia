@@ -6,6 +6,7 @@
 #include "model/cuda/data.h"
 #include "model/cuda/runtime.h"
 #include "model/cuda/workspace.h"
+#include "draft/cuda/dspark.h"
 
 #include <cuda_runtime.h>
 
@@ -139,6 +140,10 @@ SpecStats Runtime::run_plain_decode(
             }
             int32_t tok = 0;
             if (static_cast<std::size_t>(i) < sampling.forced.size()) {
+                if (i == 0) {
+                    chain_done_[0].record(s);
+                    chain_done_[0].sync();
+                }
                 tok = sampling.forced[static_cast<std::size_t>(i)];
             } else {
                 tok = sample_host_token(cur_logits, sp, rng, host_blk, dev_blk, chain_done_[0],
@@ -272,10 +277,15 @@ SpecStats Runtime::run_spec_decode(
     const ctrl::Widths widths = pack_widths(verify_widths_);
     const int max_verify_w = verify_widths_.back();
 
-    const int32_t initial =
-        forced ? sampling.forced[0]
-               : sample_host_token(first_logits_dev, sp, rng, host_blk, dev_blk, chain_done_[0],
-                                   ds.head, s);
+    int32_t initial = 0;
+    if (forced) {
+        chain_done_[0].record(s);
+        chain_done_[0].sync();
+        initial = sampling.forced[0];
+    } else {
+        initial = sample_host_token(first_logits_dev, sp, rng, host_blk, dev_blk, chain_done_[0],
+                                    ds.head, s);
+    }
     int32_t anchor = initial;
 
     ++stats.generated_tokens;
@@ -336,6 +346,26 @@ SpecStats Runtime::run_spec_decode(
     }
 #endif
 
+    draft::Dspark* dspark =
+        (use_greedy_switch && !forced && drafter.kind() == draft::Kind::dspark)
+            ? static_cast<draft::Dspark*>(&drafter)
+            : nullptr;
+    if (dspark != nullptr) {
+        kernels::draft::RoundInputs ri{};
+        ri.num_widths = widths.n;
+        for (int i = 0; i < widths.n; ++i) {
+            ri.widths[i] = widths.w[i];
+            ri.taps_bf16[i] = ws_->buffers(widths.w[i]).taps;
+        }
+        ri.width_dev = &dev_blk->selected_width;
+        ri.accepted_dev = &ws_->accept_result_dev->accepted;
+        ri.next_greedy_dev = &ws_->accept_result_dev->next;
+        ri.next_sampled_dev = &ws_->accept_result_dev->next;
+        if (!dspark->has_round_binding(ri)) {
+            dspark->bind_round(ri, capture_stream_.get());
+        }
+    }
+
     int pos = start_pos;
     draft::Proposal prop = drafter.propose(anchor, pos, sp.temperature, next_draft_seed(), s);
     std::array<int32_t, 8> round_tokens{};
@@ -368,10 +398,13 @@ SpecStats Runtime::run_spec_decode(
         int acc = 0;
         int32_t bonus = 0;
 
+        const bool overlap = can_switch && use_greedy_switch && (dspark != nullptr) &&
+                             (rem_ctx >= max_verify_w + draft::Dspark::k_block);
         if (can_switch && use_greedy_switch) {
             verify_switch_graph_.launch(s);
             ws_->greedy_accept_graph.launch(s);
             chain_done_[0].record(s);
+            if (overlap) prop = dspark->advance_device(pos, s);
             chain_done_[0].sync();
 
             const ctrl::VerifyRecord rec = unpack_verify_record(host_blk, round_tokens);
@@ -492,23 +525,37 @@ SpecStats Runtime::run_spec_decode(
                 ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, nullptr, pos,
                                       nullptr, keep_acc + 1, m, s);
             }
-            for (int i = 0; i < keep_acc; ++i) {
-                host_blk->verified_tokens[i] = round_tokens[static_cast<std::size_t>(i)];
+            if (overlap && keep_acc == acc) {
+                dspark->finish_overlapped(
+                    std::span<const int32_t>(round_tokens.data(),
+                                             static_cast<std::size_t>(keep_acc)),
+                    keep_acc + 1, s);
+            } else {
+                for (int i = 0; i < keep_acc; ++i) {
+                    host_blk->verified_tokens[i] = round_tokens[static_cast<std::size_t>(i)];
+                }
+                drafter.finish_round(
+                    std::span<const int32_t>(round_tokens.data(),
+                                             static_cast<std::size_t>(keep_acc)),
+                    keep_acc > 0 ? dev_blk->verified_tokens : nullptr, taps_m, pos + 1, s);
             }
-            drafter.finish_round(
-                std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(keep_acc)),
-                keep_acc > 0 ? dev_blk->verified_tokens : nullptr, taps_m, pos + 1, s);
             state_->length = pos + keep_acc + 1;
             stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             break;
         }
 
-        for (int i = 0; i < round_len; ++i) {
-            host_blk->verified_tokens[i] = round_tokens[static_cast<std::size_t>(i)];
+        if (overlap) {
+            dspark->finish_overlapped(
+                std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)),
+                round_len, s);
+        } else {
+            for (int i = 0; i < round_len; ++i) {
+                host_blk->verified_tokens[i] = round_tokens[static_cast<std::size_t>(i)];
+            }
+            prop = drafter.advance(
+                std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)),
+                dev_blk->verified_tokens, taps_m, pos + 1, sp.temperature, next_draft_seed(), s);
         }
-        prop = drafter.advance(
-            std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)),
-            dev_blk->verified_tokens, taps_m, pos + 1, sp.temperature, next_draft_seed(), s);
 
         pos += round_len;
         state_->length = pos;

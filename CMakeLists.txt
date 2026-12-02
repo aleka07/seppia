@@ -216,6 +216,25 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_library(seppia_kernels_draft src/kernels/draft)
   seppia_link(seppia_kernels_draft PUBLIC seppia_kernels_common seppia_kernels_blas seppia_core_cuda)
 
+  set(DRAFT_SHORTLIST_INC "${CMAKE_BINARY_DIR}/generated/kernels/draft/draft_shortlist.inc")
+  get_target_property(_seppia_kernels_draft_type seppia_kernels_draft TYPE)
+  if(NOT _seppia_kernels_draft_type STREQUAL "INTERFACE_LIBRARY")
+    add_custom_command(
+      OUTPUT "${DRAFT_SHORTLIST_INC}"
+      COMMAND ${CMAKE_COMMAND}
+        -DINPUT=${CMAKE_SOURCE_DIR}/src/kernels/draft/draft_shortlist.bin
+        -DOUTPUT=${DRAFT_SHORTLIST_INC}
+        -P ${CMAKE_SOURCE_DIR}/cmake/GenerateShortlist.cmake
+      DEPENDS
+        "${CMAKE_SOURCE_DIR}/src/kernels/draft/draft_shortlist.bin"
+        "${CMAKE_SOURCE_DIR}/cmake/GenerateShortlist.cmake"
+      COMMENT "Generating kernels/draft/draft_shortlist.inc from draft_shortlist.bin"
+      VERBATIM
+    )
+    target_sources(seppia_kernels_draft PRIVATE "${DRAFT_SHORTLIST_INC}")
+    target_include_directories(seppia_kernels_draft PRIVATE "${CMAKE_BINARY_DIR}/generated")
+  endif()
+
   seppia_library(seppia_kernels_vision src/kernels/vision)
   seppia_link(seppia_kernels_vision PUBLIC seppia_kernels_common seppia_kernels_blas seppia_core_cuda)
 
