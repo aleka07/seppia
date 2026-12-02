@@ -5,10 +5,26 @@
 #include "kernels/moe/moe.h"
 #include "model/cuda/data.h"
 #include "model/cuda/workspace.h"
+#include "kernels/draft/draft.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
+
+namespace seppia::kernels::dense {
+void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
+                    float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+}  // namespace seppia::kernels::dense
+
+namespace seppia::kernels::moe {
+void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+               const weights::Expert& expert, const float* conv_w, float* conv_state,
+               float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+               const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
+               Stream stream);
+}  // namespace seppia::kernels::moe
 
 namespace seppia::model {
 namespace {
@@ -51,6 +67,12 @@ Decoder::Decoder(const Weights& weights, const edit::Plan& edit_plan, State& sta
     seg_sliding_single_ = base + off0;
     seg_sliding_multi_ = base + off1;
     seg_full_ = base + off2;
+
+    tree_spec_.dev_buf = cuda::DeviceBuffer(64);
+    if (auto mapped = cuda::try_map(sizeof(kernels::draft::TreeAcceptRecord))) {
+        tree_spec_.record_host = std::move(*mapped);
+        std::memset(tree_spec_.record_host.data(), 0, sizeof(kernels::draft::TreeAcceptRecord));
+    }
 }
 
 Decoder::~Decoder() = default;
@@ -217,9 +239,15 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         }
         attn::decode(a, facts_, paths_, stream);
 
-        dense::proj_conv(b.attn_out, m, layer.wo, layer.attn_conv, state_.conv_attn_at(v), b.y,
-                         history ? (b.hist_attn + vu * m * k_hidden) : nullptr, facts_, paths_,
-                         stream);
+        if (tree_mask_dev != nullptr) {
+            dense::proj_conv_tree(b.attn_out, m, layer.wo, layer.attn_conv, state_.conv_attn_at(v),
+                                  b.y, history ? (b.hist_attn + vu * m * k_hidden) : nullptr,
+                                  tree_mask_dev, facts_, paths_, stream);
+        } else {
+            dense::proj_conv(b.attn_out, m, layer.wo, layer.attn_conv, state_.conv_attn_at(v), b.y,
+                             history ? (b.hist_attn + vu * m * k_hidden) : nullptr, facts_, paths_,
+                             stream);
+        }
 
         const float* mbase = boundary ? nullptr : hid;
         dense::Mix mp =
@@ -261,9 +289,16 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         }
 
         moe::up(b.xm, m, b.idx, layer.experts, b.act, facts_, paths_, stream);
-        moe::down(b.act, m, b.idx, b.wts, layer.experts, layer.mlp_conv, state_.conv_mlp_at(v),
-                  b.y2, history ? (b.hist_mlp + vu * m * k_hidden) : nullptr, ds.moe, facts_,
-                  paths_, stream);
+        if (tree_mask_dev != nullptr) {
+            moe::down_tree(b.act, m, b.idx, b.wts, layer.experts, layer.mlp_conv,
+                           state_.conv_mlp_at(v), b.y2,
+                           history ? (b.hist_mlp + vu * m * k_hidden) : nullptr, tree_mask_dev,
+                           ds.moe, facts_, paths_, stream);
+        } else {
+            moe::down(b.act, m, b.idx, b.wts, layer.experts, layer.mlp_conv, state_.conv_mlp_at(v),
+                      b.y2, history ? (b.hist_mlp + vu * m * k_hidden) : nullptr, ds.moe, facts_,
+                      paths_, stream);
+        }
 
         prev_v = v;
     }

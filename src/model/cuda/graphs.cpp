@@ -6,6 +6,7 @@
 #include "model/cuda/runtime.h"
 #include "model/cuda/vision.h"
 #include "model/cuda/workspace.h"
+#include "draft/cuda/dspark.h"
 
 #include <cuda_runtime.h>
 
@@ -152,6 +153,7 @@ void Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     has_verify_switch_ = false;
     ws_->greedy_accept_graph.reset();
     ws_->has_greedy_accept_graph = false;
+    if (decoder_ != nullptr) decoder_->tree_spec().reset_graphs();
     for (cuda::Graph& g : step_graphs_) g.reset();
 
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
@@ -217,6 +219,43 @@ void Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
                     });
                 has_verify_switch_ = true;
                 perf::state().spec_graph.hit(true);
+
+                if (drafter_->kind() == draft::Kind::dspark && has_width(2) && has_width(4) &&
+                    has_width(8) && decoder_->tree_spec().record_host.data() != nullptr) {
+                    auto* dspark = static_cast<draft::Dspark*>(drafter_);
+                    const auto* tprop = dspark->tree_proposal_dev();
+                    if (tprop != nullptr) {
+                        for (int wm : {4, 8}) {
+                            ctrl::set_step_inputs(zero_toks.data(), wm, 0, ws_->token_dev,
+                                                  ws_->pos_dev, stream_.get());
+                            decoder_->decode(ws_->buffers(wm), ws_->pos_dev, true, record_taps,
+                                             stream_.get(), tprop->mask, tprop->pos_delta);
+                        }
+                        model::reset_state(*state_, stream_.get());
+                        ws_->reset_counters(stream_.get());
+                        cuda::sync_setup(stream_.get());
+
+                        auto& ts = decoder_->tree_spec();
+                        ts.verify_graph = cuda::Graph::capture_switch(
+                            capture_stream_.get(), stream_.get(), 5,
+                            [&](Stream s, cuda::Graph::ConditionalHandle h) {
+                                kernels::draft::tree_verify_select(
+                                    tprop, ws_->token_dev, &mapped_dev->selected_width,
+                                    ts.branch_dev(), static_cast<uint64_t>(h), s);
+                            },
+                            [&](Stream s, int br) {
+                                const int bm = (br == 0) ? 2 : ((br == 1 || br == 3) ? 4 : 8);
+                                const bool tree = (br >= 3);
+                                ctrl::verify_save(state_->control_ptrs(), ws_->backup, ws_->pos_dev,
+                                                  0, bm, s);
+                                decoder_->decode(ws_->buffers(bm), ws_->pos_dev, true, record_taps,
+                                                 s, tree ? tprop->mask : nullptr,
+                                                 tree ? tprop->pos_delta : nullptr);
+                            });
+                        ts.verify_ready = true;
+                        ts.bound_prop = tprop;
+                    }
+                }
             } else {
                 perf::state().spec_graph.hit(false, "drafter has no fixed proposal buffer", false);
             }

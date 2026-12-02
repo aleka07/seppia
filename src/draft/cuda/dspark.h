@@ -65,6 +65,9 @@ class Dspark final : public Drafter {
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const float* qstats_dev() const noexcept { return qstats_; }
+    static constexpr int k_tree_min_pos = 16384;
+    const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept { return tree_prop_; }
+    bool tree_enabled_at(int pos) const noexcept { return tree_opt_in_ || pos >= k_tree_min_pos; }
     bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept;
     void bind_round(const kernels::draft::RoundInputs& in, Stream stream);
     Proposal advance_device(int round_start_pos, Stream stream);
@@ -98,9 +101,9 @@ class Dspark final : public Drafter {
     void ensure_seed(uint64_t seed, Stream stream);
     void commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     void run_small_commit(Stream stream);
-    void run_draft(int bucket, Stream stream);
+    void run_draft(int bucket, bool tree_mode, Stream stream);
     void run_advance(int bucket, Stream stream);
-    void run_layers(int bucket, Stream stream);
+    void run_layers(int bucket, bool tree_mode, Stream stream);
     void note_tokens(std::span<const int32_t> tokens, Stream stream);
     void upload_w1_and_map(std::span<const int32_t> ids, int row, int new_total_rows, Stream stream);
     void fold_shortlist_rows(int dst_row, int count, Stream stream);
@@ -246,6 +249,10 @@ class Dspark final : public Drafter {
     kernels::draft::RoundInputs round_{};
     bool round_bound_ = false;
     std::map<int, cuda::Graph> draft_graphs_;
+    bool tree_opt_in_ = false;
+    kernels::draft::TreeProposal* tree_prop_ = nullptr;
+    void* tree_ws_ = nullptr;
+    std::map<int, cuda::Graph> draft_tree_graphs_;
     std::map<int, cuda::Graph> advance_graphs_;
     cuda::Graph commit_graph_;
 };

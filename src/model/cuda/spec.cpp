@@ -350,6 +350,53 @@ SpecStats Runtime::run_spec_decode(
         (use_greedy_switch && !forced && drafter.kind() == draft::Kind::dspark)
             ? static_cast<draft::Dspark*>(&drafter)
             : nullptr;
+    const bool use_tree_spec =
+        (dspark != nullptr) && decoder_->tree_spec().verify_ready &&
+        (decoder_->tree_spec().bound_prop == dspark->tree_proposal_dev()) &&
+        (decoder_->tree_spec().record_host.data() != nullptr);
+#if CUDART_VERSION >= 12080
+    if (use_tree_spec && !decoder_->tree_spec().accept_ready) {
+        auto& ts = decoder_->tree_spec();
+        const auto* tprop = dspark->tree_proposal_dev();
+        const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f};
+        head::SamplerRng dummy_rng{};
+        head::VerifyScratch vsc{};
+        vsc.probs_f32 = ds.verify_probs;
+        vsc.resid_f32 = ds.verify_resid;
+        ts.accept_graph = cuda::Graph::capture_switch(
+            capture_stream_.get(), s, 5,
+            [&](Stream cs, cuda::Graph::ConditionalHandle h) {
+                kernels::draft::tree_branch_select(ts.branch_dev(), static_cast<uint64_t>(h), cs);
+            },
+            [&](Stream cs, int br) {
+                const int bm = (br == 0) ? 2 : ((br == 1 || br == 3) ? 4 : 8);
+                const Buffers& b = ws_->buffers(bm);
+                if (br < 3) {
+                    draft::Proposal tree_lin_prop = fixed_prop;
+                    tree_lin_prop.tokens_dev = tprop->tokens + 1;
+                    head::verify_accept(b.logits, bm, k_vocab_unpadded, k_logits_stride,
+                                        tree_lin_prop, greedy_sp, dummy_rng, vsc,
+                                        ws_->accept_result_dev, ds.head, cs);
+                    const float* hist[4]{};
+                    hist_ptrs_for(b, hist);
+                    ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev,
+                                          0, &ws_->accept_result_dev->accepted, 0, bm, cs);
+                    kernels::draft::tree_publish_linear(&dev_blk->selected_width,
+                                                        &ws_->accept_result_dev->accepted,
+                                                        &ws_->accept_result_dev->next,
+                                                        ws_->token_dev, static_cast<kernels::draft::TreeAcceptRecord*>(ts.record_dev_ptr()), cs);
+                } else {
+                    head::argmax(b.logits, bm, k_vocab_unpadded, k_logits_stride, ts.argmax_dev(),
+                                 ds.head, cs);
+                    kernels::draft::tree_greedy_accept(
+                        tprop, bm, ts.argmax_dev(), drafter.has_taps() ? b.taps : nullptr,
+                        &ws_->accept_result_dev->accepted, &ws_->accept_result_dev->next,
+                        static_cast<kernels::draft::TreeAcceptRecord*>(ts.record_dev_ptr()), cs);
+                }
+            });
+        ts.accept_ready = true;
+    }
+#endif
     if (dspark != nullptr) {
         kernels::draft::RoundInputs ri{};
         ri.num_widths = widths.n;
@@ -397,10 +444,34 @@ SpecStats Runtime::run_spec_decode(
         int m = 1;
         int acc = 0;
         int32_t bonus = 0;
+        bool round_is_tree = false;
+        std::array<uint8_t, 8> round_path{};
 
-        const bool overlap = can_switch && use_greedy_switch && (dspark != nullptr) &&
+        const bool crossing_tree_edge = (dspark != nullptr) && !dspark->tree_enabled_at(pos) && dspark->tree_enabled_at(pos + max_verify_w + draft::Dspark::k_block);
+        const bool overlap = can_switch && use_greedy_switch && (dspark != nullptr) && !crossing_tree_edge &&
                              (rem_ctx >= max_verify_w + draft::Dspark::k_block);
-        if (can_switch && use_greedy_switch) {
+        const bool round_tree_active = use_tree_spec && decoder_->tree_spec().accept_ready && dspark->tree_enabled_at(pos);
+        if (can_switch && round_tree_active) {
+            auto& ts = decoder_->tree_spec();
+            ts.verify_graph.launch(s);
+            ts.accept_graph.launch(s);
+            chain_done_[0].record(s);
+            if (overlap) prop = dspark->advance_device(pos, s);
+            chain_done_[0].sync();
+
+            kernels::draft::TreeAcceptRecord trec{};
+            std::memcpy(&trec, ts.record_host_ptr(), sizeof(trec));
+            m = trec.m;
+            acc = trec.accepted;
+            bonus = trec.next;
+            round_is_tree = (trec.is_tree != 0);
+            for (int k = 0; k < trec.path_len; ++k) {
+                round_path[static_cast<std::size_t>(k)] = trec.path[k];
+            }
+            for (int k = 0; k <= acc; ++k) {
+                round_tokens[static_cast<std::size_t>(k)] = trec.tokens[k];
+            }
+        } else if (can_switch && use_greedy_switch) {
             verify_switch_graph_.launch(s);
             ws_->greedy_accept_graph.launch(s);
             chain_done_[0].record(s);
@@ -519,7 +590,11 @@ SpecStats Runtime::run_spec_decode(
 
         if (terminal) {
             const int keep_acc = emit_n - 1;
-            if (m > 1 && keep_acc < acc) {
+            if (round_is_tree) {
+                const float* hist[4]{};
+                hist_ptrs_for(ws_->buffers(m), hist);
+                state_->compact_tree(pos, m, round_path.data(), keep_acc + 1, ws_->backup, hist, s);
+            } else if (m > 1 && keep_acc < acc) {
                 const float* hist[4]{};
                 hist_ptrs_for(ws_->buffers(m), hist);
                 ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, nullptr, pos,
@@ -542,6 +617,12 @@ SpecStats Runtime::run_spec_decode(
             state_->length = pos + keep_acc + 1;
             stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             break;
+        }
+
+        if (round_is_tree) {
+            const float* hist[4]{};
+            hist_ptrs_for(ws_->buffers(m), hist);
+            state_->compact_tree(pos, m, round_path.data(), acc + 1, ws_->backup, hist, s);
         }
 
         if (overlap) {

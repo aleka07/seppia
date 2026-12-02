@@ -650,13 +650,14 @@ moe_up_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ i
     }
 }
 
-template <int TileCols = k_tile>
+template <int TileCols = k_tile, bool Tree = false>
 __device__ __forceinline__ void apply_down_epilogue(int tile, int m,
                                                     const float (&sbuf)[k_max_m][TileCols],
                                                     const float* __restrict__ conv_w,
                                                     float* __restrict__ conv_state,
                                                     float* __restrict__ out,
-                                                    float* __restrict__ conv_hist) {
+                                                    float* __restrict__ conv_hist,
+                                                    const uint8_t* __restrict__ tree_mask = nullptr) {
     const int col = static_cast<int>(threadIdx.x);
     if (col >= TileCols) return;
     const int ch = tile * TileCols + col;
@@ -669,13 +670,51 @@ __device__ __forceinline__ void apply_down_epilogue(int tile, int m,
     }
 
     const float4 cw = *reinterpret_cast<const float4*>(conv_w + 4 * ch);
+    constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
+    if constexpr (Tree) {
+        auto load_e = [&](int idx) -> float {
+            return idx < 3 ? pdl_load_dep_f32(conv_state + idx * k_h + ch) : sbuf[idx - 3][col];
+        };
+#pragma unroll 1
+        for (int mm = 0; mm < m; ++mm) {
+            uint32_t anc = static_cast<uint32_t>(__ldg(tree_mask + mm)) & ((1u << mm) - 1u);
+            int i1 = 2;
+            int i2 = 1;
+            int i3 = 0;
+            if (anc != 0u) {
+                const int p1 = 31 - __clz(anc);
+                i1 = 3 + p1;
+                anc ^= (1u << p1);
+                if (anc != 0u) {
+                    const int p2 = 31 - __clz(anc);
+                    i2 = 3 + p2;
+                    anc ^= (1u << p2);
+                    i3 = (anc != 0u) ? (3 + (31 - __clz(anc))) : 2;
+                } else {
+                    i2 = 2;
+                    i3 = 1;
+                }
+            }
+            const float v0 = sbuf[mm][col];
+            const float v1 = load_e(i1);
+            const float v2 = load_e(i2);
+            const float v3 = load_e(i3);
+            float acc = __fmul_rn(cw.x, v3);
+            acc = __fadd_rn(acc, __fmul_rn(cw.y, v2));
+            acc = __fadd_rn(acc, __fmul_rn(cw.z, v1));
+            acc = __fadd_rn(acc, __fmul_rn(cw.w, v0));
+            out[static_cast<std::size_t>(mm) * k_h + ch] = __fmul_rn(__fadd_rn(acc, v0), k_inv_sqrt5);
+            if (conv_hist != nullptr) conv_hist[static_cast<std::size_t>(mm) * k_h + ch] = v0;
+        }
+        return;
+    }
+
     float ext[k_max_m + 3];
     ext[0] = pdl_load_dep_f32(conv_state + ch);
     ext[1] = pdl_load_dep_f32(conv_state + k_h + ch);
     ext[2] = pdl_load_dep_f32(conv_state + 2 * k_h + ch);
 #pragma unroll
     for (int mm = 0; mm < k_max_m; ++mm) ext[mm + 3] = mm < m ? sbuf[mm][col] : 0.0f;
-    constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
 #pragma unroll
     for (int mm = 0; mm < k_max_m; ++mm) {
         if (mm < m) {
@@ -1186,14 +1225,15 @@ moe_up_compact_w9_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
     }
 }
 
-template <int k_fmt, bool k_m1, l2::Evict E>
+template <int k_fmt, bool k_m1, l2::Evict E, bool Tree = false>
 __global__ void __launch_bounds__(k_split_warps * 32, 3)
 moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                               const float* __restrict__ wts, const uint8_t* __restrict__ w,
                               const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
                               int m, const float* __restrict__ conv_w,
                               float* __restrict__ conv_state, float* __restrict__ out,
-                              float* __restrict__ conv_hist) {
+                              float* __restrict__ conv_hist,
+                              const uint8_t* __restrict__ tree_mask = nullptr) {
     constexpr int k_k = k_i;
     constexpr int k_r = k_h;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
@@ -1337,7 +1377,7 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
         sbuf[n][r] = round_bf16(s);
     }
     __syncwarp();
-    apply_down_epilogue(tile, k_m1 ? 1 : m, sbuf, conv_w, conv_state, out, conv_hist);
+    apply_down_epilogue<k_tile, Tree>(tile, k_m1 ? 1 : m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
 }
 
 __device__ __forceinline__ void apply_down_epilogue_m1(int ch, float s0,
@@ -1659,14 +1699,15 @@ __device__ __forceinline__ void mma_fast_row0(const FastChunk<k_fmt>& r0, float 
     }
 }
 
-template <int k_fmt, l2::Evict E>
+template <int k_fmt, l2::Evict E, bool Tree = false>
 __global__ void __launch_bounds__(k_split_warps * 32, 4)
 moe_down_fused8_compact_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                                const float* __restrict__ wts, const uint8_t* __restrict__ w,
                                const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
                                int m, const float* __restrict__ conv_w,
                                float* __restrict__ conv_state, float* __restrict__ out,
-                               float* __restrict__ conv_hist) {
+                               float* __restrict__ conv_hist,
+                               const uint8_t* __restrict__ tree_mask = nullptr) {
     constexpr int k_k = k_i;
     constexpr int k_r = k_h;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
@@ -1771,7 +1812,7 @@ moe_down_fused8_compact_kernel(const uint16_t* __restrict__ act, const int32_t* 
     if (n0 < m) sbuf[n0][g] = round_bf16(acc0);
     if (n1 < m) sbuf[n1][g] = round_bf16(acc1);
     __syncwarp();
-    apply_down_epilogue<8>(tile, m, sbuf, conv_w, conv_state, out, conv_hist);
+    apply_down_epilogue<8, Tree>(tile, m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
 }
 
 __device__ __forceinline__ float dot_mxfp8_u4_bf16(uint4 q, uint8_t s8, const uint16_t* xptr) {
@@ -1876,14 +1917,15 @@ moe_down_m1_stream2_mxfp8_kernel(const uint16_t* __restrict__ act, const int32_t
     finish_down_m1_ybuf<k_rows>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
 
-template <int k_fmt, l2::Evict E>
+template <int k_fmt, l2::Evict E, bool Tree = false>
 __global__ void __launch_bounds__(k_split_warps * 32, 3)
 moe_down_fused16_direct_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                                const float* __restrict__ wts, const uint8_t* __restrict__ w,
                                const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
                                int m, const float* __restrict__ conv_w,
                                float* __restrict__ conv_state, float* __restrict__ out,
-                               float* __restrict__ conv_hist) {
+                               float* __restrict__ conv_hist,
+                               const uint8_t* __restrict__ tree_mask = nullptr) {
     constexpr int k_k = k_i;
     constexpr int k_r = k_h;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
@@ -2001,10 +2043,10 @@ moe_down_fused16_direct_kernel(const uint16_t* __restrict__ act, const int32_t* 
         sbuf[n1][g + 8] = round_bf16(acc3);
     }
     __syncwarp();
-    apply_down_epilogue<16>(tile, m, sbuf, conv_w, conv_state, out, conv_hist);
+    apply_down_epilogue<16, Tree>(tile, m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
 }
 
-template <int k_fmt, bool k_streamk, l2::Evict E>
+template <int k_fmt, bool k_streamk, l2::Evict E, bool Tree = false>
 __global__ void __launch_bounds__(k_split_warps * 32, 3)
 moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                          const float* __restrict__ wts, const uint8_t* __restrict__ w,
@@ -2012,7 +2054,7 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                          const float* __restrict__ conv_w, float* __restrict__ conv_state,
                          float* __restrict__ out, float* __restrict__ conv_hist,
                          float* __restrict__ scratch, uint32_t* __restrict__ arrived,
-                         int max_sharers) {
+                         int max_sharers, const uint8_t* __restrict__ tree_mask = nullptr) {
     constexpr int k_k = k_i;
     constexpr int k_r = k_h;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
@@ -2143,7 +2185,7 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
             pdl_trigger();
             if (warp < 4 && my_n < m) sbuf[my_n][my_r] = round_bf16(acc);
             __syncthreads();
-            if (warp == 0) apply_down_epilogue<16>(tile, m, sbuf, conv_w, conv_state, out, conv_hist);
+            if (warp == 0) apply_down_epilogue<16, Tree>(tile, m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
         } else {
             const int total_work = k_down_tiles * u_count;
             const int grid_n = static_cast<int>(gridDim.x);
@@ -2152,12 +2194,11 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
             const int b0 = (tw0 * grid_n + grid_n - 1) / total_work;
             const int b1 = (tw1 * grid_n + grid_n - 1) / total_work;
             const int n_sharers = b1 - b0 + 1;
+            bool do_epi = false;
             if (n_sharers == 1) {
                 if (warp < 4 && my_n < m) sbuf[my_n][my_r] = round_bf16(acc);
                 __syncthreads();
-                if (warp == 0) {
-                    apply_down_epilogue<16>(tile, m, sbuf, conv_w, conv_state, out, conv_hist);
-                }
+                do_epi = (warp == 0);
             } else {
                 const int slot = static_cast<int>(blockIdx.x) - b0;
                 const int stride = m * k_tile;
@@ -2189,9 +2230,13 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                             sbuf[n][r] = round_bf16(s);
                         }
                         __syncwarp();
-                        apply_down_epilogue<16>(tile, m, sbuf, conv_w, conv_state, out, conv_hist);
+                        do_epi = true;
                     }
                 }
+            }
+            if (do_epi) {
+                apply_down_epilogue<16, Tree>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
+                                              tree_mask);
             }
             if (ph + 1 < n_phases) __syncthreads();
         }

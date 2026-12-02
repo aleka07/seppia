@@ -627,6 +627,400 @@ __device__ __forceinline__ void grid_barrier(uint32_t* bar, uint32_t expected, u
     __syncthreads();
 }
 
+struct FrontierItem {
+    float reach;
+    float raw_p;
+    int32_t tok;
+    int32_t fold_row;
+    int8_t parent;
+    int8_t depth;
+};
+
+struct TreeWs {
+    uint64_t cta_top3[128 * 3];
+    FrontierItem front[24];
+    int32_t front_len;
+    int32_t node_tok[k_block_tokens];
+    int32_t node_row[k_block_tokens];
+    int8_t node_parent[k_block_tokens];
+    int8_t node_depth[k_block_tokens];
+    uint8_t node_mask[k_block_tokens];
+    float node_reach[k_block_tokens];
+    float node_raw_p[k_block_tokens];
+};
+
+static_assert(sizeof(TreeWs) <= k_tree_ws_bytes);
+
+__device__ __forceinline__ void push_top3(uint64_t pk, uint64_t& b0, uint64_t& b1, uint64_t& b2) {
+    if (pk == 0ull || pk == b0 || pk == b1 || pk == b2) return;
+    if (pk > b0) {
+        b2 = b1;
+        b1 = b0;
+        b0 = pk;
+    } else if (pk > b1) {
+        b2 = b1;
+        b1 = pk;
+    } else if (pk > b2) {
+        b2 = pk;
+    }
+}
+
+__device__ __forceinline__ bool is_linear_prefix(const TreeProposal& tp, int m) {
+    for (int i = 1; i < m; ++i) {
+        if (tp.parent[i] != i - 1) return false;
+    }
+    return true;
+}
+
+__device__ __forceinline__ void finalize_tree_plan(TreeProposal& tp, const float* lin_conf,
+                                                   int pos, float min_confidence) {
+    const float th = min_confidence >= 0.0f ? 0.5f : 0.80f;
+    int lead = 0;
+    if (lin_conf != nullptr) {
+        while (lead < k_gamma && lin_conf[lead] > th) ++lead;
+        if (min_confidence < 0.0f) {
+            if (lead == 2 && lin_conf[0] * lin_conf[1] * (1.0f + lin_conf[2]) < 0.84f) lead = 1;
+            else if (lead == 4) {
+                const float tail = 1.0f + lin_conf[4] * (1.0f + lin_conf[5] * (1.0f + lin_conf[6]));
+                if (lin_conf[0] * lin_conf[1] * lin_conf[2] * lin_conf[3] * tail < 0.62f) lead = 3;
+            }
+        }
+    }
+    int m = lead <= 1 ? 2 : (lead <= 3 ? 4 : 8);
+    if (min_confidence < 0.0f && pos >= 16384) {
+        const bool lin4 = is_linear_prefix(tp, 4);
+        const bool lin8 = is_linear_prefix(tp, 8);
+        const float e2 = 1.0f + tp.reach_prob[1];
+        const float e4 = e2 + tp.reach_prob[2] + tp.reach_prob[3];
+        const float e8 =
+            e4 + tp.reach_prob[4] + tp.reach_prob[5] + tp.reach_prob[6] + tp.reach_prob[7];
+        const float r2 = e2;
+        const float r4 = e4 / (lin4 ? 1.18f : 1.24f);
+        const float r8 = e8 / (lin8 ? 1.38f : 1.46f);
+        if (m < 4 && r4 > r2) m = 4;
+        if (m < 8 && r8 > fmaxf(r2, r4)) m = 8;
+    }
+    tp.selected_m = m;
+    tp.is_tree = is_linear_prefix(tp, m) ? 0 : 1;
+}
+
+__device__ __forceinline__ void sync_linear_from_tree(const TreeProposal& tp, const float* raw_p,
+                                                      float min_confidence, int32_t* tokens,
+                                                      float* confidences) {
+    int cur = 0;
+    int depth = 0;
+    while (depth < k_gamma) {
+        int best_c = -1;
+        for (int j = cur + 1; j < k_block_tokens; ++j) {
+            if (tp.parent[j] == cur) {
+                best_c = j;
+                break;
+            }
+        }
+        if (best_c < 0) break;
+        const float pr = raw_p != nullptr
+                             ? raw_p[best_c]
+                             : (tp.reach_prob[cur] > 1e-6f ? (tp.reach_prob[best_c] / tp.reach_prob[cur]) : 0.0f);
+        tokens[depth] = tp.tokens[best_c];
+        confidences[depth] = min_confidence >= 0.0f ? (pr > min_confidence ? 1.0f : 0.0f) : pr;
+        cur = best_c;
+        ++depth;
+    }
+    for (int i = depth; i < k_gamma; ++i) {
+        tokens[i] = tp.tokens[1];
+        confidences[i] = 0.0f;
+    }
+}
+
+__device__ __forceinline__ const uint16_t* anchor_w1_row(const uint16_t* w1_rows,
+                                                         const uint16_t* w1_anchor,
+                                                         const int32_t* tok_to_row,
+                                                         const Params* p) {
+    if (tok_to_row != nullptr) {
+        const int32_t r = tok_to_row[p->anchor];
+        if (r >= 0) return w1_rows + std::size_t(r) * k_rank;
+    }
+    return w1_anchor + std::size_t(p->anchor) * k_rank;
+}
+
+template <bool k_is_int8>
+__global__ void __launch_bounds__(256, 2)
+    markov_decode_tree_kernel(const uint16_t* __restrict__ rnn_w,
+                              const uint16_t* __restrict__ rnn_b,
+                              const uint16_t* __restrict__ w1_rows,
+                              const uint16_t* __restrict__ w1_anchor,
+                              const int32_t* __restrict__ tok_to_row,
+                              const float* __restrict__ part, const void* __restrict__ fold_w,
+                              const float* __restrict__ fold_scales,
+                              const uint16_t* __restrict__ fold_b,
+                              const float* __restrict__ cand_val,
+                              const int32_t* __restrict__ cand_idx,
+                              const int32_t* __restrict__ cand_row, uint16_t* state,
+                              uint16_t* latent, uint64_t* picks, int32_t* tokens,
+                              float* confidences, float* qstats, Params* p, uint32_t* bar,
+                              float min_confidence, TreeProposal* tree_out, TreeWs* tw) {
+    __shared__ uint64_t sh_top[16][3];
+    __shared__ float scratch[33];
+    __shared__ uint32_t sh_gen;
+    __shared__ TreeProposal sh_tp;
+
+    pdl_trigger();
+    pdl_wait();
+
+    float* sum_buf = reinterpret_cast<float*>(bar + 4);
+    if (threadIdx.x == 0) sh_gen = ld_acquire_u32(&bar[1]);
+    if (blockIdx.x == 0 && threadIdx.x < k_gamma) {
+        picks[threadIdx.x] = 0ull;
+        sum_buf[threadIdx.x] = 0.0f;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        tw->front_len = 0;
+        tw->node_tok[0] = p->anchor;
+        tw->node_row[0] = -1;
+        tw->node_parent[0] = -1;
+        tw->node_depth[0] = 0;
+        tw->node_mask[0] = 1u;
+        tw->node_reach[0] = 1.0f;
+        tw->node_raw_p[0] = 1.0f;
+    }
+    __syncthreads();
+    uint32_t gen = sh_gen;
+
+    const int warp_local = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_ctas = static_cast<int>(gridDim.x);
+    const int rnn_per_cta = (k_rank + n_ctas - 1) / n_ctas;
+    const int rnn_row = static_cast<int>(blockIdx.x) * rnn_per_cta + warp_local;
+    const bool do_rnn = warp_local < rnn_per_cta && rnn_row < k_rank;
+
+    uint4 wa_reg[3];
+    uint4 wb_reg[3];
+    float rb_reg[3];
+    if (do_rnn) {
+#pragma unroll
+        for (int g = 0; g < 3; ++g) {
+            const int row = g * k_rank + rnn_row;
+            const uint16_t* wr = rnn_w + std::size_t(row) * k_rnn_in;
+            wa_reg[g] = ld_weight_cg(wr + 8 * lane);
+            wb_reg[g] = ld_weight_cg(wr + k_rank + 8 * lane);
+            rb_reg[g] = bf16_bits_to_f32(rnn_b[row]);
+        }
+    }
+
+    for (int step = 0; step < k_gamma; ++step) {
+        const int cur_depth = (step == 0) ? 0 : static_cast<int>(tw->node_depth[step]);
+        const int in_state = (step == 0) ? 0 : (static_cast<int>(tw->node_parent[step]) + 1);
+        if (do_rnn) {
+            const uint16_t* w1 =
+                (step == 0) ? anchor_w1_row(w1_rows, w1_anchor, tok_to_row, p)
+                            : (w1_rows + std::size_t(tw->node_row[step]) * k_rank);
+            float z0[8];
+            float z1[8];
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(
+                              state + std::size_t(in_state) * k_rank + 8 * lane),
+                          z0);
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(w1 + 8 * lane), z1);
+            float raw[3];
+#pragma unroll
+            for (int g = 0; g < 3; ++g) {
+                const int row = g * k_rank + rnn_row;
+                float w0[8];
+                float wv1[8];
+                unpack_bf16x8(wa_reg[g], w0);
+                unpack_bf16x8(wb_reg[g], wv1);
+                float acc = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc = fmaf(w0[e], z0[e], fmaf(wv1[e], z1[e], acc));
+                acc = warp_reduce_sum(acc);
+                raw[g] = round_bf16(__fadd_rn(round_bf16(acc + part[cur_depth * k_rnn_out + row]),
+                                              rb_reg[g]));
+            }
+            if (lane == 0) {
+                const float gate = round_bf16(__fdiv_rn(1.0f, __fadd_rn(1.0f, __expf(-raw[0]))));
+                const float cell = round_bf16(tanh_approx(raw[1]));
+                const float s = bf16_bits_to_f32(state[std::size_t(in_state) * k_rank + rnn_row]);
+                const float gs = round_bf16(__fmul_rn(gate, s));
+                const float om = round_bf16(__fsub_rn(1.0f, gate));
+                const float oc = round_bf16(__fmul_rn(om, cell));
+                state[std::size_t(step + 1) * k_rank + rnn_row] =
+                    f32_to_bf16_bits(__fadd_rn(gs, oc));
+                latent[rnn_row] = f32_to_bf16_bits(tanh_approx(raw[2]));
+            }
+        }
+        grid_barrier(bar, gridDim.x, gen);
+
+        float m_local = -INFINITY;
+        float l_local = 0.0f;
+        uint64_t best0 = 0ull;
+        uint64_t best1 = 0ull;
+        uint64_t best2 = 0ull;
+
+        auto score_cand = [&](int at, int k, int fold_row, float acc) {
+            const float bias = round_bf16(
+                __fadd_rn(bf16_bits_to_f32(__ldg(fold_b + fold_row)), round_bf16(acc)));
+            const float t = round_bf16(__fadd_rn(__ldg(cand_val + at), bias));
+            const float logit = round_bf16(__fmul_rn(30.0f, tanh_approx(__fdiv_rn(t, 30.0f))));
+            if (logit > m_local) {
+                l_local = m_local == -INFINITY ? 1.0f : (l_local * __expf(m_local - logit) + 1.0f);
+                m_local = logit;
+            } else {
+                l_local += __expf(logit - m_local);
+            }
+            push_top3(pack_argmax(logit, static_cast<uint32_t>(k)), best0, best1, best2);
+        };
+
+        constexpr int k_groups = k_is_int8 ? 16 : 8;
+        const int g_local = k_is_int8 ? (threadIdx.x >> 4) : warp_local;
+        const int g_lane = k_is_int8 ? (threadIdx.x & 15) : lane;
+        if constexpr (k_is_int8) {
+            float l_reg[16];
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 16 * g_lane),
+                          reinterpret_cast<float (&)[8]>(l_reg[0]));
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 16 * g_lane + 8),
+                          reinterpret_cast<float (&)[8]>(l_reg[8]));
+            for (int k = static_cast<int>(blockIdx.x) + g_local * n_ctas; k < k_candidates;
+                 k += n_ctas * k_groups) {
+                const int at = cur_depth * k_candidates + k;
+                const int fold_row = __ldg(cand_row + at);
+                const uint4 q = __ldg(reinterpret_cast<const uint4*>(
+                    static_cast<const uint8_t*>(fold_w) + std::size_t(fold_row) * k_rank +
+                    16 * g_lane));
+                float w[16];
+                unpack_i8_sm_x16(q, w);
+                float acc = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 16; ++e) acc = fmaf(w[e], l_reg[e], acc);
+                acc = half_warp_reduce_sum(acc) * __ldg(fold_scales + fold_row) * k_int8_sm_unit;
+                if (g_lane == 0) score_cand(at, k, fold_row, acc);
+            }
+        } else {
+            float l_reg[8];
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 8 * g_lane), l_reg);
+            for (int k = static_cast<int>(blockIdx.x) + g_local * n_ctas; k < k_candidates;
+                 k += n_ctas * k_groups) {
+                const int at = cur_depth * k_candidates + k;
+                const int fold_row = __ldg(cand_row + at);
+                float w[8];
+                unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(
+                                  static_cast<const uint16_t*>(fold_w) +
+                                  std::size_t(fold_row) * k_rank + 8 * g_lane)),
+                              w);
+                float acc = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc = fmaf(w[e], l_reg[e], acc);
+                acc = warp_reduce_sum(acc);
+                if (g_lane == 0) score_cand(at, k, fold_row, acc);
+            }
+        }
+        if (g_lane == 0) {
+            sh_top[g_local][0] = best0;
+            sh_top[g_local][1] = best1;
+            sh_top[g_local][2] = best2;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint64_t c0 = 0ull;
+            uint64_t c1 = 0ull;
+            uint64_t c2 = 0ull;
+#pragma unroll
+            for (int u = 0; u < k_groups; ++u) {
+                push_top3(sh_top[u][0], c0, c1, c2);
+                push_top3(sh_top[u][1], c0, c1, c2);
+                push_top3(sh_top[u][2], c0, c1, c2);
+            }
+            tw->cta_top3[blockIdx.x * 3 + 0] = c0;
+            tw->cta_top3[blockIdx.x * 3 + 1] = c1;
+            tw->cta_top3[blockIdx.x * 3 + 2] = c2;
+            if (c0 != 0ull) {
+                atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
+                          static_cast<unsigned long long>(c0));
+            }
+        }
+        grid_barrier(bar, gridDim.x, gen);
+
+        if (g_lane == 0) {
+            const float m_all = unpack_argmax_score(picks[step]);
+            scratch[g_local] =
+                m_local == -INFINITY ? 0.0f : (l_local * __expf(m_local - m_all));
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float cta_sum = 0.0f;
+#pragma unroll
+            for (int u = 0; u < k_groups; ++u) cta_sum += scratch[u];
+            if (cta_sum != 0.0f) atomicAdd(&sum_buf[step], cta_sum);
+        }
+        grid_barrier(bar, gridDim.x, gen);
+
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            uint64_t g0 = 0ull;
+            uint64_t g1 = 0ull;
+            uint64_t g2 = 0ull;
+            for (int b = 0; b < n_ctas * 3; ++b) {
+                push_top3(tw->cta_top3[b], g0, g1, g2);
+            }
+            const float m_all = unpack_argmax_score(picks[step]);
+            const float inv_sum = 1.0f / fmaxf(sum_buf[step], 1e-12f);
+            const float par_reach = tw->node_reach[step];
+            const int cdepth = cur_depth + 1;
+            const uint64_t g_arr[3] = {g0, g1, g2};
+            for (int r = 0; r < 3; ++r) {
+                if (g_arr[r] == 0ull) break;
+                const int k_idx = static_cast<int>(unpack_argmax_index(g_arr[r]));
+                const float prob = __expf(unpack_argmax_score(g_arr[r]) - m_all) * inv_sum;
+                if (r > 0 && prob < 0.15f) continue;
+                const float cal = (r == 0) ? (prob * (0.45f + 0.55f * prob))
+                                           : (prob * (0.28f + 0.42f * prob));
+                if (tw->front_len < 24) {
+                    const int at = cur_depth * k_candidates + k_idx;
+                    tw->front[tw->front_len++] = FrontierItem{
+                        par_reach * cal,
+                        prob,
+                        cand_idx[at],
+                        cand_row[at],
+                        static_cast<int8_t>(step),
+                        static_cast<int8_t>(cdepth),
+                    };
+                }
+            }
+            int best_i = 0;
+            for (int i = 1; i < tw->front_len; ++i) {
+                if (tw->front[i].reach > tw->front[best_i].reach) best_i = i;
+            }
+            const FrontierItem pick = tw->front[best_i];
+            tw->front[best_i] = tw->front[--tw->front_len];
+            const int nxt = step + 1;
+            tw->node_tok[nxt] = pick.tok;
+            tw->node_row[nxt] = pick.fold_row;
+            tw->node_parent[nxt] = pick.parent;
+            tw->node_depth[nxt] = pick.depth;
+            tw->node_mask[nxt] = static_cast<uint8_t>(tw->node_mask[pick.parent] | (1u << nxt));
+            tw->node_reach[nxt] = pick.reach;
+            tw->node_raw_p[nxt] = pick.raw_p;
+        }
+        if (step < k_gamma - 1) grid_barrier(bar, gridDim.x, gen);
+    }
+
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        for (int i = 0; i < k_block_tokens; ++i) {
+            sh_tp.tokens[i] = tw->node_tok[i];
+            sh_tp.mask[i] = tw->node_mask[i];
+            sh_tp.pos_delta[i] = tw->node_depth[i];
+            sh_tp.parent[i] = tw->node_parent[i];
+            sh_tp.reach_prob[i] = tw->node_reach[i];
+        }
+        sync_linear_from_tree(sh_tp, tw->node_raw_p, min_confidence, tokens, confidences);
+        finalize_tree_plan(sh_tp, confidences, p->pos, min_confidence);
+        *tree_out = sh_tp;
+        for (int i = 0; i < k_gamma; ++i) {
+            qstats[2 * i] = 0.0f;
+            qstats[2 * i + 1] = 0.0f;
+        }
+        p->draws += 1;
+        p->round_start = p->pos;
+    }
+}
+
 template <bool k_is_int8>
 __global__ void __launch_bounds__(256, 2)
     markov_decode_kernel(const uint16_t* __restrict__ rnn_w, const uint16_t* __restrict__ rnn_b,
@@ -640,7 +1034,7 @@ __global__ void __launch_bounds__(256, 2)
                          float* cand_logits, uint64_t* picks, int32_t* prev_cand,
                          float* draft_logits, int logits_stride_elems, int32_t* tokens,
                          float* confidences, float* qstats, Params* p, uint32_t* bar,
-                         float min_confidence) {
+                         float min_confidence, TreeProposal* tree_out) {
     __shared__ uint64_t sh_pick[16];
     __shared__ float scratch[33];
     __shared__ uint32_t sh_gen;
@@ -900,6 +1294,10 @@ __global__ void __launch_bounds__(256, 2)
             if (i == 0) {
                 p->draws += 1;
                 p->round_start = p->pos;
+                if (tree_out != nullptr) {
+                    tree_out->is_tree = 0;
+                    tree_out->selected_m = 2;
+                }
             }
         }
     }
@@ -1132,13 +1530,14 @@ __device__ __forceinline__ bool apply_match_at(int k, int ml, int avail, bool ve
 __global__ void __launch_bounds__(32)
     hybrid_merge_kernel(GpuSuffixState st, SmallTokens small, uint32_t gen, SuffixCandidate cand,
                         bool do_merge, const Params* p, int32_t* tokens, float* confidences,
-                        float min_confidence) {
+                        float min_confidence, TreeProposal* tree_prop) {
     __shared__ int32_t sh_small[k_block_tokens];
     __shared__ int32_t sh_cand[k_gamma];
     __shared__ int32_t dt[k_gamma];
     __shared__ float dc[k_gamma];
     __shared__ int32_t ctx[16];
     __shared__ int32_t probe_toks[k_gamma];
+    __shared__ TreeProposal sh_tp;
 
     pdl_trigger();
     pdl_wait();
@@ -1202,6 +1601,7 @@ __global__ void __launch_bounds__(32)
         }
     }
 
+    const bool suffix_changed = changed;
     if (!changed && !binary_conf) {
         if (nn_lead == 2 && dc[0] * dc[1] * (1.0f + dc[2]) < 0.84f) {
             dc[1] = 0.0f;
@@ -1220,6 +1620,142 @@ __global__ void __launch_bounds__(32)
             tokens[i] = dt[i];
             confidences[i] = dc[i];
         }
+    }
+
+    if (tree_prop != nullptr && suffix_changed) {
+        sh_tp.tokens[0] = p->anchor;
+        sh_tp.mask[0] = 1u;
+        sh_tp.pos_delta[0] = 0;
+        sh_tp.parent[0] = -1;
+        sh_tp.reach_prob[0] = 1.0f;
+        int lead = 0;
+        while (lead < k_gamma && dc[lead] > hi_th) ++lead;
+        for (int i = 0; i < k_gamma; ++i) {
+            sh_tp.tokens[i + 1] = dt[i];
+            sh_tp.mask[i + 1] = static_cast<uint8_t>((1u << (i + 2)) - 1u);
+            sh_tp.pos_delta[i + 1] = static_cast<int8_t>(i + 1);
+            sh_tp.parent[i + 1] = static_cast<int8_t>(i);
+            sh_tp.reach_prob[i + 1] = dc[i];
+        }
+        sh_tp.selected_m = lead <= 1 ? 2 : (lead <= 3 ? 4 : 8);
+        sh_tp.is_tree = 0;
+        *tree_prop = sh_tp;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+    tree_verify_select_kernel(const TreeProposal* __restrict__ prop, int64_t* __restrict__ token,
+                              int32_t* __restrict__ m_out, int32_t* __restrict__ branch_out,
+                              uint64_t handle) {
+    const int i = threadIdx.x;
+    if (i < k_gamma) token[1 + i] = static_cast<int64_t>(prop->tokens[1 + i]);
+    if (i == 0) {
+        const int m = prop->selected_m;
+        const int is_tree = prop->is_tree;
+        *m_out = m;
+        int br = 0;
+        if (m == 4) br = is_tree ? 3 : 1;
+        else if (m == 8) br = is_tree ? 4 : 2;
+        *branch_out = br;
+#if CUDART_VERSION >= 12080
+        static_assert(sizeof(uint64_t) == sizeof(cudaGraphConditionalHandle));
+        if (handle != 0) {
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(handle),
+                                    static_cast<unsigned>(br));
+        }
+#else
+        (void)handle;
+#endif
+    }
+}
+
+__global__ void __launch_bounds__(32)
+    tree_branch_select_kernel(const int32_t* __restrict__ branch_dev, uint64_t handle) {
+#if CUDART_VERSION >= 12080
+    if (threadIdx.x == 0 && handle != 0) {
+        cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(handle),
+                                static_cast<unsigned>(*branch_dev));
+    }
+#else
+    (void)branch_dev;
+    (void)handle;
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+    tree_greedy_accept_kernel(const TreeProposal* __restrict__ prop, int m,
+                              const int32_t* __restrict__ target_argmax,
+                              uint16_t* __restrict__ taps_bf16, int32_t* __restrict__ accepted_out,
+                              int32_t* __restrict__ next_out, volatile TreeAcceptRecord* rec) {
+    __shared__ uint8_t sh_path[k_block_tokens];
+    __shared__ int sh_len;
+    if (threadIdx.x == 0) {
+        sh_path[0] = 0;
+        int len = 1;
+        int cur = 0;
+        while (len < m) {
+            const int32_t want = target_argmax[cur];
+            int child = -1;
+            for (int j = cur + 1; j < m; ++j) {
+                if (prop->parent[j] == cur && prop->tokens[j] == want) {
+                    child = j;
+                    break;
+                }
+            }
+            if (child < 0) break;
+            sh_path[len++] = static_cast<uint8_t>(child);
+            cur = child;
+        }
+        const int acc = len - 1;
+        const int32_t bonus = target_argmax[cur];
+        sh_len = len;
+        *accepted_out = acc;
+        *next_out = bonus;
+        rec->m = m;
+        rec->accepted = acc;
+        rec->next = bonus;
+        rec->is_tree = 1;
+        rec->path_len = len;
+        for (int k = 0; k < len; ++k) rec->path[k] = sh_path[k];
+        for (int k = 0; k < acc; ++k) rec->tokens[k] = prop->tokens[sh_path[k + 1]];
+        rec->tokens[acc] = bonus;
+    }
+    __syncthreads();
+    if (taps_bf16 != nullptr) {
+        constexpr std::size_t k_row_u4 = (4u * arch::k_hidden * sizeof(uint16_t)) / sizeof(uint4);
+        auto* rows = reinterpret_cast<uint4*>(taps_bf16);
+        const int len = sh_len;
+        for (int k = 1; k < len; ++k) {
+            const int src = static_cast<int>(sh_path[k]);
+            if (src != k) {
+                for (std::size_t c = threadIdx.x; c < k_row_u4; c += blockDim.x) {
+                    rows[static_cast<std::size_t>(k) * k_row_u4 + c] =
+                        rows[static_cast<std::size_t>(src) * k_row_u4 + c];
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32)
+    tree_publish_linear_kernel(const int32_t* __restrict__ m_dev,
+                               const int32_t* __restrict__ accepted_dev,
+                               const int32_t* __restrict__ next_dev,
+                               const int64_t* __restrict__ token_dev,
+                               volatile TreeAcceptRecord* rec) {
+    if (threadIdx.x == 0) {
+        const int m = *m_dev;
+        const int acc = *accepted_dev;
+        const int32_t bonus = *next_dev;
+        rec->m = m;
+        rec->accepted = acc;
+        rec->next = bonus;
+        rec->is_tree = 0;
+        rec->path_len = acc + 1;
+        for (int k = 0; k <= acc; ++k) rec->path[k] = static_cast<uint8_t>(k);
+        for (int k = 0; k < acc; ++k) rec->tokens[k] = static_cast<int32_t>(token_dev[1 + k]);
+        rec->tokens[acc] = bonus;
     }
 }
 
@@ -1320,7 +1856,8 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    uint16_t* latent_bf16, float* cand_logits, uint64_t* picks, int32_t* prev_cand,
                    float* draft_logits, int logits_stride_elems, int32_t* tokens,
                    float* confidences, float* qstats, Params* p, uint32_t* barrier_ws,
-                   int grid_ctas, Stream stream, bool enable_pdl, float min_confidence) {
+                   int grid_ctas, Stream stream, bool enable_pdl, float min_confidence,
+                   TreeProposal* tree_out, void* tree_ws) {
     SEPPIA_CHECK(grid_ctas >= 32 && grid_ctas <= 128 && (grid_ctas % 32) == 0,
                  "draft::markov_decode: grid_ctas must be a multiple of 32 in [32, 128]");
     SEPPIA_CHECK(logits_stride_elems >= k_candidates && (logits_stride_elems % 4) == 0,
@@ -1340,18 +1877,35 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                  "draft::markov_decode: null pointer");
     const dim3 grid(static_cast<unsigned>(grid_ctas));
     const dim3 block(256);
+    if (tree_out != nullptr && tree_ws != nullptr) {
+        auto* tw = static_cast<TreeWs*>(tree_ws);
+        if (fold_scales != nullptr) {
+            launch_pdl(markov_decode_tree_kernel<true>, grid, block, stream, enable_pdl,
+                       rnn_w_bf16, rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32,
+                       fold_w, fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16,
+                       latent_bf16, picks, tokens, confidences, qstats, p, barrier_ws,
+                       min_confidence, tree_out, tw);
+        } else {
+            launch_pdl(markov_decode_tree_kernel<false>, grid, block, stream, enable_pdl,
+                       rnn_w_bf16, rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32,
+                       fold_w, fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16,
+                       latent_bf16, picks, tokens, confidences, qstats, p, barrier_ws,
+                       min_confidence, tree_out, tw);
+        }
+        return;
+    }
     if (fold_scales != nullptr) {
         launch_pdl(markov_decode_kernel<true>, grid, block, stream, enable_pdl, rnn_w_bf16,
                    rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w,
                    fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16, latent_bf16,
                    cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
-                   confidences, qstats, p, barrier_ws, min_confidence);
+                   confidences, qstats, p, barrier_ws, min_confidence, tree_out);
     } else {
         launch_pdl(markov_decode_kernel<false>, grid, block, stream, enable_pdl, rnn_w_bf16,
                    rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w,
                    fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16, latent_bf16,
                    cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
-                   confidences, qstats, p, barrier_ws, min_confidence);
+                   confidences, qstats, p, barrier_ws, min_confidence, tree_out);
     }
 }
 
@@ -1368,14 +1922,53 @@ void suffix_update_bulk(const GpuSuffixState& st, const int32_t* tokens_dev, int
 
 void hybrid_merge(const GpuSuffixState& st, const SmallTokens& small, uint32_t gen,
                   const SuffixCandidate& cand, bool do_merge, const Params* p, int32_t* tokens,
-                  float* confidences, float min_confidence, Stream stream, bool enable_pdl) {
+                  float* confidences, float min_confidence, Stream stream, bool enable_pdl,
+                  TreeProposal* tree_prop) {
     if (small.count <= 0 && !do_merge) return;
     SEPPIA_CHECK(st.hist != nullptr && st.tab4 != nullptr && st.tab3 != nullptr &&
                      st.meta != nullptr && p != nullptr && tokens != nullptr &&
                      confidences != nullptr,
                  "draft::hybrid_merge: null pointer");
     launch_pdl(hybrid_merge_kernel, dim3(1), dim3(32), stream, enable_pdl, st, small, gen, cand,
-               do_merge, p, tokens, confidences, min_confidence);
+               do_merge, p, tokens, confidences, min_confidence, tree_prop);
+}
+
+void tree_verify_select(const TreeProposal* prop, int64_t* token_dev, int32_t* selected_width_dev,
+                        int32_t* branch_dev, uint64_t cond_handle, Stream stream) {
+    SEPPIA_CHECK(prop != nullptr && token_dev != nullptr && selected_width_dev != nullptr &&
+                     branch_dev != nullptr,
+                 "draft::tree_verify_select: null pointer");
+    tree_verify_select_kernel<<<1, 32, 0, stream>>>(prop, token_dev, selected_width_dev, branch_dev,
+                                                    cond_handle);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tree_branch_select(const int32_t* branch_dev, uint64_t cond_handle, Stream stream) {
+    SEPPIA_CHECK(branch_dev != nullptr, "draft::tree_branch_select: null pointer");
+    tree_branch_select_kernel<<<1, 32, 0, stream>>>(branch_dev, cond_handle);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tree_greedy_accept(const TreeProposal* prop, int m, const int32_t* target_argmax,
+                        uint16_t* taps_bf16, int32_t* accepted_out, int32_t* next_out,
+                        TreeAcceptRecord* rec_mapped, Stream stream) {
+    SEPPIA_CHECK(prop != nullptr && target_argmax != nullptr && accepted_out != nullptr &&
+                     next_out != nullptr && rec_mapped != nullptr && m >= 2 && m <= k_block_tokens,
+                 "draft::tree_greedy_accept: invalid argument");
+    tree_greedy_accept_kernel<<<1, 256, 0, stream>>>(prop, m, target_argmax, taps_bf16,
+                                                     accepted_out, next_out, rec_mapped);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tree_publish_linear(const int32_t* m_dev, const int32_t* accepted_dev,
+                         const int32_t* next_dev, const int64_t* token_dev,
+                         TreeAcceptRecord* rec_mapped, Stream stream) {
+    SEPPIA_CHECK(m_dev != nullptr && accepted_dev != nullptr && next_dev != nullptr &&
+                     token_dev != nullptr && rec_mapped != nullptr,
+                 "draft::tree_publish_linear: null pointer");
+    tree_publish_linear_kernel<<<1, 32, 0, stream>>>(m_dev, accepted_dev, next_dev, token_dev,
+                                                     rec_mapped);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::kernels::draft
