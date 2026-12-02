@@ -7,7 +7,6 @@
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -54,8 +53,7 @@ constexpr int tile_rows(int tokens) noexcept { return tokens <= 512 ? 32 : 128; 
 
 constexpr int max_tiles(int tokens) noexcept {
     if (tokens <= 0) return 0;
-    const int tr = tile_rows(tokens);
-    return (tokens * arch::k_top_k + tr - 1) / tr + arch::k_experts;
+    return math::ceil_div(tokens * arch::k_top_k, tile_rows(tokens)) + arch::k_experts;
 }
 
 constexpr int tiles_capacity(int max_prefill_tokens) noexcept {

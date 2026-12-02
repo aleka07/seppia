@@ -45,6 +45,16 @@ __device__ __forceinline__ FloatDD dd_add(FloatDD a, FloatDD b) {
     return {hi, __fsub_rn(t, __fsub_rn(hi, s))};
 }
 
+__device__ __forceinline__ FloatDD dd_sum4(float a, float b, float c, float d) {
+    return dd_add(dd_add(FloatDD{a, 0.0f}, FloatDD{b, 0.0f}),
+                  dd_add(FloatDD{c, 0.0f}, FloatDD{d, 0.0f}));
+}
+
+__device__ __forceinline__ uint32_t rotate_pack_bf16x2(float a, float b, float cs, float sn) {
+    return pack_bf16x2(__fadd_rn(__fmul_rn(a, cs), __fmul_rn(-b, sn)),
+                       __fadd_rn(__fmul_rn(b, cs), __fmul_rn(a, sn)));
+}
+
 __device__ __forceinline__ FloatDD block_sum_dd(FloatDD v, float2* smem) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -161,9 +171,7 @@ layernorm_kernel(const float* x, const float* __restrict__ w, const float* __res
     const int c = threadIdx.x * 4;
     const std::size_t off = static_cast<std::size_t>(blockIdx.x) * k_hidden + c;
     const float4 v = *reinterpret_cast<const float4*>(x + off);
-    FloatDD s0 = dd_add(FloatDD{v.x, 0.0f}, FloatDD{v.y, 0.0f});
-    FloatDD s1 = dd_add(FloatDD{v.z, 0.0f}, FloatDD{v.w, 0.0f});
-    const FloatDD sum = block_sum_dd(dd_add(s0, s1), smem);
+    const FloatDD sum = block_sum_dd(dd_sum4(v.x, v.y, v.z, v.w), smem);
     const float inv_n = 1.0f / static_cast<float>(k_hidden);
     const float mean_hi = __fmul_rn(sum.hi, inv_n);
     const float mean_lo = __fmul_rn(sum.lo, inv_n);
@@ -171,9 +179,7 @@ layernorm_kernel(const float* x, const float* __restrict__ w, const float* __res
     const float d1 = __fsub_rn(__fsub_rn(v.y, mean_hi), mean_lo);
     const float d2 = __fsub_rn(__fsub_rn(v.z, mean_hi), mean_lo);
     const float d3 = __fsub_rn(__fsub_rn(v.w, mean_hi), mean_lo);
-    FloatDD v0 = dd_add(FloatDD{d0 * d0, 0.0f}, FloatDD{d1 * d1, 0.0f});
-    FloatDD v1 = dd_add(FloatDD{d2 * d2, 0.0f}, FloatDD{d3 * d3, 0.0f});
-    const FloatDD vsum = block_sum_dd(dd_add(v0, v1), smem);
+    const FloatDD vsum = block_sum_dd(dd_sum4(d0 * d0, d1 * d1, d2 * d2, d3 * d3), smem);
     const float var = __fadd_rn(__fmul_rn(vsum.hi, inv_n), __fmul_rn(vsum.lo, inv_n));
     const float r = rsqrtf(var + k_ln_eps);
     const float4 w4 = *reinterpret_cast<const float4*>(w + c);
@@ -269,18 +275,14 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
         const float kb = x[k_hidden + c + 1] + bias[k_hidden + c + 1];
         const float va = x[2 * k_hidden + c] + bias[2 * k_hidden + c];
         const float vb = x[2 * k_hidden + c + 1] + bias[2 * k_hidden + c + 1];
-        *reinterpret_cast<uint32_t*>(q + dst) =
-            pack_bf16x2(__fadd_rn(__fmul_rn(qa, cs), __fmul_rn(-qb, sn)),
-                        __fadd_rn(__fmul_rn(qb, cs), __fmul_rn(qa, sn)));
-        *reinterpret_cast<uint32_t*>(k + dst) =
-            pack_bf16x2(__fadd_rn(__fmul_rn(ka, cs), __fmul_rn(-kb, sn)),
-                        __fadd_rn(__fmul_rn(kb, cs), __fmul_rn(ka, sn)));
+        *reinterpret_cast<uint32_t*>(q + dst) = rotate_pack_bf16x2(qa, qb, cs, sn);
+        *reinterpret_cast<uint32_t*>(k + dst) = rotate_pack_bf16x2(ka, kb, cs, sn);
         *reinterpret_cast<uint32_t*>(v + dst) = pack_bf16x2(va, vb);
     }
 }
 
-__device__ __forceinline__ void issue_kv_tile(uint16_t* dst, const uint16_t* src_head, int seq_valid,
-                                              int j0, int tid) {
+__device__ __forceinline__ void issue_tile(uint16_t* dst, const uint16_t* src_head, int seq_valid,
+                                           int j0, int tid) {
 #pragma unroll
     for (int u = 0; u < (k_fa_bc * k_dch) / k_fa_nt; ++u) {
         const int id = tid + u * k_fa_nt;
@@ -310,7 +312,7 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
     const uint16_t* k_head = k_all + head_off;
     const uint16_t* v_head = v_all + head_off;
 
-    issue_kv_tile(s.k[0], q_head, seq_valid, q0, tid);
+    issue_tile(s.k[0], q_head, seq_valid, q0, tid);
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
@@ -330,8 +332,8 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
     float row_l[2] = {0.0f, 0.0f};
 
     const int ntiles = (seq_valid + k_fa_bc - 1) / k_fa_bc;
-    issue_kv_tile(s.k[0], k_head, seq_valid, 0, tid);
-    issue_kv_tile(s.v[0], v_head, seq_valid, 0, tid);
+    issue_tile(s.k[0], k_head, seq_valid, 0, tid);
+    issue_tile(s.v[0], v_head, seq_valid, 0, tid);
     cp_async_commit();
 
     const int t4 = lane & 3;
@@ -340,8 +342,8 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
         const int next = stage ^ 1;
         if (tile + 1 < ntiles) {
             const int j_next = (tile + 1) * k_fa_bc;
-            issue_kv_tile(s.k[next], k_head, seq_valid, j_next, tid);
-            issue_kv_tile(s.v[next], v_head, seq_valid, j_next, tid);
+            issue_tile(s.k[next], k_head, seq_valid, j_next, tid);
+            issue_tile(s.v[next], v_head, seq_valid, j_next, tid);
             cp_async_commit();
             cp_async_wait<1>();
         } else {
@@ -538,6 +540,23 @@ const uint16_t* resolve_weight(const void* w, const float* scales, int rows, int
     return scratch_bf16;
 }
 
+void gemm_n_chunked(const uint16_t* x_bf16, const void* w, const float* scales,
+                    gpu::VisionFormat fmt, uint16_t* w_scratch, void* y, int ldy, bool y_f32, int m,
+                    int n_total, int k, const BlasScratch& blas, Stream stream) {
+    const std::size_t elem_bytes = fmt == gpu::VisionFormat::bf16 ? sizeof(uint16_t) : sizeof(uint8_t);
+    const std::size_t y_elem_bytes = y_f32 ? sizeof(float) : sizeof(uint16_t);
+    for (int n0 = 0; n0 < n_total; n0 += k_merge_n_chunk) {
+        const int cn = std::min(k_merge_n_chunk, n_total - n0);
+        const auto* w_ptr = static_cast<const std::byte*>(w) +
+                            static_cast<std::size_t>(n0) * k * elem_bytes;
+        const float* s_ptr =
+            scales ? scales + static_cast<std::size_t>(n0) * (k / k_weight_group) : nullptr;
+        const uint16_t* w_bf16 = resolve_weight(w_ptr, s_ptr, cn, k, fmt, w_scratch, stream);
+        auto* y_ptr = static_cast<std::byte*>(y) + static_cast<std::size_t>(n0) * y_elem_bytes;
+        gemm_bf16(x_bf16, k, w_bf16, k, y_ptr, ldy, y_f32, m, cn, k, blas, stream);
+    }
+}
+
 }  // namespace
 
 void patchify(const uint8_t* rgb, int height, int width, int rows, int cols, uint16_t* out_bf16,
@@ -577,6 +596,8 @@ void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
                      gpu::VisionFormat fmt, uint16_t* out_bf16, Stream stream) {
     SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % k_weight_group) == 0,
                  "vision::dequant_weights: invalid dimensions");
+    SEPPIA_CHECK(fmt == gpu::VisionFormat::fp8 || fmt == gpu::VisionFormat::int8,
+                 "vision::dequant_weights: format must be fp8 or int8");
     SEPPIA_CHECK(w_q != nullptr && scales != nullptr && out_bf16 != nullptr,
                  "vision::dequant_weights: null pointer");
     const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 4);
@@ -745,38 +766,17 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
                      scratch.mid_bf16 != nullptr && out_bf16 != nullptr,
                  "vision::merge_project: null pointer");
 
-    const std::size_t eb = (fmt == gpu::VisionFormat::bf16) ? sizeof(uint16_t) : sizeof(uint8_t);
     for (int t0 = 0; t0 < tiles_padded; t0 += k_token_chunk) {
         const int c = std::min(k_token_chunk, tiles_padded - t0);
         merge_rows(h_f32, tiles, t0, c, scratch.in_bf16, stream);
-        for (int n0 = 0; n0 < k_merged; n0 += k_merge_n_chunk) {
-            const int cn = std::min(k_merge_n_chunk, k_merged - n0);
-            const auto* w_ptr = static_cast<const std::byte*>(weights.proj_in) +
-                                static_cast<std::size_t>(n0) * k_merged * eb;
-            const float* s_ptr = weights.proj_in_scale
-                                     ? weights.proj_in_scale +
-                                           static_cast<std::size_t>(n0) * (k_merged / k_weight_group)
-                                     : nullptr;
-            const uint16_t* w_bf16 =
-                resolve_weight(w_ptr, s_ptr, cn, k_merged, fmt, scratch.w_bf16, stream);
-            gemm_bf16(scratch.in_bf16, k_merged, w_bf16, k_merged, scratch.gemm_f32 + n0, k_merged,
-                      true, c, cn, k_merged, blas, stream);
-        }
+        gemm_n_chunked(scratch.in_bf16, weights.proj_in, weights.proj_in_scale, fmt,
+                       scratch.w_bf16, scratch.gemm_f32, k_merged, true, c, k_merged, k_merged,
+                       blas, stream);
         bias_act(scratch.gemm_f32, nullptr, c, k_merged, true, scratch.mid_bf16, stream);
         uint16_t* out_slice = out_bf16 + static_cast<std::size_t>(t0) * arch::k_hidden;
-        for (int n0 = 0; n0 < arch::k_hidden; n0 += k_merge_n_chunk) {
-            const int cn = std::min(k_merge_n_chunk, arch::k_hidden - n0);
-            const auto* w_ptr = static_cast<const std::byte*>(weights.proj_out) +
-                                static_cast<std::size_t>(n0) * k_merged * eb;
-            const float* s_ptr = weights.proj_out_scale
-                                     ? weights.proj_out_scale +
-                                           static_cast<std::size_t>(n0) * (k_merged / k_weight_group)
-                                     : nullptr;
-            const uint16_t* w_bf16 =
-                resolve_weight(w_ptr, s_ptr, cn, k_merged, fmt, scratch.w_bf16, stream);
-            gemm_bf16(scratch.mid_bf16, k_merged, w_bf16, k_merged, out_slice + n0, arch::k_hidden,
-                      false, c, cn, k_merged, blas, stream);
-        }
+        gemm_n_chunked(scratch.mid_bf16, weights.proj_out, weights.proj_out_scale, fmt,
+                       scratch.w_bf16, out_slice, arch::k_hidden, false, c, arch::k_hidden,
+                       k_merged, blas, stream);
     }
 }
 
