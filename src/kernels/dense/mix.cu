@@ -99,6 +99,27 @@ __device__ __forceinline__ void store_bf16x4(__nv_bfloat16* p, float4 v) {
     *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
 }
 
+template <int Ns>
+__device__ __forceinline__ void softmax_weights(const float* scores, const float (&rinv)[Ns],
+                                                float (&pr)[Ns]) {
+    constexpr float k_inv_sqrt_h = 1.0f / 48.0f;
+    float lg[Ns];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < Ns; ++i) {
+        lg[i] = scores[i] * rinv[i] * k_inv_sqrt_h;
+        mx = fmaxf(mx, lg[i]);
+    }
+    float den = 0.0f;
+#pragma unroll
+    for (int i = 0; i < Ns; ++i) {
+        lg[i] = expf(lg[i] - mx);
+        den += lg[i];
+    }
+#pragma unroll
+    for (int i = 0; i < Ns; ++i) pr[i] = lg[i] / den;
+}
+
 template <int Kw, int N>
 __device__ __forceinline__ void mix_sum_part(float (&v)[N], float* scratch, int u) {
     constexpr int k_s = block_sum_slots<N>();
@@ -364,27 +385,11 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
 #pragma unroll
             for (int u = 0; u < k_v; ++u) s[i][u] = scale4(s[i][u], rinv[i]);
         }
-        constexpr float k_inv_sqrt_h = 1.0f / 48.0f;
-
         if constexpr (!HasOutBf16 && !WriteNormBf16) {
 #pragma unroll
             for (int j = 0; j < Q; ++j) {
-                float lg[Ns];
-                float mx = -INFINITY;
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    lg[i] = v[Ns + j * Ns + i] * rinv[i] * k_inv_sqrt_h;
-                    mx = fmaxf(mx, lg[i]);
-                }
-                float den = 0.0f;
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    lg[i] = expf(lg[i] - mx);
-                    den += lg[i];
-                }
                 float pr[Ns];
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) pr[i] = lg[i] / den;
+                softmax_weights<Ns>(v + Ns + j * Ns, rinv, pr);
                 if (do_global && a.out_f32) {
 #pragma unroll
                     for (int u = 0; u < k_v; ++u) {
@@ -405,22 +410,8 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
             float4 mixed[Q][k_v];
 #pragma unroll
             for (int j = 0; j < Q; ++j) {
-                float lg[Ns];
-                float mx = -INFINITY;
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    lg[i] = v[Ns + j * Ns + i] * rinv[i] * k_inv_sqrt_h;
-                    mx = fmaxf(mx, lg[i]);
-                }
-                float den = 0.0f;
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    lg[i] = expf(lg[i] - mx);
-                    den += lg[i];
-                }
                 float pr[Ns];
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) pr[i] = lg[i] / den;
+                softmax_weights<Ns>(v + Ns + j * Ns, rinv, pr);
 #pragma unroll
                 for (int u = 0; u < k_v; ++u) {
                     float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -566,30 +557,16 @@ __device__ __forceinline__ void mix_prefill_one(const MixKernelArgs& a, int m,
             rinv[i] = rsqrtf(v[i] / k_h + k_eps);
             s[i] = scale4(s[i], rinv[i]);
         }
-        constexpr float k_inv_sqrt_h = 1.0f / 48.0f;
-
         if constexpr (!HasOutBf16) {
 #pragma unroll
             for (int j = 0; j < Q; ++j) {
-                float lg[Ns];
-                float mx = -INFINITY;
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    lg[i] = v[Ns + j * Ns + i] * rinv[i] * k_inv_sqrt_h;
-                    mx = fmaxf(mx, lg[i]);
-                }
-                float den = 0.0f;
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    lg[i] = expf(lg[i] - mx);
-                    den += lg[i];
-                }
+                float pr[Ns];
+                softmax_weights<Ns>(v + Ns + j * Ns, rinv, pr);
                 float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
                 for (int i = 0; i < Ns; ++i) {
-                    const float pr = lg[i] / den;
-                    o = make_float4(o.x + pr * s[i].x, o.y + pr * s[i].y,
-                                    o.z + pr * s[i].z, o.w + pr * s[i].w);
+                    o = make_float4(o.x + pr[i] * s[i].x, o.y + pr[i] * s[i].y,
+                                    o.z + pr[i] * s[i].z, o.w + pr[i] * s[i].w);
                 }
                 if constexpr (HasOutF32) {
                     float* dst = a.out_f32 + static_cast<std::size_t>(j) * a.m * k_h + row + ch;
@@ -607,25 +584,13 @@ __device__ __forceinline__ void mix_prefill_one(const MixKernelArgs& a, int m,
             float4 mixed[Q];
 #pragma unroll
             for (int j = 0; j < Q; ++j) {
-                float lg[Ns];
-                float mx = -INFINITY;
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    lg[i] = v[Ns + j * Ns + i] * rinv[i] * k_inv_sqrt_h;
-                    mx = fmaxf(mx, lg[i]);
-                }
-                float den = 0.0f;
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    lg[i] = expf(lg[i] - mx);
-                    den += lg[i];
-                }
+                float pr[Ns];
+                softmax_weights<Ns>(v + Ns + j * Ns, rinv, pr);
                 float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
                 for (int i = 0; i < Ns; ++i) {
-                    const float pr = lg[i] / den;
-                    o = make_float4(o.x + pr * s[i].x, o.y + pr * s[i].y,
-                                    o.z + pr * s[i].z, o.w + pr * s[i].w);
+                    o = make_float4(o.x + pr[i] * s[i].x, o.y + pr[i] * s[i].y,
+                                    o.z + pr[i] * s[i].z, o.w + pr[i] * s[i].w);
                 }
                 mixed[j] = o;
                 if constexpr (HasOutF32) {
@@ -899,30 +864,27 @@ __device__ __forceinline__ void gates_l2_body(const GateL2Args& a, int g, int ra
     uint4 uf_pf[k_pf], ug_pf[k_pf];
     constexpr int k_r_rpc = FuseRouter ? (k_experts / B) : 1;
     uint4 wrv[k_r_rpc];
-
-{
 #pragma unroll
-        for (int r = 0; r < k_rpc; ++r) {
-            const __nv_bfloat16* wr =
-                a.w_down + (static_cast<std::size_t>(g) * k_gate_rank + rank * k_rpc + r) * 2 * k_h;
-            wdh[r] = l2::ld_stream<l2::Evict::none>(wr + col, 0);
-            wdm[r] = l2::ld_stream<l2::Evict::none>(wr + k_h + col, 0);
+    for (int r = 0; r < k_rpc; ++r) {
+        const __nv_bfloat16* wr =
+            a.w_down + (static_cast<std::size_t>(g) * k_gate_rank + rank * k_rpc + r) * 2 * k_h;
+        wdh[r] = l2::ld_stream<l2::Evict::none>(wr + col, 0);
+        wdm[r] = l2::ld_stream<l2::Evict::none>(wr + k_h + col, 0);
+    }
+    if constexpr (PreNormBf16) {
+#pragma unroll
+        for (int it = 0; it < k_pf; ++it) {
+            const int c = c_base + it * k_l2_grps + grp;
+            const std::size_t woff = (static_cast<std::size_t>(g) * k_h + c) * k_gate_rank + sub * 8;
+            uf_pf[it] = l2::ld_stream<l2::Evict::none>(a.w_forget + woff, 0);
+            ug_pf[it] = l2::ld_stream<l2::Evict::none>(a.w_gain + woff, 0);
         }
-        if constexpr (PreNormBf16) {
+        if constexpr (FuseRouter) {
+            const int e0 = rank * k_r_rpc;
 #pragma unroll
-            for (int it = 0; it < k_pf; ++it) {
-                const int c = c_base + it * k_l2_grps + grp;
-                const std::size_t woff = (static_cast<std::size_t>(g) * k_h + c) * k_gate_rank + sub * 8;
-                uf_pf[it] = l2::ld_stream<l2::Evict::none>(a.w_forget + woff, 0);
-                ug_pf[it] = l2::ld_stream<l2::Evict::none>(a.w_gain + woff, 0);
-            }
-            if constexpr (FuseRouter) {
-                const int e0 = rank * k_r_rpc;
-#pragma unroll
-                for (int r = 0; r < k_r_rpc; ++r) {
-                    wrv[r] = l2::ld_stream<l2::Evict::none>(
-                        rt->w + static_cast<std::size_t>(e0 + r) * k_h + col, 0);
-                }
+            for (int r = 0; r < k_r_rpc; ++r) {
+                wrv[r] = l2::ld_stream<l2::Evict::none>(
+                    rt->w + static_cast<std::size_t>(e0 + r) * k_h + col, 0);
             }
         }
     }
@@ -1252,7 +1214,7 @@ gates_l2_fused_kernel(GateL2Args a, uint32_t* __restrict__ counters) {
                                       s_rinv, s_last);
 }
 
-template <int Ns, int Cl, int M, bool HasCopies>
+template <int Ns, int Cl, int M>
 __global__ void __launch_bounds__(k_l2_nt)
 mix_router_local_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict__ counters) {
     constexpr int k_rpc = k_experts / Cl;
@@ -1284,7 +1246,7 @@ mix_router_local_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict_
 #pragma unroll
     for (int m = 0; m < M; ++m) {
         if (m > 0) __syncthreads();
-        mix_token<k_l2_nt, Ns, 1, HasCopies, false, true, false, false, true>(
+        mix_token<k_l2_nt, Ns, 1, false, false, true, false, false, true>(
             ma, m, smem.mix.red1, smem.mix.red2, smem.mix.red3, nullptr, 0, 1, rank == 0, sx[m],
             nullptr);
     }
@@ -1649,32 +1611,33 @@ RouterL2Args make_router_l2_args(const Router& args) {
     return rt;
 }
 
+template <class Fn>
+void dispatch_ns(int ns, const char* err, Fn&& fn) {
+    switch (ns) {
+        case 1: fn(std::integral_constant<int, 1>{}); break;
+        case 2: fn(std::integral_constant<int, 2>{}); break;
+        case 3: fn(std::integral_constant<int, 3>{}); break;
+        case 4: fn(std::integral_constant<int, 4>{}); break;
+        case 5: fn(std::integral_constant<int, 5>{}); break;
+        case 6: fn(std::integral_constant<int, 6>{}); break;
+        default: SEPPIA_CHECK(false, err);
+    }
+}
+
 template <int Cl, int M, bool HasCopies>
 void launch_mix_router_cfg(int ns, const MixKernelArgs& ma, const RouterL2Args& rt,
                            uint32_t* counters, bool use_pdl, Stream stream) {
-    if constexpr (M <= 2 && !HasCopies) {
-        const dim3 grid(static_cast<unsigned>(Cl));
-        switch (ns) {
-            case 1: launch_dense(mix_router_local_kernel<1, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-            case 2: launch_dense(mix_router_local_kernel<2, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-            case 3: launch_dense(mix_router_local_kernel<3, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-            case 4: launch_dense(mix_router_local_kernel<4, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-            case 5: launch_dense(mix_router_local_kernel<5, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-            case 6: launch_dense(mix_router_local_kernel<6, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-            default: SEPPIA_CHECK(false, "dense::mix_router: invalid nblocks");
+    dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
+        constexpr int k_ns = decltype(ns_c)::value;
+        if constexpr (M <= 2 && !HasCopies) {
+            launch_dense(mix_router_local_kernel<k_ns, Cl, M>, dim3(static_cast<unsigned>(Cl)),
+                         k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters);
+        } else {
+            launch_dense(mix_router_kernel<k_ns, Cl, M, HasCopies>,
+                         dim3(static_cast<unsigned>(M + Cl)), k_l2_nt, 0, 1, false, use_pdl, stream,
+                         ma, rt, counters);
         }
-        return;
-    }
-    const dim3 grid(static_cast<unsigned>(M + Cl));
-    switch (ns) {
-        case 1: launch_dense(mix_router_kernel<1, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-        case 2: launch_dense(mix_router_kernel<2, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-        case 3: launch_dense(mix_router_kernel<3, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-        case 4: launch_dense(mix_router_kernel<4, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-        case 5: launch_dense(mix_router_kernel<5, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-        case 6: launch_dense(mix_router_kernel<6, Cl, M, HasCopies>, grid, k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters); break;
-        default: SEPPIA_CHECK(false, "dense::mix_router: invalid nblocks");
-    }
+    });
 }
 
 template <int M>

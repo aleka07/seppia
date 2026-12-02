@@ -88,10 +88,6 @@ __device__ __forceinline__ uint32_t bf16x2_to_clamped_half2(uint32_t w) {
     return clamped_half2(bf16_lo_to_f32(w), bf16_hi_to_f32(w));
 }
 
-__device__ __forceinline__ float tc_sigmoid(float x) {
-    return 1.0f / (1.0f + ex2_approx_ftz(-x * k_log2e));
-}
-
 constexpr int tc_min_blocks(bool full) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
     return full ? 1 : 2;
@@ -695,7 +691,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                     const float gl = __ldcg(
                         p.proj + static_cast<std::size_t>(row / k_gqa) * proj_cols + k_off_gate +
                         (g * k_gqa + row % k_gqa) * k_d + dim);
-                    const float gate = tc_sigmoid(gl);
+                    const float gate = sigmoid_fast(gl);
                     const float a = oacc[n][v] * ((v & 1) ? f1 : f0);
                     const float l = (v & 1) ? l1 : l0;
                     p.out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d +
@@ -792,7 +788,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 l += ml[q].y * f;
                 a = fmaf(ov[q], f, a);
             }
-            const float gate = tc_sigmoid(sm[L::k_gate + tid]);
+            const float gate = sigmoid_fast(sm[L::k_gate + tid]);
             p.out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d + (g * k_gqa + row % k_gqa) * k_d + dim] =
                 __float2bfloat16_rn(round_bf16(a / l) * gate);
         }
@@ -834,18 +830,9 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
 
     float* const w_merge = sm + k_rows * k_d;
     for (int row = tid >> 4; row < k_rows; row += k_nt / 16) {
-        const int q = tid & 15;
         const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
-        const float sink = sm[L::k_sink + row] * k_log2e;
-        const float2 ql = (q < cs) ? __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d))
-                                   : make_float2(k_neg_init, 0.0f);
-        float mx = fmaxf(sink, ql.x);
-        const uint32_t mask = lane_group_mask<16>();
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
-        const float f = (q < cs) ? ex2_approx_ftz(ql.x - mx) : 0.0f;
-        const float l = ex2_approx_ftz(sink - mx) + group_reduce_sum<16>(ql.y * f);
-        if (q < cs) w_merge[row * k_cs + q] = f * __fdividef(1.0f, l);
+        merge_split_weights_16(src, k_rows * k_pstr, cs, tid & 15, sm[L::k_sink + row] * k_log2e,
+                               w_merge + row * k_cs);
     }
     __syncthreads();
 
@@ -867,10 +854,10 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         const int hq = g * k_gqa + row % k_gqa;
         const float4 gl = __ldcg(reinterpret_cast<const float4*>(
             p.proj + static_cast<std::size_t>(tok) * proj_cols + k_off_gate + hq * k_d + 4 * d4));
-        const float y0 = round_bf16(o.x) * tc_sigmoid(gl.x);
-        const float y1 = round_bf16(o.y) * tc_sigmoid(gl.y);
-        const float y2 = round_bf16(o.z) * tc_sigmoid(gl.z);
-        const float y3 = round_bf16(o.w) * tc_sigmoid(gl.w);
+        const float y0 = round_bf16(o.x) * sigmoid_fast(gl.x);
+        const float y1 = round_bf16(o.y) * sigmoid_fast(gl.y);
+        const float y2 = round_bf16(o.z) * sigmoid_fast(gl.z);
+        const float y3 = round_bf16(o.w) * sigmoid_fast(gl.w);
         reinterpret_cast<uint2*>(p.out + (static_cast<std::size_t>(tok) * k_hq + hq) * k_d)[d4] =
             make_uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
     }

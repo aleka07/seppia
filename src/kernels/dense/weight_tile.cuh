@@ -71,7 +71,7 @@ __device__ __forceinline__ uint32_t e4m3_hi_to_bf16x2(uint32_t word) {
 #endif
 }
 
-__device__ __forceinline__ void unpack_e4m3_x16_fast(const uint4& v, float (&out)[16]) {
+__device__ __forceinline__ void unpack_e4m3x16(const uint4& v, float (&out)[16]) {
     const uint32_t words[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {

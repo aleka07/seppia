@@ -17,7 +17,6 @@ constexpr int k_kw = k_m1_nt / 32;
 
 struct M1Params {
     const float* proj;
-    int proj_cols;
     int64_t cap;
     int log_scaling;
     const float* q_scale;
@@ -64,10 +63,6 @@ __device__ __forceinline__ void unpack8_kv(uint2 u, float (&f)[8]) {
     fp8x::unpack_e4m3x4(u.y, f + 4);
 }
 
-__device__ __forceinline__ float sigmoid_fast(float x) {
-    return 1.0f / (1.0f + ex2_approx_ftz(-x * k_log2e));
-}
-
 template <class KvVec>
 struct M1Buf {
     KvVec k[k_u];
@@ -103,7 +98,6 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
     const int cs = p.use_cluster ? p.cs : max(1, min(p.cs, ntiles <= 1 ? 1 : ntiles));
     if (rank >= cs) return;
     const bool owner = (rank == 0);
-    const int proj_cols = p.proj_cols;
     auto* const kc = static_cast<CacheT*>(p.k_cache);
     auto* const vc = static_cast<CacheT*>(p.v_cache);
 
@@ -538,18 +532,9 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
     float* const w_merge = red_ml;
     if (tid < k_gqa * 16) {
         const int row = tid >> 4;
-        const int q = tid & 15;
         const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_gqa * k_pstr + row * k_pstr;
-        const float sink = sm[L::k_sink + row] * k_log2e;
-        const float2 ql = (q < cs) ? __ldcg(reinterpret_cast<const float2*>(src + q * k_gqa * k_pstr + k_d))
-                                   : make_float2(k_neg_init, 0.0f);
-        float mx = fmaxf(sink, ql.x);
-        const uint32_t mask = lane_group_mask<16>();
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
-        const float f = (q < cs) ? ex2_approx_ftz(ql.x - mx) : 0.0f;
-        const float l = ex2_approx_ftz(sink - mx) + group_reduce_sum<16>(ql.y * f);
-        if (q < cs) w_merge[row * k_cs + q] = f * __fdividef(1.0f, l);
+        merge_split_weights_16(src, k_gqa * k_pstr, cs, tid & 15, sm[L::k_sink + row] * k_log2e,
+                               w_merge + row * k_cs);
     }
     __syncthreads();
 
@@ -579,7 +564,6 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
     }
     pdl_launch_dependents();
     if (owner) owner_writes();
-    (void)proj_cols;
 }
 
 template <bool Full, bool F8, l2::Evict Evict>
@@ -614,7 +598,6 @@ void decode_m1(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
 
     M1Params p{};
     p.proj = args.proj;
-    p.proj_cols = full ? k_proj_cols_full : k_proj_cols_sliding;
     p.cap = args.cache_rows;
     p.log_scaling = args.log_scaling ? 1 : 0;
     p.q_scale = args.q_scale;

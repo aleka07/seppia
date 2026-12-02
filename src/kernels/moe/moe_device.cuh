@@ -244,22 +244,30 @@ __device__ __forceinline__ void load_fast_w(FastFrag<k_fmt>& f, const uint8_t* c
     f.factor = factor;
 }
 
-template <int k_fmt>
-__device__ __forceinline__ void load_fast_x(FastFrag<k_fmt>& f, const uint16_t* xrow, int c) {
-    if (xrow != nullptr) {
-        const auto* xp = reinterpret_cast<const uint8_t*>(xrow + 32 * c);
+__device__ __forceinline__ void load_x_chunk(const uint16_t* xptr, uint32_t (&x)[16]) {
+    const auto* xp = reinterpret_cast<const uint8_t*>(xptr);
 #pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const uint4 q = load_ro_u4(xp + 16 * v);
-            f.x[4 * v + 0] = q.x;
-            f.x[4 * v + 1] = q.y;
-            f.x[4 * v + 2] = q.z;
-            f.x[4 * v + 3] = q.w;
-        }
+    for (int v = 0; v < 4; ++v) {
+        const uint4 q = load_ro_u4(xp + 16 * v);
+        x[4 * v + 0] = q.x;
+        x[4 * v + 1] = q.y;
+        x[4 * v + 2] = q.z;
+        x[4 * v + 3] = q.w;
+    }
+}
+
+__device__ __forceinline__ void load_x_chunk_or_zero(const uint16_t* xrow, int c, uint32_t (&x)[16]) {
+    if (xrow != nullptr) {
+        load_x_chunk(xrow + 32 * c, x);
     } else {
 #pragma unroll
-        for (int v = 0; v < 16; ++v) f.x[v] = 0;
+        for (int v = 0; v < 16; ++v) x[v] = 0;
     }
+}
+
+template <int k_fmt>
+__device__ __forceinline__ void load_fast_x(FastFrag<k_fmt>& f, const uint16_t* xrow, int c) {
+    load_x_chunk_or_zero(xrow, c, f.x);
 }
 
 template <int k_fmt>
@@ -982,21 +990,46 @@ template <int k_fmt>
 __device__ __forceinline__ void mma_fast_weights(const FastWeights<k_fmt>& fw,
                                                  const uint16_t* xrow, int c, float (&d)[4]) {
     uint32_t x[16];
-    if (xrow != nullptr) {
-        const auto* xp = reinterpret_cast<const uint8_t*>(xrow + 32 * c);
-#pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const uint4 q = load_ro_u4(xp + 16 * v);
-            x[4 * v + 0] = q.x;
-            x[4 * v + 1] = q.y;
-            x[4 * v + 2] = q.z;
-            x[4 * v + 3] = q.w;
-        }
-    } else {
-#pragma unroll
-        for (int v = 0; v < 16; ++v) x[v] = 0;
-    }
+    load_x_chunk_or_zero(xrow, c, x);
     mma_fast_chunks<k_fmt>(fw.r0, fw.r1, fw.factor, x, d);
+}
+
+template <int k_warps, bool k_split>
+__device__ __forceinline__ void store_up_tile(int warp, int lane, int g, int t, int tile, int m,
+                                              uint64_t mask, const float (&d)[4],
+                                              float (&red)[k_warps][32][4],
+                                              float (&tile_out)[k_tile][k_max_m + 1],
+                                              uint16_t* __restrict__ out) {
+#pragma unroll
+    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
+    __syncthreads();
+    if (warp != 0) return;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int ww = 0; ww < k_warps; ++ww) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+    }
+    tile_out[g][2 * t] = s[0];
+    tile_out[g][2 * t + 1] = s[1];
+    tile_out[g + 8][2 * t] = s[2];
+    tile_out[g + 8][2 * t + 1] = s[3];
+    __syncwarp();
+    for (int idx2 = lane; idx2 < 8 * m; idx2 += 32) {
+        const int p = idx2 & 7;
+        const int n = idx2 >> 3;
+        uint32_t kmask = static_cast<uint32_t>((mask >> (8 * n)) & 0xFFu);
+        if (kmask != 0u) {
+            const float gate = k_split ? tile_out[p][n] : tile_out[2 * p][n];
+            const float up = k_split ? tile_out[p + 8][n] : tile_out[2 * p + 1][n];
+            const uint16_t ab = f32_to_bf16_bits(softcapped_swiglu(gate, up));
+            while (kmask != 0u) {
+                const int k = __ffs(kmask) - 1;
+                kmask &= kmask - 1u;
+                out[(static_cast<std::size_t>(n) * k_topk + k) * k_i + tile * 8 + p] = ab;
+            }
+        }
+    }
 }
 
 template <int k_fmt, bool k_split, bool k_m1, l2::Evict E>
@@ -1083,37 +1116,7 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         load_fast_x(f, on ? (x + static_cast<std::size_t>(g) * k_k) : nullptr, c);
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_frag(f, d);
-#pragma unroll
-        for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
-        __syncthreads();
-        if (warp == 0) {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (int ww = 0; ww < k_up_warps; ++ww) {
-#pragma unroll
-                for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
-            }
-            tile_out[g][2 * t] = s[0];
-            tile_out[g][2 * t + 1] = s[1];
-            tile_out[g + 8][2 * t] = s[2];
-            tile_out[g + 8][2 * t + 1] = s[3];
-            __syncwarp();
-            for (int idx2 = lane; idx2 < 8 * m; idx2 += 32) {
-                const int p = idx2 & 7;
-                const int n = idx2 >> 3;
-                uint32_t kmask = static_cast<uint32_t>((mask >> (8 * n)) & 0xFFu);
-                if (kmask != 0u) {
-                    const float gate = k_split ? tile_out[p][n] : tile_out[2 * p][n];
-                    const float up = k_split ? tile_out[p + 8][n] : tile_out[2 * p + 1][n];
-                    const uint16_t ab = f32_to_bf16_bits(softcapped_swiglu(gate, up));
-                    while (kmask != 0u) {
-                        const int k = __ffs(kmask) - 1;
-                        kmask &= kmask - 1u;
-                        out[(static_cast<std::size_t>(n) * k_topk + k) * k_i + tile * 8 + p] = ab;
-                    }
-                }
-            }
-        }
+        store_up_tile<k_up_warps, k_split>(warp, lane, g, t, tile, m, mask, d, red, tile_out, out);
         if (u + gridDim.y < u_count) __syncthreads();
     }
 }
@@ -1178,38 +1181,7 @@ moe_up_compact_w9_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_weights<0>(fa, xrow, c0, d);
         mma_fast_weights<0>(fb, xrow, c1, d);
-
-#pragma unroll
-        for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
-        __syncthreads();
-        if (warp == 0) {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (int ww = 0; ww < k_warps; ++ww) {
-#pragma unroll
-                for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
-            }
-            tile_out[g][2 * t] = s[0];
-            tile_out[g][2 * t + 1] = s[1];
-            tile_out[g + 8][2 * t] = s[2];
-            tile_out[g + 8][2 * t + 1] = s[3];
-            __syncwarp();
-            for (int idx2 = lane; idx2 < 8 * m; idx2 += 32) {
-                const int p = idx2 & 7;
-                const int n = idx2 >> 3;
-                uint32_t kmask = static_cast<uint32_t>((mask >> (8 * n)) & 0xFFu);
-                if (kmask != 0u) {
-                    const float gate = k_split ? tile_out[p][n] : tile_out[2 * p][n];
-                    const float up = k_split ? tile_out[p + 8][n] : tile_out[2 * p + 1][n];
-                    const uint16_t ab = f32_to_bf16_bits(softcapped_swiglu(gate, up));
-                    while (kmask != 0u) {
-                        const int k = __ffs(kmask) - 1;
-                        kmask &= kmask - 1u;
-                        out[(static_cast<std::size_t>(n) * k_topk + k) * k_i + tile * 8 + p] = ab;
-                    }
-                }
-            }
-        }
+        store_up_tile<k_warps, k_split>(warp, lane, g, t, tile, m, mask, d, red, tile_out, out);
         if (u + gridDim.y < u_count) __syncthreads();
     }
 }
@@ -1442,16 +1414,8 @@ __device__ __forceinline__ float dot_nvfp4_chunk_u4(uint4 q, uint16_t s16, float
                                                     const uint16_t* xptr) {
     const uint32_t s2 = fp8x::e4m3x2_to_f16x2(s16);
     const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&s2));
-    const auto* xp = reinterpret_cast<const uint8_t*>(xptr);
     uint32_t xv[16];
-#pragma unroll
-    for (int v = 0; v < 4; ++v) {
-        const uint4 xq = load_ro_u4(xp + 16 * v);
-        xv[4 * v + 0] = xq.x;
-        xv[4 * v + 1] = xq.y;
-        xv[4 * v + 2] = xq.z;
-        xv[4 * v + 3] = xq.w;
-    }
+    load_x_chunk(xptr, xv);
     const Nvfp4Lut tlo = make_nvfp4_lut(sf.x, factor);
     float acc0 = 0.0f;
     acc0 = dot_lut_word(q.x, tlo, xv + 0, acc0);
@@ -1602,15 +1566,7 @@ moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
             nxt = load_fast_chunk<k_fmt, E>(wrow, srow, c + 4, wpol);
         }
         uint32_t xv[16];
-        const auto* xp = reinterpret_cast<const uint8_t*>(xrow + 32 * c);
-#pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const uint4 q = load_ro_u4(xp + 16 * v);
-            xv[4 * v + 0] = q.x;
-            xv[4 * v + 1] = q.y;
-            xv[4 * v + 2] = q.z;
-            xv[4 * v + 3] = q.w;
-        }
+        load_x_chunk(xrow + 32 * c, xv);
         acc += dot_fast_chunk<k_fmt>(cur, factor, xv);
     }
 
@@ -1625,7 +1581,7 @@ moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
         float s = 0.0f;
 #pragma unroll
         for (int u = 0; u < k_topk; ++u) {
-            s = __fadd_rn(s, __fmul_rn(pdl_load_dep_f32(wts + u), ybuf[u][r]));
+            s = __fadd_rn(s, __fmul_rn(load_ro_f32(wts + u), ybuf[u][r]));
         }
         apply_down_epilogue_m1(tile * 8 + r, round_bf16(s), conv_w, conv_state, out, conv_hist);
     }
@@ -1635,20 +1591,7 @@ template <int k_fmt>
 __device__ __forceinline__ void mma_fast_row0(const FastChunk<k_fmt>& r0, float factor,
                                               const uint16_t* xrow, int c, float (&d)[4]) {
     uint32_t x[16];
-    if (xrow != nullptr) {
-        const auto* xp = reinterpret_cast<const uint8_t*>(xrow + 32 * c);
-#pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const uint4 q = load_ro_u4(xp + 16 * v);
-            x[4 * v + 0] = q.x;
-            x[4 * v + 1] = q.y;
-            x[4 * v + 2] = q.z;
-            x[4 * v + 3] = q.w;
-        }
-    } else {
-#pragma unroll
-        for (int v = 0; v < 16; ++v) x[v] = 0;
-    }
+    load_x_chunk_or_zero(xrow, c, x);
     if constexpr (k_fmt == 0) {
         const uint32_t s2_0 = fp8x::e4m3x2_to_f16x2(r0.s);
         const float2 sf0 = __half22float2(*reinterpret_cast<const __half2*>(&s2_0));

@@ -124,27 +124,20 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     auto* w = static_cast<const uint8_t*>(expert.w13);
     auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
-    if constexpr (k_fmt == 0 && !k_m1) {
-        if (evict_first) {
-            CUDA_CHECK(pdl_launch(moe_up_compact_w9_kernel<k_split, l2::Evict::first>, grid,
+    auto launch = [&](auto evict_c) {
+        constexpr l2::Evict k_evict = decltype(evict_c)::value;
+        if constexpr (k_fmt == 0 && !k_m1) {
+            CUDA_CHECK(pdl_launch(moe_up_compact_w9_kernel<k_split, k_evict>, grid,
                                   dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws,
                                   wf, m, out));
         } else {
-            CUDA_CHECK(pdl_launch(moe_up_compact_w9_kernel<k_split, l2::Evict::none>, grid,
-                                  dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws,
-                                  wf, m, out));
+            CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, k_evict>, grid,
+                                  dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf,
+                                  m, out));
         }
-        return;
-    }
-    if (evict_first) {
-        CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, l2::Evict::first>, grid,
-                              dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
-                              out));
-    } else {
-        CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, l2::Evict::none>, grid,
-                              dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
-                              out));
-    }
+    };
+    if (evict_first) launch(std::integral_constant<l2::Evict, l2::Evict::first>{});
+    else launch(std::integral_constant<l2::Evict, l2::Evict::none>{});
 }
 
 template <weights::ExpertFormat k_fmt>

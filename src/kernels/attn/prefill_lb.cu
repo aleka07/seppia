@@ -162,52 +162,42 @@ __global__ void __launch_bounds__(pf_nt_of<Codec, FusedRel>(), 1) lb_prefill_ker
     auto* const dks = reinterpret_cast<float2*>(smc + L::k_dks) + lane;
 
     auto decode_stage = [&](int grp) {
-        if constexpr (k_pf_nt == 384) {
-            const int bb = warp >> 2;
-            const int role = warp & 3;
-            if (grp * k_stage + bb >= nb) return;
-            const char* const blk =
-                smc + L::k_stg + (static_cast<std::size_t>(grp % k_stg_pipe) * k_stage + bb) * k_blkb;
-            uint4* const o = dec + ((grp & 1) * k_stage + bb) * k_nfrag * 32;
-            if (role < 2) {
-                const int kk0 = role * 2;
+        constexpr int k_wpb = k_pf_nt == 384 ? 4 : 2;
+        const int bb = warp / k_wpb;
+        const int role = warp % k_wpb;
+        if (grp * k_stage + bb >= nb) return;
+        const int slot = (k_stg_pipe == 2) ? (grp & 1) : (grp % k_stg_pipe);
+        const char* const blk =
+            smc + L::k_stg + (static_cast<std::size_t>(slot) * k_stage + bb) * k_blkb;
+        const int dec_idx = (grp & 1) * k_stage + bb;
+        uint4* const o = dec + dec_idx * k_nfrag * 32;
+        auto decode_k = [&](int kk0, int count) {
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    uint32_t a0[4], a1[4];
-                    Regs::k_frags_smem(blk, lane, kk0 + j, a0, a1);
-                    o[(2 * (kk0 + j)) * 32] = make_uint4(a0[0], a0[1], a0[2], a0[3]);
-                    o[(2 * (kk0 + j) + 1) * 32] = make_uint4(a1[0], a1[1], a1[2], a1[3]);
-                }
-                if (role == 0) {
-                    const float2 ks = Regs::k_scale_smem(blk, lane);
-                    dks[((grp & 1) * k_stage + bb) * 32] =
-                        make_float2(ks.x * Codec::k_score_scale, ks.y * Codec::k_score_scale);
-                }
+            for (int j = 0; j < count; ++j) {
+                const int kk = kk0 + j;
+                uint32_t a0[4], a1[4];
+                Regs::k_frags_smem(blk, lane, kk, a0, a1);
+                o[(2 * kk) * 32] = make_uint4(a0[0], a0[1], a0[2], a0[3]);
+                o[(2 * kk + 1) * 32] = make_uint4(a1[0], a1[1], a1[2], a1[3]);
+            }
+            if (kk0 == 0) {
+                const float2 ks = Regs::k_scale_smem(blk, lane);
+                dks[dec_idx * 32] =
+                    make_float2(ks.x * Codec::k_score_scale, ks.y * Codec::k_score_scale);
+            }
+        };
+        if constexpr (k_pf_nt == 384) {
+            if (role < 2) {
+                decode_k(role * 2, 2);
             } else {
                 const int half = role - 2;
                 Regs::v_half_smem(blk + k_kb, lane, half, o + (8 + 4 * half) * 32);
             }
+        } else if (role == 0) {
+            decode_k(0, 4);
         } else {
-            const int bb = warp >> 1;
-            if (grp * k_stage + bb >= nb) return;
-            const char* const blk =
-                smc + L::k_stg + (static_cast<std::size_t>(grp & 1) * k_stage + bb) * k_blkb;
-            uint4* const o = dec + ((grp & 1) * k_stage + bb) * k_nfrag * 32;
-            if ((warp & 1) == 0) {
-#pragma unroll
-                for (int kk = 0; kk < 4; ++kk) {
-                    uint32_t a0[4], a1[4];
-                    Regs::k_frags_smem(blk, lane, kk, a0, a1);
-                    o[(2 * kk) * 32] = make_uint4(a0[0], a0[1], a0[2], a0[3]);
-                    o[(2 * kk + 1) * 32] = make_uint4(a1[0], a1[1], a1[2], a1[3]);
-                }
-                const float2 ks = Regs::k_scale_smem(blk, lane);
-                dks[((grp & 1) * k_stage + bb) * 32] =
-                    make_float2(ks.x * Codec::k_score_scale, ks.y * Codec::k_score_scale);
-            } else {
-                Regs::v_half_smem(blk + k_kb, lane, 0, o + 8 * 32);
-                Regs::v_half_smem(blk + k_kb, lane, 1, o + 12 * 32);
-            }
+            Regs::v_half_smem(blk + k_kb, lane, 0, o + 8 * 32);
+            Regs::v_half_smem(blk + k_kb, lane, 1, o + 12 * 32);
         }
     };
 

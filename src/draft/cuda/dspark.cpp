@@ -166,26 +166,25 @@ void stage_bf16_upload(const checkpoint::Bundle& bundle, const checkpoint::Tenso
     });
 }
 
+inline uint64_t pack_u64(int32_t a, int32_t b) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
+}
+
 inline std::size_t suffix_hash2(int32_t a, int32_t b, std::size_t mask) noexcept {
-    const uint64_t k =
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
-    return static_cast<std::size_t>(math::splitmix64(k)) & mask;
+    return static_cast<std::size_t>(math::splitmix64(pack_u64(a, b))) & mask;
 }
 
 inline std::size_t suffix_hash3(int32_t a, int32_t b, int32_t c, std::size_t mask) noexcept {
-    const uint64_t ab =
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
-    const uint64_t h = math::splitmix64(ab) ^ static_cast<uint64_t>(static_cast<uint32_t>(c));
+    const uint64_t h =
+        math::splitmix64(pack_u64(a, b)) ^ static_cast<uint64_t>(static_cast<uint32_t>(c));
     return static_cast<std::size_t>(math::splitmix64(h)) & mask;
 }
 
 inline std::size_t suffix_hash4(int32_t a, int32_t b, int32_t c, int32_t d,
                                 std::size_t mask) noexcept {
-    const uint64_t ab =
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
-    const uint64_t cd =
-        (static_cast<uint64_t>(static_cast<uint32_t>(c)) << 32) | static_cast<uint32_t>(d);
-    return static_cast<std::size_t>(math::splitmix64(math::splitmix64(ab) ^ cd)) & mask;
+    return static_cast<std::size_t>(
+               math::splitmix64(math::splitmix64(pack_u64(a, b)) ^ pack_u64(c, d))) &
+           mask;
 }
 
 void copy_small_host_pinned(void* dst_dev, const void* src_host, std::size_t bytes, Stream stream) {
@@ -1102,9 +1101,7 @@ void Dspark::run_layers(int bucket, Stream stream) {
                       fold_b_, cand_val_, cand_idx_, cand_row_, state_, latent_, cand_logits_,
                       picks_, prev_cand_, draft_logits_, k_logits_stride_elems, tokens_, conf_,
                       qstats_, params_, markov_bar_, markov_grid_ctas_, stream, enable_pdl_,
-                      std::fabs(min_confidence_ - k_default_min_confidence) > 1e-6f
-                          ? min_confidence_
-                          : -1.0f);
+                      effective_min_confidence());
 }
 
 void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
@@ -1292,9 +1289,11 @@ void Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream
     suffix_reset();
 }
 
-void Dspark::suffix_reset() noexcept {
-    suffix_hist_.clear();
-    suffix_origin_pos_ = 0;
+float Dspark::effective_min_confidence() const noexcept {
+    return std::fabs(min_confidence_ - k_default_min_confidence) > 1e-6f ? min_confidence_ : -1.0f;
+}
+
+void Dspark::bump_suffix_gen() noexcept {
     ++suffix_gen_;
     if (suffix_gen_ == 0) {
         std::fill(suffix_tab4_.begin(), suffix_tab4_.end(), SuffixSlot{});
@@ -1302,6 +1301,12 @@ void Dspark::suffix_reset() noexcept {
         std::fill(suffix_tab2_.begin(), suffix_tab2_.end(), SuffixSlot{});
         suffix_gen_ = 1;
     }
+}
+
+void Dspark::suffix_reset() noexcept {
+    suffix_hist_.clear();
+    suffix_origin_pos_ = 0;
+    bump_suffix_gen();
 }
 
 void Dspark::suffix_index_at(int idx) noexcept {
@@ -1331,13 +1336,7 @@ void Dspark::suffix_index_at(int idx) noexcept {
 }
 
 void Dspark::suffix_rebuild_index() noexcept {
-    ++suffix_gen_;
-    if (suffix_gen_ == 0) {
-        std::fill(suffix_tab4_.begin(), suffix_tab4_.end(), SuffixSlot{});
-        std::fill(suffix_tab3_.begin(), suffix_tab3_.end(), SuffixSlot{});
-        std::fill(suffix_tab2_.begin(), suffix_tab2_.end(), SuffixSlot{});
-        suffix_gen_ = 1;
-    }
+    bump_suffix_gen();
     const int n = static_cast<int>(suffix_hist_.size());
     for (int i = 1; i < n; ++i) suffix_index_at(i);
 }
@@ -1458,10 +1457,8 @@ void Dspark::sync_and_merge_suffix(int start_pos, std::span<const int32_t> token
     }
     const bool merge_now = do_merge && (last_temperature_ <= 0.0f);
     const kd::SuffixCandidate cand = merge_now ? suffix_lookup() : kd::SuffixCandidate{};
-    const float mc =
-        std::fabs(min_confidence_ - k_default_min_confidence) > 1e-6f ? min_confidence_ : -1.0f;
-    kd::hybrid_merge(gpu_suffix_, small, suffix_gen_, cand, merge_now, params_, tokens_, conf_, mc,
-                     stream, enable_pdl_);
+    kd::hybrid_merge(gpu_suffix_, small, suffix_gen_, cand, merge_now, params_, tokens_, conf_,
+                     effective_min_confidence(), stream, enable_pdl_);
 }
 
 }  // namespace seppia::draft

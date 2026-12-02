@@ -193,7 +193,7 @@ __device__ __forceinline__ float native_row_scale(const float* scales, std::size
 
 template <weights::DenseFormat Fmt>
 __device__ __forceinline__ void mma_step_ab(float (&c)[4], const uint4& av, const uint4& bv,
-                                            const uint4& x0, const uint4& x1, uint32_t dep) {
+                                            const uint4& x0, const uint4& x1) {
     if constexpr (Fmt == weights::DenseFormat::int8) {
         const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
         const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
@@ -202,7 +202,7 @@ __device__ __forceinline__ void mma_step_ab(float (&c)[4], const uint4& av, cons
         for (int s = 0; s < 4; ++s) {
             const uint32_t af[4] = {i8_sm_lo_to_bf16x2(aw[s]), i8_sm_lo_to_bf16x2(bw[s]),
                                     i8_sm_hi_to_bf16x2(aw[s]), i8_sm_hi_to_bf16x2(bw[s])};
-            mma_m16n8k16_bf16(c, af, xw[2 * s] ^ dep, xw[2 * s + 1]);
+            mma_m16n8k16_bf16(c, af, xw[2 * s], xw[2 * s + 1]);
         }
     } else if constexpr (Fmt == weights::DenseFormat::fp8) {
         const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
@@ -214,20 +214,20 @@ __device__ __forceinline__ void mma_step_ab(float (&c)[4], const uint4& av, cons
                 e4m3_lo_to_bf16x2(aw[s]), e4m3_lo_to_bf16x2(bw[s]),
                 e4m3_hi_to_bf16x2(aw[s]), e4m3_hi_to_bf16x2(bw[s]),
             };
-            mma_m16n8k16_bf16(c, af, xw[2 * s] ^ dep, xw[2 * s + 1]);
+            mma_m16n8k16_bf16(c, af, xw[2 * s], xw[2 * s + 1]);
         }
     } else {
         (void)x1;
         const uint32_t af0[4] = {av.x, bv.x, av.y, bv.y};
         const uint32_t af1[4] = {av.z, bv.z, av.w, bv.w};
-        mma_m16n8k16_bf16(c, af0, x0.x ^ dep, x0.y);
-        mma_m16n8k16_bf16(c, af1, x0.z ^ dep, x0.w);
+        mma_m16n8k16_bf16(c, af0, x0.x, x0.y);
+        mma_m16n8k16_bf16(c, af1, x0.z, x0.w);
     }
 }
 
 template <weights::DenseFormat Fmt>
 __device__ __forceinline__ void mma_step_a_only(float (&c)[4], const uint4& av,
-                                                const uint4& x0, const uint4& x1, uint32_t dep) {
+                                                const uint4& x0, const uint4& x1) {
     if constexpr (Fmt == weights::DenseFormat::int8) {
         const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
         const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
@@ -235,7 +235,7 @@ __device__ __forceinline__ void mma_step_a_only(float (&c)[4], const uint4& av,
         for (int s = 0; s < 4; ++s) {
             const uint32_t af[4] = {i8_sm_lo_to_bf16x2(aw[s]), 0u,
                                     i8_sm_hi_to_bf16x2(aw[s]), 0u};
-            mma_m16n8k16_bf16(c, af, xw[2 * s] ^ dep, xw[2 * s + 1]);
+            mma_m16n8k16_bf16(c, af, xw[2 * s], xw[2 * s + 1]);
         }
     } else if constexpr (Fmt == weights::DenseFormat::fp8) {
         const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
@@ -244,14 +244,14 @@ __device__ __forceinline__ void mma_step_a_only(float (&c)[4], const uint4& av,
         for (int s = 0; s < 4; ++s) {
             const uint32_t af[4] = {e4m3_lo_to_bf16x2(aw[s]), 0u,
                                     e4m3_hi_to_bf16x2(aw[s]), 0u};
-            mma_m16n8k16_bf16(c, af, xw[2 * s] ^ dep, xw[2 * s + 1]);
+            mma_m16n8k16_bf16(c, af, xw[2 * s], xw[2 * s + 1]);
         }
     } else {
         (void)x1;
         const uint32_t af0[4] = {av.x, 0u, av.y, 0u};
         const uint32_t af1[4] = {av.z, 0u, av.w, 0u};
-        mma_m16n8k16_bf16(c, af0, x0.x ^ dep, x0.y);
-        mma_m16n8k16_bf16(c, af1, x0.z ^ dep, x0.w);
+        mma_m16n8k16_bf16(c, af0, x0.x, x0.y);
+        mma_m16n8k16_bf16(c, af1, x0.z, x0.w);
     }
 }
 
@@ -293,7 +293,7 @@ __device__ __forceinline__ void mma_k_loop(float (&c)[4], const uint8_t* wa, con
             const uint4 x1 = (Fmt != weights::DenseFormat::bf16 && lx)
                                  ? load_x_u4(xp + xoff + 8)
                                  : make_uint4(0u, 0u, 0u, 0u);
-            mma_step_ab<Fmt>(c, a_vec[u], b_vec[u], x0, x1, 0u);
+            mma_step_ab<Fmt>(c, a_vec[u], b_vec[u], x0, x1);
         }
     }
 }
@@ -301,7 +301,7 @@ __device__ __forceinline__ void mma_k_loop(float (&c)[4], const uint8_t* wa, con
 template <weights::DenseFormat Fmt, int Epc>
 __device__ __forceinline__ void unpack_vec_weights(uint4 wv, float (&wf)[Epc]) {
     if constexpr (Fmt == weights::DenseFormat::fp8) {
-        unpack_e4m3_x16_fast(wv, wf);
+        unpack_e4m3x16(wv, wf);
     } else if constexpr (Fmt == weights::DenseFormat::int8) {
         unpack_i8_sm_x16(wv, wf);
     } else {
@@ -743,7 +743,7 @@ gemv_wo_mma6_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sca
             const uint4 x1 = (Fmt != weights::DenseFormat::bf16 && lx)
                                  ? load_x_u4(xp + xoff + 8)
                                  : make_uint4(0u, 0u, 0u, 0u);
-            mma_step_a_only<Fmt>(c, a_vec[u], x0, x1, 0u);
+            mma_step_a_only<Fmt>(c, a_vec[u], x0, x1);
         }
     }
 
@@ -937,7 +937,7 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
                 if (w.format != weights::DenseFormat::bf16 &&
                     !prefer_int8_m1_tc(facts, paths, AllowInt8TcHint) &&
                     (MM == 2 || large_single)) {
-                    constexpr int k_b = Block > 0 ? Block : 256;
+                    constexpr int k_b = 256;
                     const dim3 grid(static_cast<unsigned>((rows * 16 + k_b - 1) / k_b));
                     if (w.format == weights::DenseFormat::int8) {
                         launch_dense(gemv_vec_kernel<weights::DenseFormat::int8, K, MM, 16, k_b, E, Gather, k_evict>,

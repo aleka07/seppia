@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(1024, 1)
 route_kernel(const int32_t* __restrict__ idx, int tokens, int tr, RouteWork w) {
     __shared__ int sh_counts[k_experts];
     __shared__ int offs[k_experts];
-    __shared__ int tile0[k_experts + 1];
+    __shared__ int tile0[k_experts];
     __shared__ int cursor[k_experts];
     __shared__ int warp_c[4];
     __shared__ int warp_t[4];
@@ -160,13 +160,8 @@ route_kernel(const int32_t* __restrict__ idx, int tokens, int tr, RouteWork w) {
         const int o = offs[tid] + wc;
         const int t0 = tile0[tid] + wt;
         offs[tid] = o;
-        tile0[tid] = t0;
         const int c = sh_counts[tid];
-        if (tid == k_experts - 1) {
-            const int tot = t0 + (c + tr - 1) / tr;
-            tile0[k_experts] = tot;
-            *w.tiles_n = tot;
-        }
+        if (tid == k_experts - 1) *w.tiles_n = t0 + (c + tr - 1) / tr;
         for (int i = 0; i * tr < c; ++i) {
             w.tiles[t0 + i] = TileDesc{tid, o + i * tr, min(tr, c - i * tr), 0};
         }

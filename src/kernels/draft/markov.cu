@@ -761,6 +761,20 @@ __device__ __forceinline__ void gpu_slot_insert_atomic(GpuSuffixSlot& slot, int3
     }
 }
 
+__device__ __forceinline__ void resolve_suffix_range(const int32_t* meta, int32_t start_pos,
+                                                     bool reset_meta, int32_t& end_pos,
+                                                     int32_t& origin) {
+    end_pos = reset_meta ? start_pos : meta[0];
+    origin = reset_meta ? start_pos : meta[1];
+    if (end_pos <= origin || start_pos < origin || start_pos > end_pos) {
+        origin = start_pos;
+        end_pos = start_pos;
+    } else if (start_pos < end_pos) {
+        end_pos = start_pos;
+    }
+}
+
+template <bool Atomic>
 __device__ __forceinline__ void gpu_index_pos(const GpuSuffixState& st, int32_t pos, int32_t lo,
                                               uint32_t gen) {
     constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
@@ -768,10 +782,14 @@ __device__ __forceinline__ void gpu_index_pos(const GpuSuffixState& st, int32_t 
     const int32_t t0 = st.hist[pos & k_mask];
     const int32_t t1 = st.hist[(pos - 1) & k_mask];
     const int32_t t2 = st.hist[(pos - 2) & k_mask];
-    gpu_slot_insert(st.tab3[gpu_hash3(t2, t1, t0)], pos, gen);
+    auto insert = [&](GpuSuffixSlot& slot) {
+        if constexpr (Atomic) gpu_slot_insert_atomic(slot, pos, gen);
+        else gpu_slot_insert(slot, pos, gen);
+    };
+    insert(st.tab3[gpu_hash3(t2, t1, t0)]);
     if (pos - 3 >= lo) {
         const int32_t t3 = st.hist[(pos - 3) & k_mask];
-        gpu_slot_insert(st.tab4[gpu_hash4(t3, t2, t1, t0)], pos, gen);
+        insert(st.tab4[gpu_hash4(t3, t2, t1, t0)]);
     }
 }
 
@@ -779,20 +797,15 @@ __device__ __forceinline__ void gpu_append_range(const GpuSuffixState& st, const
                                                  int count, int start_pos, uint32_t gen,
                                                  bool reset_meta) {
     constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
-    int32_t end_pos = reset_meta ? start_pos : st.meta[0];
-    int32_t origin = reset_meta ? start_pos : st.meta[1];
-    if (end_pos <= origin || start_pos < origin || start_pos > end_pos) {
-        origin = start_pos;
-        end_pos = start_pos;
-    } else if (start_pos < end_pos) {
-        end_pos = start_pos;
-    }
+    int32_t end_pos = 0;
+    int32_t origin = 0;
+    resolve_suffix_range(st.meta, start_pos, reset_meta, end_pos, origin);
     for (int i = 0; i < count; ++i) {
         const int32_t pos = end_pos;
         st.hist[pos & k_mask] = src[i];
         end_pos = pos + 1;
         const int32_t lo = max(origin, end_pos - k_gpu_suffix_cap);
-        gpu_index_pos(st, pos, lo, gen);
+        gpu_index_pos<false>(st, pos, lo, gen);
     }
     st.meta[0] = end_pos;
     st.meta[1] = origin;
@@ -806,14 +819,9 @@ __global__ void __launch_bounds__(256)
     constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
     const int tid = threadIdx.x;
     if (tid == 0) {
-        int32_t end_pos = reset_meta ? start_pos : st.meta[0];
-        int32_t origin = reset_meta ? start_pos : st.meta[1];
-        if (end_pos <= origin || start_pos < origin || start_pos > end_pos) {
-            origin = start_pos;
-            end_pos = start_pos;
-        } else if (start_pos < end_pos) {
-            end_pos = start_pos;
-        }
+        int32_t end_pos = 0;
+        int32_t origin = 0;
+        resolve_suffix_range(st.meta, start_pos, reset_meta, end_pos, origin);
         sh_base = end_pos;
         sh_origin = origin;
         st.meta[0] = end_pos + count;
@@ -821,25 +829,12 @@ __global__ void __launch_bounds__(256)
     }
     __syncthreads();
     const int32_t base = sh_base;
-    const int32_t origin = sh_origin;
-    const int32_t new_end = base + count;
-    const int32_t lo = max(origin, new_end - k_gpu_suffix_cap);
+    const int32_t lo = max(sh_origin, base + count - k_gpu_suffix_cap);
     for (int i = tid; i < count; i += 256) {
         st.hist[(base + i) & k_mask] = tokens_dev[i];
     }
     __syncthreads();
-    for (int i = tid; i < count; i += 256) {
-        const int32_t pos = base + i;
-        if (pos - 2 < lo) continue;
-        const int32_t t0 = st.hist[pos & k_mask];
-        const int32_t t1 = st.hist[(pos - 1) & k_mask];
-        const int32_t t2 = st.hist[(pos - 2) & k_mask];
-        gpu_slot_insert_atomic(st.tab3[gpu_hash3(t2, t1, t0)], pos, gen);
-        if (pos - 3 >= lo) {
-            const int32_t t3 = st.hist[(pos - 3) & k_mask];
-            gpu_slot_insert_atomic(st.tab4[gpu_hash4(t3, t2, t1, t0)], pos, gen);
-        }
-    }
+    for (int i = tid; i < count; i += 256) gpu_index_pos<true>(st, base + i, lo, gen);
 }
 
 __device__ __forceinline__ int gpu_probe_chain(const GpuSuffixState& st, uint32_t gen,
@@ -911,36 +906,26 @@ __device__ __forceinline__ bool apply_match_at(int k, int ml, int avail, const i
     const int pos_d = k + agree;
     const float p_div = dc[pos_d];
     const bool nn_high = p_div > hi_th;
-    if (eff_ml >= 5 && (binary_conf ? !nn_high : (p_div < 0.88f))) {
-        const int end = min(k_gamma, k + avail);
+    auto overwrite = [&](int end, bool set_conf) {
         for (int i = pos_d; i < end; ++i) {
             dt[i] = s_ptr[i - k];
-            dc[i] = 1.0f;
+            if (set_conf) dc[i] = 1.0f;
         }
-        for (int i = end; i < k_gamma; ++i) dc[i] = 0.0f;
+        if (set_conf) {
+            for (int i = end; i < k_gamma; ++i) dc[i] = 0.0f;
+        }
         changed = true;
         return true;
+    };
+    if (eff_ml >= 5 && (binary_conf ? !nn_high : (p_div < 0.88f))) {
+        return overwrite(min(k_gamma, k + avail), true);
     }
     if (eff_ml == 4 && !nn_high) {
-        const int cap = max(nn_free_end, 3);
-        const int end = min(cap, k + avail);
-        if (end > pos_d) {
-            for (int i = pos_d; i < end; ++i) {
-                dt[i] = s_ptr[i - k];
-                dc[i] = 1.0f;
-            }
-            for (int i = end; i < k_gamma; ++i) dc[i] = 0.0f;
-            changed = true;
-            return true;
-        }
+        const int end = min(max(nn_free_end, 3), k + avail);
+        if (end > pos_d) return overwrite(end, true);
     }
     if (eff_ml == 3 && pos_d < nn_free_end && !binary_conf && p_div < 0.55f) {
-        const int end = min(nn_free_end, k + avail);
-        for (int i = pos_d; i < end; ++i) {
-            dt[i] = s_ptr[i - k];
-        }
-        changed = true;
-        return true;
+        return overwrite(min(nn_free_end, k + avail), false);
     }
     return false;
 }
@@ -960,16 +945,9 @@ __global__ void __launch_bounds__(32)
     pdl_wait();
     if (threadIdx.x != 0) return;
 
-    static_assert(k_block_tokens == 8 && k_gamma == 7);
     if (small.count > 0) {
-        sh_small[0] = small.tokens[0];
-        sh_small[1] = small.tokens[1];
-        sh_small[2] = small.tokens[2];
-        sh_small[3] = small.tokens[3];
-        sh_small[4] = small.tokens[4];
-        sh_small[5] = small.tokens[5];
-        sh_small[6] = small.tokens[6];
-        sh_small[7] = small.tokens[7];
+#pragma unroll
+        for (int i = 0; i < k_block_tokens; ++i) sh_small[i] = small.tokens[i];
         gpu_append_range(st, sh_small, min(small.count, k_block_tokens), small.start_pos, gen,
                          false);
     }
@@ -987,13 +965,8 @@ __global__ void __launch_bounds__(32)
     while (nn_lead < k_gamma && dc[nn_lead] > hi_th) ++nn_lead;
     const int nn_free_end = nn_lead <= 1 ? 1 : (nn_lead <= 3 ? 3 : k_gamma);
 
-    sh_cand[0] = cand.tokens[0];
-    sh_cand[1] = cand.tokens[1];
-    sh_cand[2] = cand.tokens[2];
-    sh_cand[3] = cand.tokens[3];
-    sh_cand[4] = cand.tokens[4];
-    sh_cand[5] = cand.tokens[5];
-    sh_cand[6] = cand.tokens[6];
+#pragma unroll
+    for (int i = 0; i < k_gamma; ++i) sh_cand[i] = cand.tokens[i];
 
     constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
     const int32_t end_pos = st.meta[0];

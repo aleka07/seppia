@@ -41,7 +41,7 @@ struct ExpertMatrix {
     int rows = 0;
     int cols = 0;
     weights::ExpertFormat fmt = weights::ExpertFormat::nvfp4;
-    std::vector<float> decoded;  // [k_e_alloc, rows, cols]
+    std::vector<float> decoded;
     std::optional<DeviceArray<uint8_t>> codes;
     std::optional<DeviceArray<uint8_t>> scales;
     std::optional<DeviceArray<float>> factor;
@@ -120,7 +120,7 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
             }
         }
         m.codes.emplace(raw);
-    } else {  // q8_0
+    } else {
         const std::size_t row_bytes =
             weights::storage_bytes(weights::Storage::q8_0, static_cast<std::size_t>(cols)).value();
         std::vector<uint8_t> raw(static_cast<std::size_t>(k_e_alloc) * rows * row_bytes);

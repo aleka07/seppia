@@ -110,6 +110,8 @@ class Dspark final : public Drafter {
     std::size_t checkpoint_total_bytes() const noexcept;
     void transfer_checkpoint(bool save, bool transfer_global, int token_len, Stream stream);
     Proposal make_proposal() const noexcept;
+    void bump_suffix_gen() noexcept;
+    float effective_min_confidence() const noexcept;
     void suffix_reset() noexcept;
     void suffix_index_at(int idx) noexcept;
     void suffix_rebuild_index() noexcept;
