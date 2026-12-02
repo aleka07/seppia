@@ -124,6 +124,18 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     auto* w = static_cast<const uint8_t*>(expert.w13);
     auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
+    if constexpr (k_fmt == 0 && !k_m1) {
+        if (evict_first) {
+            CUDA_CHECK(pdl_launch(moe_up_compact_w9_kernel<k_split, l2::Evict::first>, grid,
+                                  dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws,
+                                  wf, m, out));
+        } else {
+            CUDA_CHECK(pdl_launch(moe_up_compact_w9_kernel<k_split, l2::Evict::none>, grid,
+                                  dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws,
+                                  wf, m, out));
+        }
+        return;
+    }
     if (evict_first) {
         CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, l2::Evict::first>, grid,
                               dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
@@ -259,7 +271,7 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
 
     auto run_fast = [&](auto fmt_c) {
         constexpr int k_fmt = decltype(fmt_c)::value;
-        const int gy_fast = (m == 1) ? k_topk : std::min(m * k_topk, 16);
+        const int gy_fast = (m == 1) ? k_topk : std::min(m * k_topk, k_fmt == 0 ? 24 : 16);
         const dim3 grid_fast(2 * k_i / k_tile, gy_fast);
         if (split) {
             if (m == 1) launch_up_compact<k_fmt, true, true>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
