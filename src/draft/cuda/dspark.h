@@ -235,6 +235,10 @@ class Dspark final : public Drafter {
     uint32_t suffix_gen_ = 1;
     int suffix_origin_pos_ = 0;
     float last_temperature_ = 0.0f;
+    kernels::draft::SuffixCandidate last_suffix_cand_{};
+    bool has_last_suffix_ = false;
+    float suffix_ema_ = 0.5f;
+    int suffix_streak_ = 0;
     kernels::draft::GpuSuffixState gpu_suffix_{};
     int32_t* suffix_stage_dev_ = nullptr;
 
