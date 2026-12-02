@@ -182,6 +182,33 @@ __device__ __forceinline__ uint4 ld_blk16(const char* p, uint64_t pol) {
     }
 }
 
+template <bool Global, l2::Evict E = l2::Evict::first>
+__device__ __forceinline__ uint32_t ld_blk4(const char* p, uint64_t pol) {
+    if constexpr (Global) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint32_t v;
+        if constexpr (l2::k_hinted<E>) {
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                         : "=r"(v)
+                         : "l"(p), "l"(pol)
+                         : "memory");
+        } else {
+            asm volatile("ld.global.L1::no_allocate.u32 %0, [%1];"
+                         : "=r"(v)
+                         : "l"(p)
+                         : "memory");
+        }
+        return v;
+#else
+        (void)pol;
+        return *reinterpret_cast<const uint32_t*>(p);
+#endif
+    } else {
+        (void)pol;
+        return *reinterpret_cast<const uint32_t*>(p);
+    }
+}
+
 template <int Offset>
 __device__ __forceinline__ void put_u4(uint32_t* w, uint4 v) {
     w[Offset + 0] = v.x;
@@ -193,22 +220,18 @@ __device__ __forceinline__ void put_u4(uint32_t* w, uint4 v) {
 // Decodes 8 int4 nibbles to 4 FP16 pairs holding (n - 8) via 1024.0 mantissa OR; +0.5 offset folds into Qsum/l.
 __device__ __forceinline__ void dq4(uint32_t w, uint32_t (&h)[4]) {
     constexpr uint32_t k_ex = 0x64006400u;
-    const __half2 sub = __halves2half2(__ushort_as_half(0x6408), __ushort_as_half(0x6408));
-    const __half2 mul = __halves2half2(__ushort_as_half(0x2C00), __ushort_as_half(0x2C00));
-    const __half2 add = __halves2half2(__ushort_as_half(0xD480), __ushort_as_half(0xD480));
+    const __half2 sub = h2_of(0x64086408u);
+    const __half2 mul = h2_of(0x2C002C00u);
+    const __half2 add = h2_of(0xD480D480u);
     uint32_t lo = lop3_and_or(w, 0x000F000Fu, k_ex);
     uint32_t hi = lop3_and_or(w, 0x00F000F0u, k_ex);
-    const __half2 r0 = __hsub2(h2_of(lo), sub);
-    const __half2 r1 = __hfma2(h2_of(hi), mul, add);
+    h[0] = u_of(__hsub2(h2_of(lo), sub));
+    h[1] = u_of(__hfma2(h2_of(hi), mul, add));
     w >>= 8;
     lo = lop3_and_or(w, 0x000F000Fu, k_ex);
     hi = lop3_and_or(w, 0x00F000F0u, k_ex);
-    const __half2 r2 = __hsub2(h2_of(lo), sub);
-    const __half2 r3 = __hfma2(h2_of(hi), mul, add);
-    h[0] = u_of(r0);
-    h[1] = u_of(r1);
-    h[2] = u_of(r2);
-    h[3] = u_of(r3);
+    h[2] = u_of(__hsub2(h2_of(lo), sub));
+    h[3] = u_of(__hfma2(h2_of(hi), mul, add));
 }
 
 // Places E2M1 sign/magnitude directly into FP16 bits [15, 11:9] (= exact value * 2^-14).
@@ -348,7 +371,7 @@ struct K4Regs {
     __device__ __forceinline__ void load_k(const char* kb, int lane, uint64_t pol) {
         put_u4<0>(k, ld_blk16<Global, E>(kb + 32 * lane, pol));
         put_u4<4>(k, ld_blk16<Global, E>(kb + 32 * lane + 16, pol));
-        ks = *reinterpret_cast<const uint32_t*>(kb + k_lb_blk * k_d / 2 + 4 * (lane >> 2));
+        ks = ld_blk4<Global, E>(kb + k_lb_blk * k_d / 2 + 4 * (lane >> 2), pol);
     }
 
     __device__ __forceinline__ void k_frags(int kk, uint32_t (&a0)[4], uint32_t (&a1)[4]) const {
@@ -372,7 +395,7 @@ struct K8Regs {
         put_u4<4>(k, ld_blk16<Global, E>(kb + 64 * lane + 16, pol));
         put_u4<8>(k, ld_blk16<Global, E>(kb + 64 * lane + 32, pol));
         put_u4<12>(k, ld_blk16<Global, E>(kb + 64 * lane + 48, pol));
-        ks = *reinterpret_cast<const uint32_t*>(kb + kvf::i8::k_scale_off(lane >> 2));
+        ks = ld_blk4<Global, E>(kb + kvf::i8::k_scale_off(lane >> 2), pol);
     }
 
     __device__ __forceinline__ void k_frags(int kk, uint32_t (&a0)[4], uint32_t (&a1)[4]) const {
@@ -961,7 +984,7 @@ struct LbSoft {
 template <class Codec, int Ntn, class QFragFn, class FixFn>
 __device__ __forceinline__ void attend_lb_block(const typename Codec::BlockRegs& r,
                                                 QFragFn&& qfrag, FixFn&& fix, LbSoft<Ntn>& st,
-                                                __half* pw, int pws, int lane) {
+                                                int lane) {
     const int gid = lane >> 2;
     const int t4 = lane & 3;
     float s[Ntn][4];
@@ -1013,25 +1036,26 @@ __device__ __forceinline__ void attend_lb_block(const typename Codec::BlockRegs&
 #pragma unroll
                 for (int v = 0; v < 4; ++v) st.acc[dt][nn][v] *= fac[nn][v & 1];
     }
-#pragma unroll
-    for (int nn = 0; nn < Ntn; ++nn) {
-#pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const int key = gid + (v >> 1) * 8;
-            const int row = 8 * nn + 2 * t4 + (v & 1);
-            const __half h = __float2half_rn(exp2f(s[nn][v] - st.m[nn][v & 1]));
-            st.l[nn][v & 1] += __half2float(h);
-            pw[row * pws + key] = h;
-        }
-    }
-    __syncwarp();
+    // Warp-register transpose of 16x8 FP16 P-tile from MMA D-fragment (key=gid+8*h, row=2*t4+r) to B-fragment (row=gid, key=2*t4+8*h+{0,1}).
+    const int src0 = (t4 << 3) | (gid >> 1);
+    const int src1 = src0 + 4;
+    const uint32_t sel = (gid & 1) ? 0x7632u : 0x5410u;
     uint32_t pb[Ntn][2];
 #pragma unroll
     for (int nn = 0; nn < Ntn; ++nn) {
-        pb[nn][0] = *reinterpret_cast<const uint32_t*>(pw + (8 * nn + gid) * pws + 2 * t4);
-        pb[nn][1] = *reinterpret_cast<const uint32_t*>(pw + (8 * nn + gid) * pws + 2 * t4 + 8);
+        const __half h0 = __float2half_rn(exp2f(s[nn][0] - st.m[nn][0]));
+        const __half h1 = __float2half_rn(exp2f(s[nn][1] - st.m[nn][1]));
+        const __half h2 = __float2half_rn(exp2f(s[nn][2] - st.m[nn][0]));
+        const __half h3 = __float2half_rn(exp2f(s[nn][3] - st.m[nn][1]));
+        st.l[nn][0] += __half2float(h0) + __half2float(h2);
+        st.l[nn][1] += __half2float(h1) + __half2float(h3);
+        const uint32_t p01 = u_of(__halves2half2(h0, h1));
+        const uint32_t p23 = u_of(__halves2half2(h2, h3));
+        pb[nn][0] = __byte_perm(__shfl_sync(0xFFFFFFFFu, p01, src0),
+                                __shfl_sync(0xFFFFFFFFu, p01, src1), sel);
+        pb[nn][1] = __byte_perm(__shfl_sync(0xFFFFFFFFu, p23, src0),
+                                __shfl_sync(0xFFFFFFFFu, p23, src1), sel);
     }
-    __syncwarp();
 #pragma unroll
     for (int dt = 0; dt < 8; ++dt) {
         uint32_t a[4];
