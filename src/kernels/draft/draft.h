@@ -97,6 +97,32 @@ struct Int4Matrix {
     int cols = 0;
 };
 
+inline constexpr int k_gpu_suffix_cap = 65536;
+inline constexpr int k_gpu_suffix_buckets = 32768;
+
+struct SuffixCandidate {
+    int32_t tokens[k_gamma] = {};
+    int32_t count = 0;
+    int32_t match_len = 0;
+};
+
+struct GpuSuffixSlot {
+    unsigned long long entry[2] = {0ull, 0ull};
+};
+
+struct GpuSuffixState {
+    int32_t* hist = nullptr;
+    GpuSuffixSlot* tab4 = nullptr;
+    GpuSuffixSlot* tab3 = nullptr;
+    int32_t* meta = nullptr;
+};
+
+struct SmallTokens {
+    int32_t tokens[k_block_tokens] = {};
+    int32_t count = 0;
+    int32_t start_pos = 0;
+};
+
 static_assert(std::is_trivially_copyable_v<WorkspaceBytes>);
 static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<Params>);
@@ -104,6 +130,10 @@ static_assert(std::is_trivially_copyable_v<RoundInputs>);
 static_assert(std::is_trivially_copyable_v<CtxLayers>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
 static_assert(std::is_trivially_copyable_v<Int4Matrix>);
+static_assert(std::is_trivially_copyable_v<SuffixCandidate>);
+static_assert(std::is_trivially_copyable_v<GpuSuffixSlot>);
+static_assert(std::is_trivially_copyable_v<GpuSuffixState>);
+static_assert(std::is_trivially_copyable_v<SmallTokens>);
 
 constexpr int attention_tiles_per_chunk(int num_keys) noexcept {
     if (num_keys <= 0) return k_attn_min_tiles;
@@ -227,6 +257,9 @@ void clear_tok_rows(const int32_t* ids, int count, int32_t* tok_to_row, Stream s
 void quantize_int4_g64(const uint16_t* src_bf16, int rows, int cols, void* nibbles,
                        uint16_t* scales_f16, Stream stream);
 
+void quantize_int4_g64_at(const uint16_t* src_bf16, int dst_row, int count, int cols,
+                          const Int4Matrix& dst, Stream stream);
+
 void dequant_int4_g64_rows(const Int4Matrix& w, int row0, int count, uint16_t* dst_bf16,
                            Stream stream);
 
@@ -235,6 +268,9 @@ void gemv_int4_g64(const uint16_t* x_bf16, const Int4Matrix& w, float* out_f32, 
 
 void gemv_int4_g64_silu(const uint16_t* x_bf16, const Int4Matrix& gate_up, uint16_t* act_bf16,
                         Stream stream, bool enable_pdl = false);
+
+void gemv_int4_g64_m7(const uint16_t* x_bf16, const Int4Matrix& w, const int32_t* active_rows_dev,
+                      int out_stride_cols, float* out_f32, Stream stream, bool enable_pdl = false);
 
 void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_cache, int num_keys,
                      const int32_t* ctx_pos, bool is_fp8, const Params* p, float* attn_scratch,
@@ -274,6 +310,13 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    float* confidences, float* qstats, Params* p, uint32_t* barrier_ws,
                    int grid_ctas, Stream stream, bool enable_pdl = false,
                    float min_confidence = -1.0f);
+
+void suffix_update_bulk(const GpuSuffixState& st, const int32_t* tokens_dev, int count,
+                        int start_pos, uint32_t gen, bool reset_meta, Stream stream);
+
+void hybrid_merge(const GpuSuffixState& st, const SmallTokens& small, uint32_t gen,
+                  const SuffixCandidate& cand, bool do_merge, const Params* p, int32_t* tokens,
+                  float* confidences, float min_confidence, Stream stream, bool enable_pdl = false);
 
 void fold_head(const void* unembed, const float* unembed_scales, int rows,
                const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,
