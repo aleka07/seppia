@@ -151,7 +151,6 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         }
 
         if (msgs) {
-            dense::mix_pair(ap, msg_mix, paths_, stream);
             dense::Gates g{};
             g.h = b.mixf;
             g.h_shared = !layer.full;
@@ -164,7 +163,7 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
             g.norm_w = layer.attn_norm3;
             g.out_bf16 = b.xin;
             g.workspace = ds.dense;
-            dense::gates(g, facts_, paths_, stream);
+            dense::mix_pair_gates(ap, msg_mix, g, facts_, paths_, stream);
         } else {
             dense::mix(ap, paths_, stream);
         }
@@ -232,7 +231,14 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
             mp.copies[1] = dense::MixRowCopy{proj_out + k_seg_begin[k_seg_v], r_rows,
                                              b.hist_v + vu * m * k_kv_dim, k_kv_dim, k_kv_dim};
         }
-        dense::mix(mp, paths_, stream);
+        dense::Router rt{};
+        rt.x_bf16 = b.xm;
+        rt.m = m;
+        rt.w_bf16 = layer.router_bf16;
+        rt.bias = layer.router_bias;
+        rt.idx = b.idx;
+        rt.wts = b.wts;
+        rt.workspace = ds.dense;
 
         if (msgs) {
             dense::Gates g{};
@@ -247,18 +253,10 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
             g.norm_w = layer.mlp_norm1;
             g.out_bf16 = b.xm;
             g.workspace = ds.dense;
-            dense::gates(g, facts_, paths_, stream);
+            dense::mix_gate_router(mp, g, rt, facts_, paths_, stream);
+        } else {
+            dense::mix_router(mp, rt, facts_, paths_, stream);
         }
-
-        dense::Router rt{};
-        rt.x_bf16 = b.xm;
-        rt.m = m;
-        rt.w_bf16 = layer.router_bf16;
-        rt.bias = layer.router_bias;
-        rt.idx = b.idx;
-        rt.wts = b.wts;
-        rt.workspace = ds.dense;
-        dense::router(rt, facts_, paths_, stream);
 
         moe::up(b.xm, m, b.idx, layer.experts, b.act, facts_, paths_, stream);
         moe::down(b.act, m, b.idx, b.wts, layer.experts, layer.mlp_conv, state_.conv_mlp_at(v),
