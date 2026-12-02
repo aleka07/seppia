@@ -263,7 +263,11 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
 
         float rinv[Ns];
 #pragma unroll
-        for (int i = 0; i < Ns; ++i) rinv[i] = rsqrtf(v[i] / k_h + k_eps);
+        for (int i = 0; i < Ns; ++i) {
+            rinv[i] = rsqrtf(v[i] / k_h + k_eps);
+#pragma unroll
+            for (int u = 0; u < k_mix_v; ++u) s[i][u] = scale4(s[i][u], rinv[i]);
+        }
         constexpr float k_inv_sqrt_h = 1.0f / 48.0f;
         float4 mixed[Q][k_mix_v];
 #pragma unroll
@@ -281,17 +285,14 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
                 lg[i] = expf(lg[i] - mx);
                 den += lg[i];
             }
-            const float inv_den = 1.0f / den;
-#pragma unroll
-            for (int i = 0; i < Ns; ++i) lg[i] *= inv_den * rinv[i];
 #pragma unroll
             for (int u = 0; u < k_mix_v; ++u) {
                 float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
                 for (int i = 0; i < Ns; ++i) {
-                    const float pr = lg[i];
-                    o = make_float4(fmaf(pr, s[i][u].x, o.x), fmaf(pr, s[i][u].y, o.y),
-                                    fmaf(pr, s[i][u].z, o.z), fmaf(pr, s[i][u].w, o.w));
+                    const float pr = lg[i] / den;
+                    o = make_float4(o.x + pr * s[i][u].x, o.y + pr * s[i][u].y,
+                                    o.z + pr * s[i][u].z, o.w + pr * s[i][u].w);
                 }
                 mixed[j][u] = o;
             }
