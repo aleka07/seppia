@@ -56,11 +56,43 @@ struct Decode {
     const int64_t* pos = nullptr;
     int window = 0;
     bool log_scaling = false;
+    const uint8_t* tree_mask = nullptr;
+    const int8_t* pos_delta = nullptr;
     Workspace workspace{};
     void* out = nullptr;
 };
 
 void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+struct CompactKv {
+    kv::Format format = kv::Format::bf16;
+    int window = 0;
+    int64_t pos0 = 0;
+    const int64_t* pos = nullptr;
+    int m = 0;
+    int path_len = 0;
+    uint8_t path[k_max_decode_m]{};
+    int num_rings = 1;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    int64_t* kpos = nullptr;
+    const void* backup_k = nullptr;
+    const void* backup_v = nullptr;
+    const int64_t* backup_pos = nullptr;
+};
+
+void compact_kv(const CompactKv& args, Stream stream);
+
+struct CompactConv {
+    float* conv[4]{};
+    const float* backup[4]{};
+    const float* hist[4]{};
+    int m = 0;
+    int path_len = 0;
+    uint8_t path[k_max_decode_m]{};
+};
+
+void compact_conv(const CompactConv& args, Stream stream);
 
 struct PackKv {
     kv::Format format = kv::Format::int8;

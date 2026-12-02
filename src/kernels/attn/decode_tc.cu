@@ -35,6 +35,8 @@ struct TcParams {
     uint32_t zero_opaque;
     int cs;
     int use_cluster;
+    const uint8_t* tree_mask;
+    const int8_t* pos_delta;
 };
 
 template <int M, bool F8>
@@ -96,7 +98,71 @@ constexpr int tc_min_blocks(bool full) {
 #endif
 }
 
-template <int M, bool Full, bool F8, int Scs, l2::Evict Evict>
+// Explicit __fadd_rn / __fmul_rn prevents FMA contraction; reads st/x directly from SMEM to avoid local array spills.
+template <int M, bool Full>
+__device__ __forceinline__ void owner_conv_tree(const float* st, const float* x, const float* w,
+                                                const float* dyn, float* nkf, int tid,
+                                                uint64_t tmask_pack) {
+    for (int idx = tid; idx < 2 * k_d; idx += k_nt) {
+        const int kv = idx / k_d;
+        const int ch = idx % k_d;
+        auto load_e = [&](int s) -> float {
+            return (s < 3) ? st[(s * 2 + kv) * k_d + ch]
+                           : x[((s - 3) * 2 + kv) * k_d + ch];
+        };
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            uint32_t anc =
+                static_cast<uint32_t>((tmask_pack >> (m * 8)) & 0xFFu) & ((1u << m) - 1u);
+            const int i0 = 3 + m;
+            int i1 = 2;
+            int i2 = 1;
+            int i3 = 0;
+            if (anc != 0u) {
+                const int p1 = 31 - __clz(anc);
+                i1 = 3 + p1;
+                anc ^= (1u << p1);
+                if (anc != 0u) {
+                    const int p2 = 31 - __clz(anc);
+                    i2 = 3 + p2;
+                    anc ^= (1u << p2);
+                    if (anc != 0u) {
+                        i3 = 3 + (31 - __clz(anc));
+                    } else {
+                        i3 = 2;
+                    }
+                } else {
+                    i2 = 2;
+                    i3 = 1;
+                }
+            }
+            const float v0 = load_e(i0);
+            const float v1 = load_e(i1);
+            const float v2 = load_e(i2);
+            const float v3 = load_e(i3);
+            float y;
+            if constexpr (Full) {
+                const float* wk = w + kv * 4 * k_d + ch;
+                const float* dk = dyn + (m * 2 + kv) * 4;
+                float o = __fmul_rn(__fadd_rn(wk[0 * k_d], dk[0]), v0);
+                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[1 * k_d], dk[1]), v1));
+                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[2 * k_d], dk[2]), v2));
+                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[3 * k_d], dk[3]), v3));
+                y = __fmul_rn(__fadd_rn(o, v0), k_inv_3);
+            } else {
+                const float* wc = w + (kv * k_d + ch) * 4;
+                float o = __fmul_rn(wc[0], v3);
+                o = __fadd_rn(o, __fmul_rn(wc[1], v2));
+                o = __fadd_rn(o, __fmul_rn(wc[2], v1));
+                o = __fadd_rn(o, __fmul_rn(wc[3], v0));
+                y = __fmul_rn(__fadd_rn(o, v0), k_inv_sqrt5);
+            }
+            nkf[(kv * M + m) * k_d + ch] = round_bf16(y);
+        }
+    }
+}
+
+template <int M, bool Full, bool F8, int Scs, l2::Evict Evict, bool Tree>
 __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(const TcParams p) {
     static_assert(M >= 2 && M <= k_max_decode_m);
     static_assert(Full || !F8);
@@ -292,7 +358,29 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         if (tile_rank * k_kt < l_old) issue_bf16(0, tile_rank * k_kt);
     }
 
-    auto tau_of = [&](int t) { return log_scale_tau(p0 + t, p.log_scaling != 0); };
+    uint64_t tmask_pack = 0xFF7F3F1F0F070301ULL;
+    uint64_t pdelta_pack = 0x0706050403020100ULL;
+    if constexpr (Tree) {
+        tmask_pack = 0ULL;
+        pdelta_pack = 0ULL;
+#pragma unroll
+        for (int i = 0; i < M; ++i) {
+            tmask_pack |= static_cast<uint64_t>(__ldg(p.tree_mask + i)) << (8 * i);
+            pdelta_pack |=
+                static_cast<uint64_t>(static_cast<uint8_t>(__ldg(p.pos_delta + i))) << (8 * i);
+        }
+    }
+    auto tree_mask_of = [&](int idx) -> uint32_t {
+        return static_cast<uint32_t>((tmask_pack >> (idx * 8)) & 0xFFu);
+    };
+    auto pos_delta_of = [&](int idx) -> int {
+        if constexpr (Tree) {
+            return static_cast<int>(static_cast<int8_t>((pdelta_pack >> (idx * 8)) & 0xFFu));
+        } else {
+            return idx;
+        }
+    };
+    auto tau_of = [&](int t) { return log_scale_tau(p0 + pos_delta_of(t), p.log_scaling != 0); };
 #pragma unroll
     for (int k = 0; k < (k_rows + 7) / 8; ++k) {
         const int rq = warp + 8 * k;
@@ -321,8 +409,13 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     for (int i = tid; i < (k_nrp - k_rows) * k_d / 2; i += k_nt) sm[L::k_qb + k_rows * k_d / 2 + i] = 0.0f;
     for (int i = tid; i < (k_nrp - k_rows) * k_rel_dim; i += k_nt) sm[L::k_reld + k_rows * k_rel_dim + i] = 0.0f;
     if (owner) {
-        owner_conv<M, Full>(sm + L::k_st, sm + L::k_x, sm + L::k_w, sm + L::k_dyn, sm + L::k_nkf,
-                            sm + L::k_nst, tid);
+        if constexpr (Tree) {
+            owner_conv_tree<M, Full>(sm + L::k_st, sm + L::k_x, sm + L::k_w, sm + L::k_dyn,
+                                     sm + L::k_nkf, tid, tmask_pack);
+        } else {
+            owner_conv<M, Full>(sm + L::k_st, sm + L::k_x, sm + L::k_w, sm + L::k_dyn,
+                                sm + L::k_nkf, sm + L::k_nst, tid);
+        }
     }
     __syncthreads();
 
@@ -470,17 +563,34 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 const int row = r0 + (v & 1);
                 const int t = row / k_gqa;
                 const int j = base + key;
-                const int kp = is_new ? (key < M ? p0 + key : -1)
-                                      : (j < l_old ? (Full ? j : kps[st * k_kt + key]) : -1);
-                const int d = p0 + t - kp;
-                const bool ok = row < k_rows && kp >= 0 && d >= 0 &&
-                                (is_new || (kp < p0 && (Full || d < k_window)));
+                int d;
+                bool ok;
+                if constexpr (Tree) {
+                    const int dt = pos_delta_of(t);
+                    if (is_new) {
+                        const bool valid_key = (key < M);
+                        d = valid_key ? (dt - pos_delta_of(key)) : -1;
+                        ok = row < k_rows && valid_key &&
+                             (((tree_mask_of(t) >> key) & 1u) != 0u) && d >= 0;
+                    } else {
+                        const int kp = j < l_old ? (Full ? j : kps[st * k_kt + key]) : -1;
+                        d = p0 + dt - kp;
+                        ok = row < k_rows && kp >= 0 && d >= 0 && kp < p0 &&
+                             (Full || d < k_window);
+                    }
+                } else {
+                    const int kp = is_new ? (key < M ? p0 + key : -1)
+                                          : (j < l_old ? (Full ? j : kps[st * k_kt + key]) : -1);
+                    d = p0 + t - kp;
+                    ok = row < k_rows && kp >= 0 && d >= 0 &&
+                         (is_new || (kp < p0 && (Full || d < k_window)));
+                }
                 float s = a4[jt][v] * k_q_scale;
                 if (ok && d < k_rel_extent) {
                     const float* rl = sm + L::k_reld + row * k_rel_dim;
                     const int e = d - dbase;
                     float b = 0.0f;
-                    if (is_new) {
+                    if (is_new && (!Tree || d < 8)) {
 #pragma unroll
                         for (int k = 0; k < k_rel_dim; ++k) b = fmaf(rl[k], sm[L::k_relp0 + k * 8 + d], b);
                     } else if (staged && e >= 0 && e < k_ne) {
@@ -658,11 +768,13 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 }
             }
         }
-        for (int idx = tid; idx < 3 * 2 * k_d; idx += k_nt) {
-            const int i = idx / (2 * k_d);
-            const int kv = (idx / k_d) % 2;
-            const int ch = idx % k_d;
-            (kv ? p.conv_v : p.conv_k)[i * k_conv_c + g * k_d + ch] = sm[L::k_nst + idx];
+        if constexpr (!Tree) {
+            for (int idx = tid; idx < 3 * 2 * k_d; idx += k_nt) {
+                const int i = idx / (2 * k_d);
+                const int kv = (idx / k_d) % 2;
+                const int ch = idx % k_d;
+                (kv ? p.conv_v : p.conv_k)[i * k_conv_c + g * k_d + ch] = sm[L::k_nst + idx];
+            }
         }
     };
 
@@ -892,10 +1004,10 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     }
 }
 
-template <int M, bool Full, bool F8, int Scs, l2::Evict Evict>
+template <int M, bool Full, bool F8, int Scs, l2::Evict Evict, bool Tree>
 void launch_tc_impl(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool use_pdl,
                     cudaStream_t stream) {
-    auto fn = decode_tc_kernel<M, Full, F8, Scs, Evict>;
+    auto fn = decode_tc_kernel<M, Full, F8, Scs, Evict, Tree>;
     constexpr std::size_t k_smem = TcSmem<M, F8>::k_bytes;
     static const int per_sm_cached = [&] {
         CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -922,40 +1034,97 @@ void launch_tc_impl(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, p));
 }
 
-template <int M, bool Full, bool F8, l2::Evict Evict>
+template <int M, bool Full, bool F8, l2::Evict Evict, bool Tree>
 void launch_tc_split(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool use_pdl,
                      cudaStream_t stream) {
     if constexpr (Full) {
-        launch_tc_impl<M, true, F8, k_cs, Evict>(p, facts, use_cluster, use_pdl, stream);
+        launch_tc_impl<M, true, F8, k_cs, Evict, Tree>(p, facts, use_cluster, use_pdl, stream);
     } else {
         if (use_cluster || facts.sms >= k_hkv * k_cs) {
-            launch_tc_impl<M, false, false, k_cs, Evict>(p, facts, use_cluster, use_pdl, stream);
+            launch_tc_impl<M, false, false, k_cs, Evict, Tree>(p, facts, use_cluster, use_pdl, stream);
         } else {
-            launch_tc_impl<M, false, false, k_cs / 2, Evict>(p, facts, use_cluster, use_pdl, stream);
+            launch_tc_impl<M, false, false, k_cs / 2, Evict, Tree>(p, facts, use_cluster, use_pdl, stream);
         }
     }
 }
 
-template <bool Full, bool F8, l2::Evict Evict>
+template <bool Full, bool F8, l2::Evict Evict, bool Tree>
 void launch_tc_m(int m, TcParams& p, const gpu::Facts& facts, bool use_cluster, bool use_pdl,
                  cudaStream_t stream) {
     switch (m) {
-        case 2: launch_tc_split<2, Full, F8, Evict>(p, facts, use_cluster, use_pdl, stream); break;
-        case 3: launch_tc_split<3, Full, F8, Evict>(p, facts, use_cluster, use_pdl, stream); break;
-        case 4: launch_tc_split<4, Full, F8, Evict>(p, facts, use_cluster, use_pdl, stream); break;
-        case 5: launch_tc_split<5, Full, F8, Evict>(p, facts, use_cluster, use_pdl, stream); break;
-        case 6: launch_tc_split<6, Full, F8, Evict>(p, facts, use_cluster, use_pdl, stream); break;
-        case 7: launch_tc_split<7, Full, F8, Evict>(p, facts, use_cluster, use_pdl, stream); break;
-        case 8: launch_tc_split<8, Full, F8, Evict>(p, facts, use_cluster, use_pdl, stream); break;
+        case 2: launch_tc_split<2, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
+        case 3: launch_tc_split<3, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
+        case 4: launch_tc_split<4, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
+        case 5: launch_tc_split<5, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
+        case 6: launch_tc_split<6, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
+        case 7: launch_tc_split<7, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
+        case 8: launch_tc_split<8, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
         default: SEPPIA_CHECK(false, "attn::decode_tc: m must be in 2..8");
     }
+}
+
+struct ConvPtrs4 {
+    float* p[4];
+};
+
+struct ConstConvPtrs4 {
+    const float* p[4];
+};
+
+template <class Ptr>
+__device__ __forceinline__ Ptr pick4(Ptr const (&p)[4], int t) {
+    return t == 0 ? p[0] : (t == 1 ? p[1] : (t == 2 ? p[2] : p[3]));
+}
+
+constexpr int k_conv_row_f4 = (2 * k_conv_c + 2 * arch::k_hidden) / 4;
+constexpr int k_conv_total_f4 = arch::k_visits * k_conv_row_f4;
+
+__global__ void __launch_bounds__(k_nt)
+compact_conv_kernel(ConvPtrs4 dst, ConstConvPtrs4 backup, ConstConvPtrs4 hist, int m,
+                    int path_len, uint64_t path_pack) {
+    const int i = blockIdx.x * k_nt + threadIdx.x;
+    if (i >= 3 * k_conv_total_f4) return;
+    const int j = i / k_conv_total_f4;
+    const int q = i % k_conv_total_f4;
+    const int v = q / k_conv_row_f4;
+    const int c = q % k_conv_row_f4;
+    constexpr int k_k4 = k_conv_c / 4;
+    constexpr int k_h4 = arch::k_hidden / 4;
+    int t = 3;
+    int col = c - 2 * k_k4 - k_h4;
+    int cols = k_h4;
+    if (c < k_k4) {
+        t = 0;
+        col = c;
+        cols = k_k4;
+    } else if (c < 2 * k_k4) {
+        t = 1;
+        col = c - k_k4;
+        cols = k_k4;
+    } else if (c < 2 * k_k4 + k_h4) {
+        t = 2;
+        col = c - 2 * k_k4;
+        cols = k_h4;
+    }
+    const int src = path_len + j;
+    float4 x;
+    if (src < 3) {
+        x = reinterpret_cast<const float4*>(pick4(backup.p, t))[(static_cast<std::size_t>(v) * 3 + src) * cols + col];
+    } else {
+        const int slot = static_cast<int>((path_pack >> ((src - 3) * 8)) & 0xFFu);
+        x = reinterpret_cast<const float4*>(pick4(hist.p, t))[(static_cast<std::size_t>(v) * m + slot) * cols + col];
+    }
+    reinterpret_cast<float4*>(pick4(dst.p, t))[(static_cast<std::size_t>(v) * 3 + j) * cols + col] = x;
 }
 
 }  // namespace
 
 void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    SEPPIA_CHECK((args.tree_mask == nullptr) == (args.pos_delta == nullptr),
+                 "attn::decode_tc: tree_mask and pos_delta must both be null or both non-null");
     const bool full = (args.window == 0);
     const bool fp8 = (args.format == kv::Format::fp8);
+    const bool use_tree = (args.tree_mask != nullptr);
     const bool use_cluster = (paths.attn == gpu::AttnPath::cluster_reduce) && facts.has_clusters;
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
@@ -982,18 +1151,57 @@ void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
     p.zero_opaque = 0u;
     p.cs = k_cs;
     p.use_cluster = use_cluster ? 1 : 0;
+    p.tree_mask = args.tree_mask;
+    p.pos_delta = args.pos_delta;
 
-    if (full) {
-        if (fp8) {
-            if (use_l2) launch_tc_m<true, true, l2::Evict::first>(args.m, p, facts, use_cluster, use_pdl, stream);
-            else launch_tc_m<true, true, l2::Evict::none>(args.m, p, facts, use_cluster, use_pdl, stream);
+    auto dispatch = [&](auto tree_tag) {
+        constexpr bool k_tree = decltype(tree_tag)::value;
+        if (full) {
+            if (fp8) {
+                if (use_l2) launch_tc_m<true, true, l2::Evict::first, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
+                else launch_tc_m<true, true, l2::Evict::none, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
+            } else {
+                if (use_l2) launch_tc_m<true, false, l2::Evict::first, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
+                else launch_tc_m<true, false, l2::Evict::none, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
+            }
         } else {
-            if (use_l2) launch_tc_m<true, false, l2::Evict::first>(args.m, p, facts, use_cluster, use_pdl, stream);
-            else launch_tc_m<true, false, l2::Evict::none>(args.m, p, facts, use_cluster, use_pdl, stream);
+            launch_tc_m<false, false, l2::Evict::none, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
         }
-    } else {
-        launch_tc_m<false, false, l2::Evict::none>(args.m, p, facts, use_cluster, use_pdl, stream);
-    }
+    };
+    if (use_tree) dispatch(std::true_type{});
+    else dispatch(std::false_type{});
 }
 
 }  // namespace seppia::kernels::attn::detail
+
+namespace seppia::kernels::attn {
+
+void compact_conv(const CompactConv& args, Stream stream) {
+    SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "attn::compact_conv: m out of range");
+    SEPPIA_CHECK(args.path_len >= 1 && args.path_len <= args.m,
+                 "attn::compact_conv: path_len out of range");
+    detail::ConvPtrs4 dst{};
+    detail::ConstConvPtrs4 bk{};
+    detail::ConstConvPtrs4 hist{};
+    for (int t = 0; t < 4; ++t) {
+        SEPPIA_CHECK(args.conv[t] && args.backup[t] && args.hist[t],
+                     "attn::compact_conv: null pointer");
+        dst.p[t] = args.conv[t];
+        bk.p[t] = args.backup[t];
+        hist.p[t] = args.hist[t];
+    }
+    uint64_t path_pack = 0ULL;
+    for (int k = 0; k < args.path_len; ++k) {
+        SEPPIA_CHECK(args.path[k] < args.m, "attn::compact_conv: path index out of range");
+        SEPPIA_CHECK(k == 0 || args.path[k] > args.path[k - 1],
+                     "attn::compact_conv: path must be strictly increasing");
+        path_pack |= static_cast<uint64_t>(args.path[k]) << (8 * k);
+    }
+    constexpr int k_items = 3 * detail::k_conv_total_f4;
+    const unsigned blocks = static_cast<unsigned>((k_items + detail::k_nt - 1) / detail::k_nt);
+    detail::compact_conv_kernel<<<blocks, detail::k_nt, 0, stream>>>(
+        dst, bk, hist, args.m, args.path_len, path_pack);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace seppia::kernels::attn
