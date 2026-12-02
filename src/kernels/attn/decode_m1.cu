@@ -244,6 +244,16 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
     }
     __syncthreads();
 
+    if (owner) {
+        for (int idx = tid; idx < 3 * 2 * (k_d / 4); idx += k_m1_nt) {
+            const int i = idx / (2 * (k_d / 4));
+            const int kv = (idx / (k_d / 4)) % 2;
+            const int ch4 = idx % (k_d / 4);
+            reinterpret_cast<float4*>((kv ? p.conv_v : p.conv_k) + i * k_conv_c + g * k_d)[ch4] =
+                reinterpret_cast<const float4*>(sm + L::k_nst)[idx];
+        }
+    }
+
     float qv[k_gqa][8];
     float relv[k_gqa];
 #pragma unroll
@@ -307,6 +317,8 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
                 }
             }
         }
+        bool any_grow = false;
+        float sc[k_gqa];
 #pragma unroll
         for (int i = 0; i < k_gqa; ++i) {
             float mx = mrun[i];
@@ -315,11 +327,20 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
                 if (!valid[u]) s[u][i] = -INFINITY;
                 mx = fmaxf(mx, s[u][i]);
             }
-            const float sc = ex2_approx_ftz(mrun[i] - mx);
+            const bool grow = mx > mrun[i];
+            any_grow |= grow;
+            sc[i] = grow ? ex2_approx_ftz(mrun[i] - mx) : 1.0f;
             mrun[i] = mx;
-            lrun[i] *= sc;
+            lrun[i] *= sc[i];
+        }
+        if (__any_sync(0xFFFFFFFFu, any_grow)) {
 #pragma unroll
-            for (int e = 0; e < 8; ++e) acc[i][e] *= sc;
+            for (int i = 0; i < k_gqa; ++i) {
+                if (sc[i] != 1.0f) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[i][e] *= sc[i];
+                }
+            }
         }
 #pragma unroll
         for (int u = 0; u < k_u; ++u) {
@@ -412,13 +433,6 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
                 reinterpret_cast<uint4*>(dst)[c8] = u;
             }
         }
-        for (int idx = tid; idx < 3 * 2 * (k_d / 4); idx += k_m1_nt) {
-            const int i = idx / (2 * (k_d / 4));
-            const int kv = (idx / (k_d / 4)) % 2;
-            const int ch4 = idx % (k_d / 4);
-            reinterpret_cast<float4*>((kv ? p.conv_v : p.conv_k) + i * k_conv_c + g * k_d)[ch4] =
-                reinterpret_cast<const float4*>(sm + L::k_nst)[idx];
-        }
         if (!Full && g == 0 && tid == 0) p.kpos[p0 & (k_window - 1)] = p0;
     };
 
@@ -445,7 +459,7 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
             }
             const float inv_l = 1.0f / l;
             const int hq = g * k_gqa + row;
-            const float4 gl = __ldcg(reinterpret_cast<const float4*>(
+            const float4 gl = __ldg(reinterpret_cast<const float4*>(
                 p.proj + k_off_gate + hq * k_d + 4 * d4));
             const float y0 = round_bf16(o.x * inv_l) * sigmoid_fast(gl.x);
             const float y1 = round_bf16(o.y * inv_l) * sigmoid_fast(gl.y);
@@ -553,7 +567,7 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
             o.w = fmaf(a.w, f, o.w);
         }
         const int hq = g * k_gqa + row;
-        const float4 gl = __ldcg(reinterpret_cast<const float4*>(
+        const float4 gl = __ldg(reinterpret_cast<const float4*>(
             p.proj + k_off_gate + hq * k_d + 4 * d4));
         const float y0 = round_bf16(o.x) * sigmoid_fast(gl.x);
         const float y1 = round_bf16(o.y) * sigmoid_fast(gl.y);
@@ -615,7 +629,7 @@ void decode_m1(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
     p.part = static_cast<float*>(args.workspace.scratch);
     p.out = static_cast<__nv_bfloat16*>(args.out);
     p.zero_opaque = 0u;
-    p.cs = use_cluster ? k_cs : std::max(1, std::min(k_cs, facts.sms > 0 ? (facts.sms * 2 / k_hkv) : k_cs));
+    p.cs = use_cluster ? k_cs : std::max(1, std::min(k_cs, facts.sms > 0 ? (facts.sms / k_hkv) : k_cs));
     p.use_cluster = use_cluster ? 1 : 0;
 
     auto dispatch = [&](auto full_c, auto fp8_c) {

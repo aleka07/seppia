@@ -476,7 +476,7 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xFFFFFFFFu, rmax[r], 1));
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xFFFFFFFFu, rmax[r], 2));
             mref[r] = (rmax[r] == -INFINITY) ? 0.0f : rmax[r];
-            alpha[r] = exp2f(m[r] - mref[r]);
+            alpha[r] = ex2_approx_ftz(m[r] - mref[r]);
             m[r] = rmax[r];
             l[r] *= alpha[r];
         }
