@@ -7,3 +7,4 @@ Format: `<YYYY-MM-DD HH:MM> <id> <what> <number>`
 2026-12-02 00:34 S0-01 Hold1_silicon_ceilings+docs/ceilings.md GDDR6X_read=959.6GB/s D2D=919.6GB/s L2_64M=5036.7GB/s_cliff@96M=2189.8GB/s TC_BF16=329.9TF_INT8=675.8TOPS_FP8=639.8TF graph500=249.5us_vs_eager=582.1us bare_int8_k8v4_4K=238.7tok/s 500K_k8v4_fit=500.7K_safe
 2026-12-02 00:52 S0-02 sm89-release-build+gates build=241/241_0warn_0spills_0lint cpu=19/19 l0=6/9(3_tie_outliers_0_loosened) l1=5/5+1skip(graph_bit_exact+reuse_park_fixed) smoke_4090=173.6_plain/204.3_dspark_tok_s
 2026-12-02 02:24 S0-02B dspark-shortlist+l0-9of9 build=0warn_0spills_0lint cpu=19/19 l0=9/9(0_tol_loosened) l1=5/5+1skip bench512_4090=180.3/180.4_plain_vs_292.4(2.77)/292.1(2.69)_dspark_tok_s code1024=323.0(3.17)
+2026-12-02 09:59 S0-03 r0-unslop+caches+benchv3+profile+pr build=0warn_0spills_0lint cpu=22/22 l0=9/9 l1=5/5+1skip short+code=257.25tok/s(2.32/v) agent=256.08tok/s(2.56/v) long32k=306.23tok/s_11.09K_pre
