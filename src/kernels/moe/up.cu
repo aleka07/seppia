@@ -17,7 +17,6 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
                       const uint8_t* __restrict__ w, const void* __restrict__ ws,
                       const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out) {
     constexpr int k_k = k_h;
-    constexpr int k_r = 2 * k_i;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, k_k);
     __shared__ float red[k_up_warps][32][4];
     __shared__ float tile_out[k_tile][k_max_m + 1];
@@ -35,10 +34,9 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     const int lo = lane < nslots ? pdl_load_dep_i32(idx + lane) : -1;
     const int hi = lane + 32 < nslots ? pdl_load_dep_i32(idx + lane + 32) : -1;
 
-    auto run = [&](int e, uint64_t mask) {
-        const std::size_t row0 = k_split ? (static_cast<std::size_t>(e) * k_r + tile * 8 + g)
-                                         : (static_cast<std::size_t>(e) * k_r + tile * k_tile + g);
-        const std::size_t row1 = k_split ? (row0 + k_i) : (row0 + 8);
+    for_each_unique_slot<k_loop>(idx, nslots, lo, hi, [&](int, int e, uint64_t mask) {
+        std::size_t row0 = 0, row1 = 0;
+        up_row_pair<k_split>(e, tile, g, row0, row1);
         const bool on = g < m && (((mask >> (8 * g)) & 0xFFu) != 0);
 
         uint32_t a0[16];
@@ -47,20 +45,7 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, chunk, a1);
 
         uint32_t xv[16];
-        if (on) {
-            const auto* xp = reinterpret_cast<const uint8_t*>(x + static_cast<std::size_t>(g) * k_k + 32 * chunk);
-#pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                const uint4 q = pdl_load_dep_u4(xp + 16 * v);
-                xv[4 * v + 0] = q.x;
-                xv[4 * v + 1] = q.y;
-                xv[4 * v + 2] = q.z;
-                xv[4 * v + 3] = q.w;
-            }
-        } else {
-#pragma unroll
-            for (int v = 0; v < 16; ++v) xv[v] = 0;
-        }
+        load_x_chunk_or_zero(on ? x + static_cast<std::size_t>(g) * k_k : nullptr, chunk, xv);
 
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -68,89 +53,38 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
             mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
         }
-
-#pragma unroll
-        for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
-        __syncthreads();
-        if (threadIdx.x < 32) {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (int ww = 0; ww < k_up_warps; ++ww) {
-#pragma unroll
-                for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
-            }
-            tile_out[g][2 * t] = s[0];
-            tile_out[g][2 * t + 1] = s[1];
-            tile_out[g + 8][2 * t] = s[2];
-            tile_out[g + 8][2 * t + 1] = s[3];
-        }
-        __syncthreads();
-        if (threadIdx.x < (k_tile / 2) * k_max_m) {
-            const int p = threadIdx.x & 7;
-            const int n = threadIdx.x >> 3;
-            uint32_t kmask = n < m ? static_cast<uint32_t>((mask >> (8 * n)) & 0xFFu) : 0u;
-            if (kmask != 0u) {
-                const float gate = k_split ? tile_out[p][n] : tile_out[2 * p][n];
-                const float up = k_split ? tile_out[p + 8][n] : tile_out[2 * p + 1][n];
-                const uint16_t ab = f32_to_bf16_bits(softcapped_swiglu(gate, up));
-                while (kmask != 0u) {
-                    const int k = __ffs(kmask) - 1;
-                    kmask &= kmask - 1;
-                    out[(static_cast<std::size_t>(n) * k_topk + k) * k_i + tile * 8 + p] = ab;
-                }
-            }
-        }
-    };
-
-    if constexpr (!k_loop) {
-        const int slot = blockIdx.y;
-        const int e = pdl_load_dep_i32(idx + slot);
-        const uint64_t mask = slot_mask(e, lo, hi);
-        if (__ffsll(static_cast<long long>(mask)) - 1 != slot) return;
-        run(e, mask);
-    } else {
-#pragma unroll 1
-        for (int slot = blockIdx.y; slot < nslots; slot += gridDim.y) {
-            const int e = __shfl_sync(0xFFFFFFFFu, slot < 32 ? lo : hi, slot & 31);
-            const uint64_t mask = slot_mask(e, lo, hi);
-            if (__ffsll(static_cast<long long>(mask)) - 1 == slot) run(e, mask);
-        }
-    }
+        store_up_tile<k_up_warps, k_split>(warp, lane, g, t, tile, m, mask, d, red, tile_out, out);
+        if constexpr (k_loop) __syncthreads();
+    });
 }
 
-template <int k_fmt, bool k_split, bool k_m1>
+template <int k_fmt>
 void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weights::Expert& expert,
-                       uint16_t* out, dim3 grid, bool evict_first, bool enable_pdl, Stream stream) {
-    auto* w = static_cast<const uint8_t*>(expert.w13);
-    auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
-    const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
-    auto launch = [&](auto evict_c) {
-        constexpr l2::Evict k_evict = decltype(evict_c)::value;
-        if constexpr (k_fmt == 0 && !k_m1) {
-            CUDA_CHECK(pdl_launch(moe_up_compact_w9_kernel<k_split, k_evict>, grid,
-                                  dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws,
-                                  wf, m, out));
-        } else {
-            CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, k_evict>, grid,
-                                  dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf,
-                                  m, out));
-        }
-    };
-    if (evict_first) launch(std::integral_constant<l2::Evict, l2::Evict::first>{});
-    else launch(std::integral_constant<l2::Evict, l2::Evict::none>{});
-}
-
-template <weights::ExpertFormat k_fmt>
-void launch_up_generic(const uint16_t* x, int m, const int32_t* idx, const weights::Expert& expert,
-                       uint16_t* out, dim3 grid, bool split, bool loop, bool enable_pdl,
+                       uint16_t* out, bool split, bool evict_first, bool enable_pdl,
                        Stream stream) {
-    auto* w = static_cast<const uint8_t*>(expert.w13);
-    auto fn = split ? (loop ? moe_up_generic_kernel<k_fmt, true, true>
-                            : moe_up_generic_kernel<k_fmt, true, false>)
-                    : (loop ? moe_up_generic_kernel<k_fmt, false, true>
-                            : moe_up_generic_kernel<k_fmt, false, false>);
-    CUDA_CHECK(pdl_launch(fn, grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w,
-                          expert.w13_scale, expert.w13_factor, m, out));
+    const auto* w = static_cast<const uint8_t*>(expert.w13);
+    const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
+    const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
+    const int gy = m == 1 ? k_topk : std::min(m * k_topk, k_fmt == 0 ? 24 : 16);
+    const dim3 grid(2 * k_i / k_tile, gy);
+    dispatch_bool(split, [&](auto split_c) {
+        constexpr bool k_split = decltype(split_c)::value;
+        dispatch_bool(m == 1, [&](auto m1_c) {
+            constexpr bool k_m1 = decltype(m1_c)::value;
+            dispatch_evict(evict_first, [&](auto evict_c) {
+                constexpr l2::Evict k_evict = decltype(evict_c)::value;
+                if constexpr (k_fmt == 0 && !k_m1) {
+                    CUDA_CHECK(pdl_launch(moe_up_compact_w9_kernel<k_split, k_evict>, grid,
+                                          dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx,
+                                          w, ws, wf, m, out));
+                } else {
+                    CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, k_evict>,
+                                          grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x,
+                                          idx, w, ws, wf, m, out));
+                }
+            });
+        });
+    });
 }
 
 __constant__ float k_e2m1_const[16] = {
@@ -262,18 +196,6 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
     const dim3 grid(2 * k_i / k_tile, gy);
     const bool loop = gy < m * k_topk;
 
-    auto run_fast = [&](auto fmt_c) {
-        constexpr int k_fmt = decltype(fmt_c)::value;
-        const int gy_fast = (m == 1) ? k_topk : std::min(m * k_topk, k_fmt == 0 ? 24 : 16);
-        const dim3 grid_fast(2 * k_i / k_tile, gy_fast);
-        if (split) {
-            if (m == 1) launch_up_compact<k_fmt, true, true>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
-            else launch_up_compact<k_fmt, true, false>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
-        } else {
-            if (m == 1) launch_up_compact<k_fmt, false, true>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
-            else launch_up_compact<k_fmt, false, false>(x_bf16, m, idx, expert, out_bf16, grid_fast, evict_first, enable_pdl, stream);
-        }
-    };
 #ifdef SEPPIA_HAS_SM120A
     if (paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma &&
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
@@ -282,24 +204,25 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
         return;
     }
 #endif
-    if (fmt == weights::ExpertFormat::nvfp4) {
-        run_fast(std::integral_constant<int, 0>{});
-        return;
-    }
-    if (fmt == weights::ExpertFormat::mxfp8) {
-        run_fast(std::integral_constant<int, 1>{});
-        return;
-    }
-
-    auto run_generic = [&](auto fmt_tag) {
-        launch_up_generic<decltype(fmt_tag)::value>(x_bf16, m, idx, expert, out_bf16, grid, split,
-                                                    loop, enable_pdl, stream);
-    };
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
         constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
-        if constexpr (k_f != weights::ExpertFormat::nvfp4 && k_f != weights::ExpertFormat::mxfp8)
-            run_generic(fmt_tag);
-        else SEPPIA_UNREACHABLE();
+        if constexpr (k_f == weights::ExpertFormat::nvfp4) {
+            launch_up_compact<0>(x_bf16, m, idx, expert, out_bf16, split, evict_first, enable_pdl,
+                                 stream);
+        } else if constexpr (k_f == weights::ExpertFormat::mxfp8) {
+            launch_up_compact<1>(x_bf16, m, idx, expert, out_bf16, split, evict_first, enable_pdl,
+                                 stream);
+        } else {
+            const auto* w = static_cast<const uint8_t*>(expert.w13);
+            dispatch_bool(split, [&](auto split_c) {
+                dispatch_bool(loop, [&](auto loop_c) {
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_generic_kernel<k_f, decltype(split_c)::value, decltype(loop_c)::value>,
+                        grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
+                        expert.w13_scale, expert.w13_factor, m, out_bf16));
+                });
+            });
+        }
     });
 }
 
@@ -319,8 +242,8 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
                      "moe::dequant_experts: nvfp4 requires scales and factor");
         const int64_t bpe = static_cast<int64_t>(rows) * (cols / 16);
         const int64_t total = static_cast<int64_t>(n) * bpe;
-        const int64_t grid = (total + k_threads - 1) / k_threads;
-        dequant_nvfp4_kernel<<<static_cast<unsigned>(grid), k_threads, 0, stream>>>(
+        dequant_nvfp4_kernel<<<static_cast<unsigned>((total + k_threads - 1) / k_threads),
+                               k_threads, 0, stream>>>(
             static_cast<const uint8_t*>(codes), static_cast<const __nv_fp8_e4m3*>(scales), factor,
             experts, out_bf16, bpe, total);
         CUDA_CHECK(cudaGetLastError());
@@ -330,8 +253,8 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         SEPPIA_CHECK(scales != nullptr, "moe::dequant_experts: mxfp8 requires scales");
         const int64_t bpe = static_cast<int64_t>(rows) * (cols / 32);
         const int64_t total = static_cast<int64_t>(n) * bpe;
-        const int64_t grid = (total + k_threads - 1) / k_threads;
-        dequant_mxfp8_kernel<<<static_cast<unsigned>(grid), k_threads, 0, stream>>>(
+        dequant_mxfp8_kernel<<<static_cast<unsigned>((total + k_threads - 1) / k_threads),
+                               k_threads, 0, stream>>>(
             static_cast<const __nv_fp8_e4m3*>(codes), static_cast<const uint8_t*>(scales), experts,
             out_bf16, bpe, total);
         CUDA_CHECK(cudaGetLastError());
@@ -341,16 +264,15 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
     SEPPIA_CHECK(cols % 32 == 0, "moe::dequant_experts: cols must be divisible by 32");
     const int64_t total_chunks = static_cast<int64_t>(n) * rows * (cols / 32);
     const unsigned grid = static_cast<unsigned>((total_chunks + k_threads - 1) / k_threads);
-    auto* c = static_cast<const uint8_t*>(codes);
-    auto run_dequant = [&](auto fmt_tag) {
-        dequant_chunk32_kernel<decltype(fmt_tag)::value><<<grid, k_threads, 0, stream>>>(
-            c, scales, factor, experts, rows, cols, out_bf16, total_chunks);
-    };
+    const auto* c = static_cast<const uint8_t*>(codes);
     dispatch_expert_format(format, [&](auto fmt_tag) {
         constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
-        if constexpr (k_f != weights::ExpertFormat::nvfp4 && k_f != weights::ExpertFormat::mxfp8)
-            run_dequant(fmt_tag);
-        else SEPPIA_UNREACHABLE();
+        if constexpr (k_f != weights::ExpertFormat::nvfp4 && k_f != weights::ExpertFormat::mxfp8) {
+            dequant_chunk32_kernel<k_f><<<grid, k_threads, 0, stream>>>(
+                c, scales, factor, experts, rows, cols, out_bf16, total_chunks);
+        } else {
+            SEPPIA_UNREACHABLE();
+        }
     });
     CUDA_CHECK(cudaGetLastError());
 }
