@@ -103,6 +103,38 @@ __device__ __forceinline__ void select_threshold(const TopkRowWs& w, uint32_t& t
     n_gt = *sh_above;
 }
 
+template <class PushFn>
+__device__ __forceinline__ void scan_slice_f32(const float* x, int begin, int end, PushFn&& push) {
+    const int vec_begin = (begin + 3) & ~3;
+    const int vec_end = end & ~3;
+    for (int i = begin + threadIdx.x; i < min(vec_begin, end); i += k_topk_threads) push(x[i]);
+    const auto* x4 = reinterpret_cast<const float4*>(x);
+    for (int i4 = (vec_begin >> 2) + threadIdx.x; i4 < (vec_end >> 2); i4 += k_topk_threads) {
+        const float4 v = x4[i4];
+        push(v.x);
+        push(v.y);
+        push(v.z);
+        push(v.w);
+    }
+    for (int i = max(vec_end, begin) + threadIdx.x; i < end; i += k_topk_threads) push(x[i]);
+}
+
+__device__ __forceinline__ void add_warp_counts(const uint32_t* warp_cnt, int warp, int& rg,
+                                                int& rt, int& n_above, int& n_tie) {
+#pragma unroll
+    for (int u = 0; u < k_topk_threads / 32; ++u) {
+        const uint32_t c = warp_cnt[u];
+        const int g = static_cast<int>(c & 0xFFFFu);
+        const int t = static_cast<int>(c >> 16);
+        if (u < warp) {
+            rg += g;
+            rt += t;
+        }
+        n_above += g;
+        n_tie += t;
+    }
+}
+
 __global__ void __launch_bounds__(k_topk_threads)
     topk_hist_hi_kernel(const float* base, int cols, const int32_t* active_cols_dev,
                         TopkRowWs* ws) {
@@ -111,29 +143,11 @@ __global__ void __launch_bounds__(k_topk_threads)
     hist[threadIdx.x] = 0;
     pdl_wait();
     __syncthreads();
-    const int s = blockIdx.x;
     const int row = blockIdx.y;
-    const float* x = base + std::size_t(row) * cols;
-    const int active = resolve_cols(cols, active_cols_dev);
-    int begin = 0;
-    int end = 0;
-    slice_range(active, s, begin, end);
-    const int vec_begin = (begin + 3) & ~3;
-    const int vec_end = end & ~3;
-    for (int i = begin + threadIdx.x; i < min(vec_begin, end); i += k_topk_threads) {
-        atomicAdd(&hist[key16(x[i]) >> 8], 1u);
-    }
-    const auto* x4 = reinterpret_cast<const float4*>(x);
-    for (int i4 = (vec_begin >> 2) + threadIdx.x; i4 < (vec_end >> 2); i4 += k_topk_threads) {
-        const float4 v = x4[i4];
-        atomicAdd(&hist[key16(v.x) >> 8], 1u);
-        atomicAdd(&hist[key16(v.y) >> 8], 1u);
-        atomicAdd(&hist[key16(v.z) >> 8], 1u);
-        atomicAdd(&hist[key16(v.w) >> 8], 1u);
-    }
-    for (int i = max(vec_end, begin) + threadIdx.x; i < end; i += k_topk_threads) {
-        atomicAdd(&hist[key16(x[i]) >> 8], 1u);
-    }
+    int begin = 0, end = 0;
+    slice_range(resolve_cols(cols, active_cols_dev), blockIdx.x, begin, end);
+    scan_slice_f32(base + std::size_t(row) * cols, begin, end,
+                   [&](float v) { atomicAdd(&hist[key16(v) >> 8], 1u); });
     __syncthreads();
     if (hist[threadIdx.x] != 0) atomicAdd(&ws[row].total_hi[threadIdx.x], hist[threadIdx.x]);
 }
@@ -148,32 +162,16 @@ __global__ void __launch_bounds__(k_topk_threads)
     pdl_trigger();
     hist[threadIdx.x] = 0;
     pdl_wait();
-    const int s = blockIdx.x;
     const int row = blockIdx.y;
     TopkRowWs& w = ws[row];
     select_bin(w.total_hi, k_candidates, 0, &sh_bin, &sh_above, warp_tot);
     const uint32_t b1 = static_cast<uint32_t>(sh_bin);
-    const float* x = base + std::size_t(row) * cols;
-    const int active = resolve_cols(cols, active_cols_dev);
-    int begin = 0;
-    int end = 0;
-    slice_range(active, s, begin, end);
-    const int vec_begin = (begin + 3) & ~3;
-    const int vec_end = end & ~3;
-    auto push = [&](float v) {
+    int begin = 0, end = 0;
+    slice_range(resolve_cols(cols, active_cols_dev), blockIdx.x, begin, end);
+    scan_slice_f32(base + std::size_t(row) * cols, begin, end, [&](float v) {
         const uint32_t k = key16(v);
         if ((k >> 8) == b1) atomicAdd(&hist[k & 255], 1u);
-    };
-    for (int i = begin + threadIdx.x; i < min(vec_begin, end); i += k_topk_threads) push(x[i]);
-    const auto* x4 = reinterpret_cast<const float4*>(x);
-    for (int i4 = (vec_begin >> 2) + threadIdx.x; i4 < (vec_end >> 2); i4 += k_topk_threads) {
-        const float4 v = x4[i4];
-        push(v.x);
-        push(v.y);
-        push(v.z);
-        push(v.w);
-    }
-    for (int i = max(vec_end, begin) + threadIdx.x; i < end; i += k_topk_threads) push(x[i]);
+    });
     __syncthreads();
     if (hist[threadIdx.x] != 0) atomicAdd(&w.total_lo[threadIdx.x], hist[threadIdx.x]);
 }
@@ -222,16 +220,7 @@ __global__ void __launch_bounds__(k_topk_threads)
         __syncthreads();
         int rg = n_above + __popc(bg & ((1u << lane) - 1u));
         int rt = n_tie + __popc(bt & ((1u << lane) - 1u));
-#pragma unroll
-        for (int u = 0; u < k_topk_threads / 32; ++u) {
-            const uint32_t c = warp_cnt[u];
-            if (u < warp) {
-                rg += static_cast<int>(c & 0xFFFFu);
-                rt += static_cast<int>(c >> 16);
-            }
-            n_above += static_cast<int>(c & 0xFFFFu);
-            n_tie += static_cast<int>(c >> 16);
-        }
+        add_warp_counts(warp_cnt, warp, rg, rt, n_above, n_tie);
         if (gt) w.above[s][rg] = TopkItem{v, i};
         if (tie && rt < k_candidates) w.ties[s][rt] = TopkItem{v, i};
         __syncthreads();
@@ -279,16 +268,7 @@ __global__ void __launch_bounds__(k_topk_threads)
         __syncthreads();
         int rg = n_above + (rg_w - cg);
         int rt = n_tie + (rt_w - ct);
-#pragma unroll
-        for (int u = 0; u < k_topk_threads / 32; ++u) {
-            const uint32_t c = warp_cnt[u];
-            if (u < warp) {
-                rg += static_cast<int>(c & 0xFFFFu);
-                rt += static_cast<int>(c >> 16);
-            }
-            n_above += static_cast<int>(c & 0xFFFFu);
-            n_tie += static_cast<int>(c >> 16);
-        }
+        add_warp_counts(warp_cnt, warp, rg, rt, n_above, n_tie);
         if (gt_bits != 0u) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -409,21 +389,58 @@ __global__ void __launch_bounds__(k_pre_threads)
     }
 }
 
+__device__ __forceinline__ const uint16_t* anchor_w1_row(const uint16_t* w1_rows,
+                                                         const uint16_t* w1_anchor,
+                                                         const int32_t* tok_to_row,
+                                                         const Params* p) {
+    if (tok_to_row != nullptr) {
+        const int32_t r = tok_to_row[p->anchor];
+        if (r >= 0) return w1_rows + std::size_t(r) * k_rank;
+    }
+    return w1_anchor + std::size_t(p->anchor) * k_rank;
+}
+
 __device__ __forceinline__ const uint16_t* step_prev_row(int step, const uint64_t* picks,
                                                          const int32_t* cand_row,
                                                          const uint16_t* w1_rows,
                                                          const uint16_t* w1_anchor,
                                                          const int32_t* tok_to_row,
                                                          const Params* p) {
-    if (step == 0) {
-        if (tok_to_row != nullptr) {
-            const int32_t r = tok_to_row[p->anchor];
-            if (r >= 0) return w1_rows + std::size_t(r) * k_rank;
-        }
-        return w1_anchor + std::size_t(p->anchor) * k_rank;
-    }
+    if (step == 0) return anchor_w1_row(w1_rows, w1_anchor, tok_to_row, p);
     const int prev_pick = static_cast<int>(unpack_argmax_index(picks[step - 1]));
     return w1_rows + std::size_t(cand_row[(step - 1) * k_candidates + prev_pick]) * k_rank;
+}
+
+template <bool ApproxTanh>
+__device__ __forceinline__ float compute_cand_logit(float base_val, uint16_t fold_b_bits,
+                                                    float acc) {
+    const float bias = round_bf16(__fadd_rn(bf16_bits_to_f32(fold_b_bits), round_bf16(acc)));
+    const float t = round_bf16(__fadd_rn(base_val, bias));
+    const float scaled = __fdiv_rn(t, 30.0f);
+    const float th = ApproxTanh ? tanh_approx(scaled) : tanhf(scaled);
+    return round_bf16(__fmul_rn(30.0f, th));
+}
+
+__device__ __forceinline__ void online_softmax_update(float logit, float& m_local, float& l_local) {
+    if (logit > m_local) {
+        l_local = m_local == -INFINITY ? 1.0f : (l_local * __expf(m_local - logit) + 1.0f);
+        m_local = logit;
+    } else {
+        l_local += __expf(logit - m_local);
+    }
+}
+
+__device__ __forceinline__ float threshold_conf(float prob, float min_confidence) {
+    return min_confidence >= 0.0f ? (prob > min_confidence ? 1.0f : 0.0f) : prob;
+}
+
+__device__ __forceinline__ bool should_prune_lead(int lead, const float* conf) {
+    if (lead == 2) return conf[0] * conf[1] * (1.0f + conf[2]) < 0.84f;
+    if (lead == 4) {
+        const float tail = 1.0f + conf[4] * (1.0f + conf[5] * (1.0f + conf[6]));
+        return conf[0] * conf[1] * conf[2] * conf[3] * tail < 0.62f;
+    }
+    return false;
 }
 
 __device__ __forceinline__ void markov_load_rnn_row(
@@ -473,18 +490,6 @@ __device__ __forceinline__ void markov_rnn_step_row(
     }
 }
 
-__device__ __forceinline__ void eval_markov_step_warp(int step, int j, int lane,
-                                                      const uint16_t* __restrict__ rnn_w,
-                                                      const uint16_t* __restrict__ rnn_b,
-                                                      const uint16_t* w1, const float* part,
-                                                      uint16_t* state, uint16_t* latent) {
-    uint4 wa_reg[3], wb_reg[3];
-    float rb_reg[3];
-    markov_load_rnn_row(rnn_w, rnn_b, j, lane, wa_reg, wb_reg, rb_reg);
-    markov_rnn_step_row(step, step + 1, step, j, lane, wa_reg, wb_reg, rb_reg, w1, part, state,
-                        latent);
-}
-
 template <bool k_is_int8>
 __device__ __forceinline__ uint64_t eval_markov_logit_warp(
     int step, int k, int lane, const void* __restrict__ fold_w,
@@ -496,18 +501,16 @@ __device__ __forceinline__ uint64_t eval_markov_logit_warp(
     if constexpr (k_is_int8) {
         const uint2 q = *reinterpret_cast<const uint2*>(
             static_cast<const uint8_t*>(fold_w) + std::size_t(fold_row) * k_rank + 8 * lane);
-        const uint32_t lo0 = i8_sm_lo_to_bf16x2(q.x);
-        const uint32_t hi0 = i8_sm_hi_to_bf16x2(q.x);
-        const uint32_t lo1 = i8_sm_lo_to_bf16x2(q.y);
-        const uint32_t hi1 = i8_sm_hi_to_bf16x2(q.y);
-        w[0] = bf16_lo_to_f32(lo0);
-        w[1] = bf16_hi_to_f32(lo0);
-        w[2] = bf16_lo_to_f32(hi0);
-        w[3] = bf16_hi_to_f32(hi0);
-        w[4] = bf16_lo_to_f32(lo1);
-        w[5] = bf16_hi_to_f32(lo1);
-        w[6] = bf16_lo_to_f32(hi1);
-        w[7] = bf16_hi_to_f32(hi1);
+        const uint32_t words[2] = {q.x, q.y};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t lo = i8_sm_lo_to_bf16x2(words[i]);
+            const uint32_t hi = i8_sm_hi_to_bf16x2(words[i]);
+            w[4 * i + 0] = bf16_lo_to_f32(lo);
+            w[4 * i + 1] = bf16_hi_to_f32(lo);
+            w[4 * i + 2] = bf16_lo_to_f32(hi);
+            w[4 * i + 3] = bf16_hi_to_f32(hi);
+        }
     } else {
         unpack_bf16x8(*reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(fold_w) +
                                                       std::size_t(fold_row) * k_rank + 8 * lane),
@@ -519,9 +522,7 @@ __device__ __forceinline__ uint64_t eval_markov_logit_warp(
     acc = warp_reduce_sum(acc);
     if constexpr (k_is_int8) acc *= fold_scales[fold_row] * k_int8_sm_unit;
     if (lane == 0) {
-        const float bias = round_bf16(__fadd_rn(bf16_bits_to_f32(fold_b[fold_row]), round_bf16(acc)));
-        const float t = round_bf16(__fadd_rn(cand_val[at], bias));
-        const float logit = round_bf16(__fmul_rn(30.0f, tanhf(__fdiv_rn(t, 30.0f))));
+        const float logit = compute_cand_logit<false>(cand_val[at], fold_b[fold_row], acc);
         cand_logits[at] = logit;
         const float temp = p->temperature;
         float score = logit;
@@ -546,7 +547,11 @@ __global__ void __launch_bounds__(256)
     const int lane = threadIdx.x & 31;
     pdl_wait();
     const uint16_t* w1 = step_prev_row(step, picks, cand_row, w1_rows, w1_anchor, nullptr, p);
-    eval_markov_step_warp(step, j, lane, rnn_w, rnn_b, w1, part, state, latent);
+    uint4 wa_reg[3], wb_reg[3];
+    float rb_reg[3];
+    markov_load_rnn_row(rnn_w, rnn_b, j, lane, wa_reg, wb_reg, rb_reg);
+    markov_rnn_step_row(step, step + 1, step, j, lane, wa_reg, wb_reg, rb_reg, w1, part, state,
+                        latent);
 }
 
 template <bool k_is_int8>
@@ -699,13 +704,7 @@ __device__ __forceinline__ void finalize_tree_plan(TreeProposal& tp, const float
     int lead = 0;
     if (lin_conf != nullptr) {
         while (lead < k_gamma && lin_conf[lead] > th) ++lead;
-        if (min_confidence < 0.0f) {
-            if (lead == 2 && lin_conf[0] * lin_conf[1] * (1.0f + lin_conf[2]) < 0.84f) lead = 1;
-            else if (lead == 4) {
-                const float tail = 1.0f + lin_conf[4] * (1.0f + lin_conf[5] * (1.0f + lin_conf[6]));
-                if (lin_conf[0] * lin_conf[1] * lin_conf[2] * lin_conf[3] * tail < 0.62f) lead = 3;
-            }
-        }
+        if (min_confidence < 0.0f && should_prune_lead(lead, lin_conf)) --lead;
     }
     int m = lead <= 1 ? 2 : (lead <= 3 ? 4 : 8);
     if (min_confidence < 0.0f && pos >= 16384) {
@@ -743,7 +742,7 @@ __device__ __forceinline__ void sync_linear_from_tree(const TreeProposal& tp, co
                              ? raw_p[best_c]
                              : (tp.reach_prob[cur] > 1e-6f ? (tp.reach_prob[best_c] / tp.reach_prob[cur]) : 0.0f);
         tokens[depth] = tp.tokens[best_c];
-        confidences[depth] = min_confidence >= 0.0f ? (pr > min_confidence ? 1.0f : 0.0f) : pr;
+        confidences[depth] = threshold_conf(pr, min_confidence);
         cur = best_c;
         ++depth;
     }
@@ -751,17 +750,6 @@ __device__ __forceinline__ void sync_linear_from_tree(const TreeProposal& tp, co
         tokens[i] = tp.tokens[1];
         confidences[i] = 0.0f;
     }
-}
-
-__device__ __forceinline__ const uint16_t* anchor_w1_row(const uint16_t* w1_rows,
-                                                         const uint16_t* w1_anchor,
-                                                         const int32_t* tok_to_row,
-                                                         const Params* p) {
-    if (tok_to_row != nullptr) {
-        const int32_t r = tok_to_row[p->anchor];
-        if (r >= 0) return w1_rows + std::size_t(r) * k_rank;
-    }
-    return w1_anchor + std::size_t(p->anchor) * k_rank;
 }
 
 template <bool k_is_int8, class OnCand>
@@ -884,6 +872,10 @@ __global__ void __launch_bounds__(256, 2)
     float rb_reg[3];
     if (do_rnn) markov_load_rnn_row(rnn_w, rnn_b, rnn_row, lane, wa_reg, wb_reg, rb_reg);
 
+    constexpr int k_groups = k_is_int8 ? 16 : 8;
+    const int g_local = k_is_int8 ? (threadIdx.x >> 4) : warp_local;
+    const int g_lane = k_is_int8 ? (threadIdx.x & 15) : lane;
+
     for (int step = 0; step < k_gamma; ++step) {
         const int cur_depth = k_tree ? ((step == 0) ? 0 : static_cast<int>(tw->node_depth[step])) : step;
         const int in_state = k_tree ? ((step == 0) ? 0 : (static_cast<int>(tw->node_parent[step]) + 1)) : step;
@@ -897,188 +889,155 @@ __global__ void __launch_bounds__(256, 2)
         }
         grid_barrier(bar, gridDim.x, gen);
 
-        if constexpr (k_tree) {
         float m_local = -INFINITY;
         float l_local = 0.0f;
-        uint64_t best0 = 0ull;
-        uint64_t best1 = 0ull;
-        uint64_t best2 = 0ull;
-
-        auto score_cand = [&](int at, int k, int fold_row, float acc) {
-            const float bias = round_bf16(
-                __fadd_rn(bf16_bits_to_f32(__ldg(fold_b + fold_row)), round_bf16(acc)));
-            const float t = round_bf16(__fadd_rn(__ldg(cand_val + at), bias));
-            const float logit = round_bf16(__fmul_rn(30.0f, tanh_approx(__fdiv_rn(t, 30.0f))));
-            if (logit > m_local) {
-                l_local = m_local == -INFINITY ? 1.0f : (l_local * __expf(m_local - logit) + 1.0f);
-                m_local = logit;
-            } else {
-                l_local += __expf(logit - m_local);
+        if constexpr (k_tree) {
+            uint64_t best0 = 0ull, best1 = 0ull, best2 = 0ull;
+            auto score_cand = [&](int at, int k, int fold_row, float acc) {
+                const float logit =
+                    compute_cand_logit<true>(__ldg(cand_val + at), __ldg(fold_b + fold_row), acc);
+                online_softmax_update(logit, m_local, l_local);
+                push_top3(pack_argmax(logit, static_cast<uint32_t>(k)), best0, best1, best2);
+            };
+            markov_eval_candidates<k_is_int8>(cur_depth, g_local, g_lane, n_ctas, latent, fold_w,
+                                              fold_scales, cand_row, score_cand);
+            if (g_lane == 0) {
+                sh_top[g_local][0] = best0;
+                sh_top[g_local][1] = best1;
+                sh_top[g_local][2] = best2;
             }
-            push_top3(pack_argmax(logit, static_cast<uint32_t>(k)), best0, best1, best2);
-        };
-
-        constexpr int k_groups = k_is_int8 ? 16 : 8;
-        const int g_local = k_is_int8 ? (threadIdx.x >> 4) : warp_local;
-        const int g_lane = k_is_int8 ? (threadIdx.x & 15) : lane;
-        markov_eval_candidates<k_is_int8>(cur_depth, g_local, g_lane, n_ctas, latent, fold_w,
-                                          fold_scales, cand_row, score_cand);
-        if (g_lane == 0) {
-            sh_top[g_local][0] = best0;
-            sh_top[g_local][1] = best1;
-            sh_top[g_local][2] = best2;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            uint64_t c0 = 0ull;
-            uint64_t c1 = 0ull;
-            uint64_t c2 = 0ull;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                uint64_t c0 = 0ull, c1 = 0ull, c2 = 0ull;
 #pragma unroll
-            for (int u = 0; u < k_groups; ++u) {
-                push_top3(sh_top[u][0], c0, c1, c2);
-                push_top3(sh_top[u][1], c0, c1, c2);
-                push_top3(sh_top[u][2], c0, c1, c2);
-            }
-            tw->cta_top3[blockIdx.x * 3 + 0] = c0;
-            tw->cta_top3[blockIdx.x * 3 + 1] = c1;
-            tw->cta_top3[blockIdx.x * 3 + 2] = c2;
-            if (c0 != 0ull) {
-                atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
-                          static_cast<unsigned long long>(c0));
-            }
-        }
-        grid_barrier(bar, gridDim.x, gen);
-
-        markov_accum_softmax_sum<k_groups>(g_local, g_lane, m_local, l_local,
-                                           unpack_argmax_score(picks[step]), scratch,
-                                           &sum_buf[step]);
-        grid_barrier(bar, gridDim.x, gen);
-
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            uint64_t g0 = 0ull;
-            uint64_t g1 = 0ull;
-            uint64_t g2 = 0ull;
-            for (int b = 0; b < n_ctas * 3; ++b) {
-                push_top3(tw->cta_top3[b], g0, g1, g2);
-            }
-            const float m_all = unpack_argmax_score(picks[step]);
-            const float inv_sum = 1.0f / fmaxf(sum_buf[step], 1e-12f);
-            const float par_reach = tw->node_reach[step];
-            const int cdepth = cur_depth + 1;
-            const uint64_t g_arr[3] = {g0, g1, g2};
-            for (int r = 0; r < 3; ++r) {
-                if (g_arr[r] == 0ull) break;
-                const int k_idx = static_cast<int>(unpack_argmax_index(g_arr[r]));
-                const float prob = __expf(unpack_argmax_score(g_arr[r]) - m_all) * inv_sum;
-                if (r > 0 && prob < 0.15f) continue;
-                const float cal = (r == 0) ? (prob * (0.45f + 0.55f * prob))
-                                           : (prob * (0.28f + 0.42f * prob));
-                if (tw->front_len < 24) {
-                    const int at = cur_depth * k_candidates + k_idx;
-                    tw->front[tw->front_len++] = FrontierItem{
-                        par_reach * cal,
-                        prob,
-                        cand_idx[at],
-                        cand_row[at],
-                        static_cast<int8_t>(step),
-                        static_cast<int8_t>(cdepth),
-                    };
+                for (int u = 0; u < k_groups; ++u) {
+                    push_top3(sh_top[u][0], c0, c1, c2);
+                    push_top3(sh_top[u][1], c0, c1, c2);
+                    push_top3(sh_top[u][2], c0, c1, c2);
+                }
+                tw->cta_top3[blockIdx.x * 3 + 0] = c0;
+                tw->cta_top3[blockIdx.x * 3 + 1] = c1;
+                tw->cta_top3[blockIdx.x * 3 + 2] = c2;
+                if (c0 != 0ull) {
+                    atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
+                              static_cast<unsigned long long>(c0));
                 }
             }
-            int best_i = 0;
-            for (int i = 1; i < tw->front_len; ++i) {
-                if (tw->front[i].reach > tw->front[best_i].reach) best_i = i;
-            }
-            const FrontierItem pick = tw->front[best_i];
-            tw->front[best_i] = tw->front[--tw->front_len];
-            const int nxt = step + 1;
-            tw->node_tok[nxt] = pick.tok;
-            tw->node_row[nxt] = pick.fold_row;
-            tw->node_parent[nxt] = pick.parent;
-            tw->node_depth[nxt] = pick.depth;
-            tw->node_mask[nxt] = static_cast<uint8_t>(tw->node_mask[pick.parent] | (1u << nxt));
-            tw->node_reach[nxt] = pick.reach;
-            tw->node_raw_p[nxt] = pick.raw_p;
-        }
-        if (step < k_gamma - 1) grid_barrier(bar, gridDim.x, gen);
-        } else {
-        const bool store_logit = !is_greedy || (step == k_gamma - 1);
-        float m_local = -INFINITY;
-        float l_local = 0.0f;
-        uint64_t best = 0ull;
+            grid_barrier(bar, gridDim.x, gen);
 
-        auto score_candidate = [&](int at, int k, int fold_row, float acc) {
-            const float bias = round_bf16(
-                __fadd_rn(bf16_bits_to_f32(__ldg(fold_b + fold_row)), round_bf16(acc)));
-            const float t = round_bf16(__fadd_rn(__ldg(cand_val + at), bias));
-            const float logit = round_bf16(__fmul_rn(30.0f, tanh_approx(__fdiv_rn(t, 30.0f))));
-            if (store_logit) {
-                cand_logits[at] = logit;
-            } else if (logit > m_local) {
-                l_local = m_local == -INFINITY ? 1.0f : (l_local * __expf(m_local - logit) + 1.0f);
-                m_local = logit;
-            } else {
-                l_local += __expf(logit - m_local);
-            }
-            float score = logit;
-            if (!is_greedy) {
-                score = __fadd_rn(__fdiv_rn(logit, fmaxf(temp, 1e-6f)),
-                                  gumbel(p->seed, p->draws, static_cast<uint32_t>(step),
-                                         static_cast<uint32_t>(k)));
-            }
-            const uint64_t pk = pack_argmax(score, static_cast<uint32_t>(k));
-            if (pk > best) best = pk;
-        };
-
-        constexpr int k_groups = k_is_int8 ? 16 : 8;
-        const int g_local = k_is_int8 ? (threadIdx.x >> 4) : warp_local;
-        const int g_lane = k_is_int8 ? (threadIdx.x & 15) : lane;
-        markov_eval_candidates<k_is_int8>(step, g_local, g_lane, n_ctas, latent, fold_w,
-                                          fold_scales, cand_row, score_candidate);
-        if (g_lane == 0) sh_pick[g_local] = best;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            uint64_t cta_best = sh_pick[0];
-#pragma unroll
-            for (int u = 1; u < k_groups; ++u) {
-                if (sh_pick[u] > cta_best) cta_best = sh_pick[u];
-            }
-            if (cta_best != 0ull) {
-                atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
-                          static_cast<unsigned long long>(cta_best));
-            }
-        }
-        grid_barrier(bar, gridDim.x, gen);
-
-        if (is_greedy && step < k_gamma - 1) {
             markov_accum_softmax_sum<k_groups>(g_local, g_lane, m_local, l_local,
                                                unpack_argmax_score(picks[step]), scratch,
                                                &sum_buf[step]);
-        }
+            grid_barrier(bar, gridDim.x, gen);
+
+            if (blockIdx.x == 0 && threadIdx.x == 0) {
+                uint64_t g0 = 0ull, g1 = 0ull, g2 = 0ull;
+                for (int b = 0; b < n_ctas * 3; ++b) push_top3(tw->cta_top3[b], g0, g1, g2);
+                const float m_all = unpack_argmax_score(picks[step]);
+                const float inv_sum = 1.0f / fmaxf(sum_buf[step], 1e-12f);
+                const float par_reach = tw->node_reach[step];
+                const int cdepth = cur_depth + 1;
+                const uint64_t g_arr[3] = {g0, g1, g2};
+                for (int r = 0; r < 3; ++r) {
+                    if (g_arr[r] == 0ull) break;
+                    const int k_idx = static_cast<int>(unpack_argmax_index(g_arr[r]));
+                    const float prob = __expf(unpack_argmax_score(g_arr[r]) - m_all) * inv_sum;
+                    if (r > 0 && prob < 0.15f) continue;
+                    const float cal = (r == 0) ? (prob * (0.45f + 0.55f * prob))
+                                               : (prob * (0.28f + 0.42f * prob));
+                    if (tw->front_len < 24) {
+                        const int at = cur_depth * k_candidates + k_idx;
+                        tw->front[tw->front_len++] = FrontierItem{
+                            par_reach * cal,
+                            prob,
+                            cand_idx[at],
+                            cand_row[at],
+                            static_cast<int8_t>(step),
+                            static_cast<int8_t>(cdepth),
+                        };
+                    }
+                }
+                int best_i = 0;
+                for (int i = 1; i < tw->front_len; ++i) {
+                    if (tw->front[i].reach > tw->front[best_i].reach) best_i = i;
+                }
+                const FrontierItem pick = tw->front[best_i];
+                tw->front[best_i] = tw->front[--tw->front_len];
+                const int nxt = step + 1;
+                tw->node_tok[nxt] = pick.tok;
+                tw->node_row[nxt] = pick.fold_row;
+                tw->node_parent[nxt] = pick.parent;
+                tw->node_depth[nxt] = pick.depth;
+                tw->node_mask[nxt] = static_cast<uint8_t>(tw->node_mask[pick.parent] | (1u << nxt));
+                tw->node_reach[nxt] = pick.reach;
+                tw->node_raw_p[nxt] = pick.raw_p;
+            }
+            if (step < k_gamma - 1) grid_barrier(bar, gridDim.x, gen);
+        } else {
+            const bool store_logit = !is_greedy || (step == k_gamma - 1);
+            uint64_t best = 0ull;
+            auto score_candidate = [&](int at, int k, int fold_row, float acc) {
+                const float logit =
+                    compute_cand_logit<true>(__ldg(cand_val + at), __ldg(fold_b + fold_row), acc);
+                if (store_logit) {
+                    cand_logits[at] = logit;
+                } else {
+                    online_softmax_update(logit, m_local, l_local);
+                }
+                float score = logit;
+                if (!is_greedy) {
+                    score = __fadd_rn(__fdiv_rn(logit, fmaxf(temp, 1e-6f)),
+                                      gumbel(p->seed, p->draws, static_cast<uint32_t>(step),
+                                             static_cast<uint32_t>(k)));
+                }
+                const uint64_t pk = pack_argmax(score, static_cast<uint32_t>(k));
+                if (pk > best) best = pk;
+            };
+            markov_eval_candidates<k_is_int8>(step, g_local, g_lane, n_ctas, latent, fold_w,
+                                              fold_scales, cand_row, score_candidate);
+            if (g_lane == 0) sh_pick[g_local] = best;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                uint64_t cta_best = sh_pick[0];
+#pragma unroll
+                for (int u = 1; u < k_groups; ++u) {
+                    if (sh_pick[u] > cta_best) cta_best = sh_pick[u];
+                }
+                if (cta_best != 0ull) {
+                    atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
+                              static_cast<unsigned long long>(cta_best));
+                }
+            }
+            grid_barrier(bar, gridDim.x, gen);
+
+            if (is_greedy && step < k_gamma - 1) {
+                markov_accum_softmax_sum<k_groups>(g_local, g_lane, m_local, l_local,
+                                                   unpack_argmax_score(picks[step]), scratch,
+                                                   &sum_buf[step]);
+            }
         }
     }
 
     if constexpr (k_tree) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        for (int i = 0; i < k_block_tokens; ++i) {
-            sh_tp.tokens[i] = tw->node_tok[i];
-            sh_tp.mask[i] = tw->node_mask[i];
-            sh_tp.pos_delta[i] = tw->node_depth[i];
-            sh_tp.parent[i] = tw->node_parent[i];
-            sh_tp.reach_prob[i] = tw->node_reach[i];
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            for (int i = 0; i < k_block_tokens; ++i) {
+                sh_tp.tokens[i] = tw->node_tok[i];
+                sh_tp.mask[i] = tw->node_mask[i];
+                sh_tp.pos_delta[i] = tw->node_depth[i];
+                sh_tp.parent[i] = tw->node_parent[i];
+                sh_tp.reach_prob[i] = tw->node_reach[i];
+            }
+            sync_linear_from_tree(sh_tp, tw->node_raw_p, min_confidence, tokens, confidences);
+            finalize_tree_plan(sh_tp, confidences, p->pos, min_confidence);
+            *tree_out = sh_tp;
+            for (int i = 0; i < k_gamma; ++i) {
+                qstats[2 * i] = 0.0f;
+                qstats[2 * i + 1] = 0.0f;
+            }
+            p->draws += 1;
+            p->round_start = p->pos;
         }
-        sync_linear_from_tree(sh_tp, tw->node_raw_p, min_confidence, tokens, confidences);
-        finalize_tree_plan(sh_tp, confidences, p->pos, min_confidence);
-        *tree_out = sh_tp;
-        for (int i = 0; i < k_gamma; ++i) {
-            qstats[2 * i] = 0.0f;
-            qstats[2 * i + 1] = 0.0f;
-        }
-        p->draws += 1;
-        p->round_start = p->pos;
-    }
-    } else {
-    if (is_greedy) {
+    } else if (is_greedy) {
         if (blockIdx.x == 0) {
             const int t = threadIdx.x;
             constexpr int k_per = k_candidates / 256;
@@ -1092,9 +1051,7 @@ __global__ void __launch_bounds__(256, 2)
             const float s_last = block_reduce_sum(sum_e, scratch);
             if (t < k_gamma) {
                 const float s_all = t < k_gamma - 1 ? sum_buf[t] : s_last;
-                const float prob = 1.0f / s_all;
-                confidences[t] =
-                    min_confidence >= 0.0f ? (prob > min_confidence ? 1.0f : 0.0f) : prob;
+                confidences[t] = threshold_conf(1.0f / s_all, min_confidence);
                 qstats[2 * t] = 0.0f;
                 qstats[2 * t + 1] = 0.0f;
                 const int best_k = static_cast<int>(unpack_argmax_index(picks[t]));
@@ -1105,10 +1062,7 @@ __global__ void __launch_bounds__(256, 2)
                 }
             }
         }
-        return;
-    }
-
-    if (static_cast<int>(blockIdx.x) < k_gamma) {
+    } else if (static_cast<int>(blockIdx.x) < k_gamma) {
         const int i = static_cast<int>(blockIdx.x);
         const int t = threadIdx.x;
         constexpr int k_per = k_candidates / 256;
@@ -1149,8 +1103,7 @@ __global__ void __launch_bounds__(256, 2)
         for (int m = 0; m < k_per; ++m) qsum += expf(__fsub_rn(xv[m], qm));
         const float qs = block_reduce_sum(qsum, scratch);
         if (t == 0) {
-            const float prob = 1.0f / s_all;
-            confidences[i] = min_confidence >= 0.0f ? (prob > min_confidence ? 1.0f : 0.0f) : prob;
+            confidences[i] = threshold_conf(1.0f / s_all, min_confidence);
             qstats[2 * i] = qm;
             qstats[2 * i + 1] = qs;
             const int best_k = static_cast<int>(unpack_argmax_index(picks[i]));
@@ -1164,7 +1117,6 @@ __global__ void __launch_bounds__(256, 2)
                 }
             }
         }
-    }
     }
 }
 
@@ -1467,17 +1419,9 @@ __global__ void __launch_bounds__(32)
     }
 
     const bool suffix_changed = changed;
-    if (!changed && !binary_conf) {
-        if (nn_lead == 2 && dc[0] * dc[1] * (1.0f + dc[2]) < 0.84f) {
-            dc[1] = 0.0f;
-            changed = true;
-        } else if (nn_lead == 4) {
-            const float tail = 1.0f + dc[4] * (1.0f + dc[5] * (1.0f + dc[6]));
-            if (dc[0] * dc[1] * dc[2] * dc[3] * tail < 0.62f) {
-                dc[3] = 0.0f;
-                changed = true;
-            }
-        }
+    if (!changed && !binary_conf && should_prune_lead(nn_lead, dc)) {
+        dc[nn_lead - 1] = 0.0f;
+        changed = true;
     }
 
     if (changed) {
@@ -1686,15 +1630,11 @@ void markov_logits(int step, const void* fold_w, const float* fold_scales,
                  "draft::markov_logits: null pointer");
     const dim3 grid(k_candidates * 32 / 256);
     const dim3 block(256);
-    if (fold_scales != nullptr) {
-        launch_pdl(markov_logits_kernel<true>, grid, block, stream, enable_pdl, step, fold_w,
-                   fold_scales, fold_b_bf16, cand_val, cand_idx, latent_bf16, p, cand_logits,
-                   picks);
-    } else {
-        launch_pdl(markov_logits_kernel<false>, grid, block, stream, enable_pdl, step, fold_w,
-                   fold_scales, fold_b_bf16, cand_val, cand_idx, latent_bf16, p, cand_logits,
-                   picks);
-    }
+    dispatch_bool(fold_scales != nullptr, [&](auto i8_c) {
+        launch_pdl(markov_logits_kernel<decltype(i8_c)::value>, grid, block, stream, enable_pdl,
+                   step, fold_w, fold_scales, fold_b_bf16, cand_val, cand_idx, latent_bf16, p,
+                   cand_logits, picks);
+    });
 }
 
 void markov_finish(const int32_t* cand_idx, const float* cand_logits, const uint64_t* picks,
@@ -1742,22 +1682,17 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                  "draft::markov_decode: null pointer");
     const dim3 grid(static_cast<unsigned>(grid_ctas));
     const dim3 block(256);
-    auto run = [&](auto i8_tag, auto tree_tag) {
-        launch_pdl(markov_decode_kernel<decltype(i8_tag)::value, decltype(tree_tag)::value>, grid,
-                   block, stream, enable_pdl, rnn_w_bf16, rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16,
-                   tok_to_row, part_f32, fold_w, fold_scales, fold_b_bf16, cand_val, cand_idx,
-                   cand_row, state_bf16, latent_bf16, cand_logits, picks, prev_cand, draft_logits,
-                   logits_stride_elems, tokens, confidences, qstats, p, barrier_ws, min_confidence,
-                   tree_out, static_cast<TreeWs*>(tree_ws));
-    };
     const bool use_tree = (tree_out != nullptr && tree_ws != nullptr);
-    if (fold_scales != nullptr) {
-        if (use_tree) run(std::true_type{}, std::true_type{});
-        else run(std::true_type{}, std::false_type{});
-    } else {
-        if (use_tree) run(std::false_type{}, std::true_type{});
-        else run(std::false_type{}, std::false_type{});
-    }
+    dispatch_bool(fold_scales != nullptr, [&](auto i8_c) {
+        dispatch_bool(use_tree, [&](auto tree_c) {
+            launch_pdl(markov_decode_kernel<decltype(i8_c)::value, decltype(tree_c)::value>, grid,
+                       block, stream, enable_pdl, rnn_w_bf16, rnn_b_bf16, w1_rows_bf16,
+                       w1_anchor_bf16, tok_to_row, part_f32, fold_w, fold_scales, fold_b_bf16,
+                       cand_val, cand_idx, cand_row, state_bf16, latent_bf16, cand_logits, picks,
+                       prev_cand, draft_logits, logits_stride_elems, tokens, confidences, qstats, p,
+                       barrier_ws, min_confidence, tree_out, static_cast<TreeWs*>(tree_ws));
+        });
+    });
 }
 
 void suffix_update_bulk(const GpuSuffixState& st, const int32_t* tokens_dev, int count,

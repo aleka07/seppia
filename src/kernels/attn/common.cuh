@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::attn::detail {
 
@@ -43,6 +44,70 @@ inline constexpr float k_rsqrt_d = 0.08838834764831845f;
 inline constexpr float k_q_scale = k_rsqrt_d * k_log2e;
 inline constexpr float k_neg_init = -1e30f;
 inline constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
+inline constexpr float k_inv_3 = 1.0f / 3.0f;
+
+template <class Fn>
+inline void dispatch_bool(bool flag, Fn&& fn) {
+    if (flag) fn(std::true_type{});
+    else fn(std::false_type{});
+}
+
+template <int MinM, int MaxM, class Fn>
+inline void dispatch_m(int m, const char* msg, Fn&& fn) {
+    auto step = [&]<int Cur>(auto&& self, std::integral_constant<int, Cur>) {
+        if (m == Cur) {
+            fn(std::integral_constant<int, Cur>{});
+        } else if constexpr (Cur < MaxM) {
+            self(self, std::integral_constant<int, Cur + 1>{});
+        } else {
+            SEPPIA_CHECK(false, msg);
+        }
+    };
+    step(step, std::integral_constant<int, MinM>{});
+}
+
+template <class Kernel>
+inline void configure_max_smem(Kernel fn, std::size_t smem_bytes) {
+    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(smem_bytes)));
+    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared));
+}
+
+template <class Kernel>
+inline int cached_occupancy_blocks(Kernel fn, std::size_t smem_bytes, int threads) {
+    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(smem_bytes)));
+    int per_sm = 1;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, threads, smem_bytes));
+    return per_sm > 1 ? per_sm : 1;
+}
+
+inline uint64_t pack_strict_path(const uint8_t* path, int m, int path_len, const char* tag,
+                                 bool* identity = nullptr) {
+    uint64_t pack = 0ULL;
+    bool id = true;
+    for (int k = 0; k < path_len; ++k) {
+        SEPPIA_CHECK(path[k] < m, tag);
+        SEPPIA_CHECK(k == 0 || path[k] > path[k - 1], tag);
+        if (path[k] != k) id = false;
+        pack |= static_cast<uint64_t>(path[k]) << (8 * k);
+    }
+    if (identity != nullptr) *identity = id;
+    return pack;
+}
+
+__device__ __forceinline__ void load_bf16x4(const uint16_t* p, float (&f)[4]) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    f[0] = bf16_lo_to_f32(u.x);
+    f[1] = bf16_hi_to_f32(u.x);
+    f[2] = bf16_lo_to_f32(u.y);
+    f[3] = bf16_hi_to_f32(u.y);
+}
+
+__device__ __forceinline__ void store_bf16x4(uint16_t* p, const float (&f)[4]) {
+    *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]));
+}
 
 __device__ __forceinline__ uint32_t atomic_add_acq_rel(uint32_t* addr, uint32_t val) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -56,7 +121,6 @@ __device__ __forceinline__ uint32_t atomic_add_acq_rel(uint32_t* addr, uint32_t 
     return atomicAdd(addr, val);
 #endif
 }
-inline constexpr float k_inv_3 = 1.0f / 3.0f;
 
 __host__ __device__ constexpr std::size_t part_bytes(int max_m) noexcept {
     return static_cast<std::size_t>(k_hkv) * k_max_splits * k_gqa * max_m * k_pstr * sizeof(float);
@@ -194,6 +258,38 @@ __device__ __forceinline__ uint2 ld_kv8(const void* ptr, uint64_t pol) {
 }
 
 // Explicit __fadd_rn / __fmul_rn prevents FMA contraction so conv matches PyTorch bit-for-bit.
+__device__ __forceinline__ float conv_tap4_full(const float (&v)[4], const float (&w)[4],
+                                                const float (&d)[4]) {
+    float o = 0.0f;
+#pragma unroll
+    for (int lag = 0; lag < 4; ++lag) {
+        o = __fadd_rn(o, __fmul_rn(__fadd_rn(w[lag], d[lag]), v[lag]));
+    }
+    return round_bf16(__fmul_rn(__fadd_rn(o, v[0]), k_inv_3));
+}
+
+__device__ __forceinline__ float conv_tap4_sliding(const float (&v)[4], float4 wc) {
+    float o = __fmul_rn(wc.x, v[3]);
+    o = __fadd_rn(o, __fmul_rn(wc.y, v[2]));
+    o = __fadd_rn(o, __fmul_rn(wc.z, v[1]));
+    o = __fadd_rn(o, __fmul_rn(wc.w, v[0]));
+    return round_bf16(__fmul_rn(__fadd_rn(o, v[0]), k_inv_sqrt5));
+}
+
+template <bool Full>
+__device__ __forceinline__ float conv_tap4_smem(const float (&v)[4], const float* w,
+                                                const float* dyn, int kv, int ch, int m) {
+    if constexpr (Full) {
+        const float* wk = w + kv * 4 * k_d + ch;
+        const float* dk = dyn + (m * 2 + kv) * 4;
+        const float wv[4] = {wk[0 * k_d], wk[1 * k_d], wk[2 * k_d], wk[3 * k_d]};
+        const float dv[4] = {dk[0], dk[1], dk[2], dk[3]};
+        return conv_tap4_full(v, wv, dv);
+    } else {
+        return conv_tap4_sliding(v, *reinterpret_cast<const float4*>(w + (kv * k_d + ch) * 4));
+    }
+}
+
 template <int M, bool Full>
 __device__ __forceinline__ void owner_conv(const float* st, const float* x, const float* w,
                                            const float* dyn, float* nkf, float* nst, int tid) {
@@ -207,24 +303,8 @@ __device__ __forceinline__ void owner_conv(const float* st, const float* x, cons
         for (int m = 0; m < M; ++m) e[3 + m] = x[(m * 2 + kv) * k_d + ch];
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            float y;
-            if constexpr (Full) {
-                float o = 0.0f;
-#pragma unroll
-                for (int lag = 0; lag < 4; ++lag) {
-                    o = __fadd_rn(o, __fmul_rn(__fadd_rn(w[(kv * 4 + lag) * k_d + ch],
-                                                         dyn[(m * 2 + kv) * 4 + lag]),
-                                               e[m + 3 - lag]));
-                }
-                y = __fmul_rn(__fadd_rn(o, e[m + 3]), k_inv_3);
-            } else {
-                const float* wc = w + (kv * k_d + ch) * 4;
-                float o = __fmul_rn(wc[0], e[m]);
-#pragma unroll
-                for (int j = 1; j < 4; ++j) o = __fadd_rn(o, __fmul_rn(wc[j], e[m + j]));
-                y = __fmul_rn(__fadd_rn(o, e[m + 3]), k_inv_sqrt5);
-            }
-            nkf[(kv * M + m) * k_d + ch] = round_bf16(y);
+            const float v[4] = {e[m + 3], e[m + 2], e[m + 1], e[m]};
+            nkf[(kv * M + m) * k_d + ch] = conv_tap4_smem<Full>(v, w, dyn, kv, ch, m);
         }
 #pragma unroll
         for (int i = 0; i < 3; ++i) nst[(i * 2 + kv) * k_d + ch] = e[M + i];
@@ -266,7 +346,7 @@ struct TreePack {
     }
 };
 
-// Explicit __fadd_rn / __fmul_rn prevents FMA contraction; reads st/x directly from SMEM to avoid local array spills.
+// Reads st/x directly from SMEM (no local tap array) to avoid register spills when indexing by tree ancestors.
 template <int M, bool Full>
 __device__ __forceinline__ void owner_conv_tree(const float* st, const float* x, const float* w,
                                                 const float* dyn, float* nkf, int tid,
@@ -282,10 +362,7 @@ __device__ __forceinline__ void owner_conv_tree(const float* st, const float* x,
         for (int m = 0; m < M; ++m) {
             uint32_t anc =
                 static_cast<uint32_t>((tmask_pack >> (m * 8)) & 0xFFu) & ((1u << m) - 1u);
-            const int i0 = 3 + m;
-            int i1 = 2;
-            int i2 = 1;
-            int i3 = 0;
+            int i1 = 2, i2 = 1, i3 = 0;
             if (anc != 0u) {
                 const int p1 = 31 - __clz(anc);
                 i1 = 3 + p1;
@@ -300,28 +377,8 @@ __device__ __forceinline__ void owner_conv_tree(const float* st, const float* x,
                     i3 = 1;
                 }
             }
-            const float v0 = load_e(i0);
-            const float v1 = load_e(i1);
-            const float v2 = load_e(i2);
-            const float v3 = load_e(i3);
-            float y;
-            if constexpr (Full) {
-                const float* wk = w + kv * 4 * k_d + ch;
-                const float* dk = dyn + (m * 2 + kv) * 4;
-                float o = __fmul_rn(__fadd_rn(wk[0 * k_d], dk[0]), v0);
-                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[1 * k_d], dk[1]), v1));
-                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[2 * k_d], dk[2]), v2));
-                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[3 * k_d], dk[3]), v3));
-                y = __fmul_rn(__fadd_rn(o, v0), k_inv_3);
-            } else {
-                const float* wc = w + (kv * k_d + ch) * 4;
-                float o = __fmul_rn(wc[0], v3);
-                o = __fadd_rn(o, __fmul_rn(wc[1], v2));
-                o = __fadd_rn(o, __fmul_rn(wc[2], v1));
-                o = __fadd_rn(o, __fmul_rn(wc[3], v0));
-                y = __fmul_rn(__fadd_rn(o, v0), k_inv_sqrt5);
-            }
-            nkf[(kv * M + m) * k_d + ch] = round_bf16(y);
+            const float v[4] = {load_e(3 + m), load_e(i1), load_e(i2), load_e(i3)};
+            nkf[(kv * M + m) * k_d + ch] = conv_tap4_smem<Full>(v, w, dyn, kv, ch, m);
         }
     }
 }
@@ -329,6 +386,95 @@ __device__ __forceinline__ void owner_conv_tree(const float* st, const float* x,
 __device__ __forceinline__ float sigmoid_fast(float x) {
     return 1.0f / (1.0f + ex2_approx_ftz(-x * k_log2e));
 }
+
+__device__ __forceinline__ void store_gated_bf16x4(float4 o, float scale, float4 gl,
+                                                   __nv_bfloat16* dst) {
+    const float y0 = round_bf16(o.x * scale) * sigmoid_fast(gl.x);
+    const float y1 = round_bf16(o.y * scale) * sigmoid_fast(gl.y);
+    const float y2 = round_bf16(o.z * scale) * sigmoid_fast(gl.z);
+    const float y3 = round_bf16(o.w * scale) * sigmoid_fast(gl.w);
+    *reinterpret_cast<uint2*>(dst) = make_uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
+}
+
+__device__ __forceinline__ void store_conv_state(const float* nst, float* conv_k, float* conv_v,
+                                                 int g, int tid) {
+    for (int idx = tid; idx < 3 * 2 * k_d; idx += k_nt) {
+        const int i = idx / (2 * k_d);
+        const int kv = (idx / k_d) % 2;
+        const int ch = idx % k_d;
+        (kv ? conv_v : conv_k)[i * k_conv_c + g * k_d + ch] = nst[idx];
+    }
+}
+
+template <int M, bool Full, bool F8, int Nt, class CacheT>
+__device__ __forceinline__ void write_new_kv_rows(const __nv_bfloat16 (*s_nkv)[M][k_d], CacheT* kc,
+                                                  CacheT* vc, int g, int p0, int tid) {
+    for (int idx = tid; idx < 2 * M * 16; idx += Nt) {
+        const int kv = idx / (M * 16);
+        const int m = (idx / 16) % M;
+        const int c8 = idx % 16;
+        const int row = Full ? (p0 + m) : ((p0 + m) & (k_window - 1));
+        const uint4 u = reinterpret_cast<const uint4*>(&s_nkv[kv][m][0])[c8];
+        CacheT* const dst = (kv ? vc : kc) + (static_cast<std::size_t>(row) * k_hkv + g) * k_d;
+        if constexpr (F8) {
+            float f[8];
+            unpack_bf16x8(u, f);
+            reinterpret_cast<uint2*>(dst)[c8] = make_uint2(
+                fp8x::f32x4_to_e4m3x4(f[0], f[1], f[2], f[3]),
+                fp8x::f32x4_to_e4m3x4(f[4], f[5], f[6], f[7]));
+        } else {
+            reinterpret_cast<uint4*>(dst)[c8] = u;
+        }
+    }
+}
+
+__device__ __forceinline__ bool split_barrier_last(uint32_t* counter, int splits, int tid,
+                                                   uint32_t& s_last) {
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        s_last = (atomic_add_acq_rel(counter, 1u) == static_cast<uint32_t>(splits - 1)) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!s_last) return false;
+    if (tid == 0) *counter = 0u;
+    return true;
+}
+
+#if __CUDA_ARCH__ >= 900
+template <int Rows>
+__device__ __forceinline__ void cluster_reduce_decode(const float* part, const float* s_sink,
+                                                      const float* s_gate, __nv_bfloat16* out,
+                                                      int g, int rank, int cs, int tid) {
+    constexpr int k_od = k_d / k_cs;
+    if (tid >= Rows * k_od) return;
+    const int row = tid / k_od;
+    const int dim = rank * k_od + tid % k_od;
+    const float* src = part + static_cast<std::size_t>(g * cs) * Rows * k_pstr + row * k_pstr;
+    float2 ml[k_cs];
+    float ov[k_cs];
+#pragma unroll
+    for (int q = 0; q < k_cs; ++q) {
+        ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * Rows * k_pstr + k_d));
+        ov[q] = __ldcg(src + q * Rows * k_pstr + dim);
+    }
+    const float sink = s_sink[row] * k_log2e;
+    float mx = sink;
+#pragma unroll
+    for (int q = 0; q < k_cs; ++q) mx = fmaxf(mx, ml[q].x);
+    float l = ex2_approx_ftz(sink - mx);
+    float a = 0.0f;
+#pragma unroll
+    for (int q = 0; q < k_cs; ++q) {
+        const float f = ex2_approx_ftz(ml[q].x - mx);
+        l += ml[q].y * f;
+        a = fmaf(ov[q], f, a);
+    }
+    const float gate = sigmoid_fast(s_gate[tid]);
+    out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d + (g * k_gqa + row % k_gqa) * k_d + dim] =
+        __float2bfloat16_rn(round_bf16(a / l) * gate);
+}
+#endif
 
 __device__ __forceinline__ void merge_split_weights_16(const float* src, int row_stride, int cs,
                                                        int q, float sink, float* dst_row) {
@@ -393,6 +539,74 @@ struct DecodeBaseParams {
     int cs;
     int use_cluster;
 };
+
+template <bool Full>
+__device__ __forceinline__ void stage_decode_weights(const DecodeBaseParams& p, int g, int tid,
+                                                     bool owner, float* s_qs, float* s_rs,
+                                                     float* s_w) {
+    for (int i = tid; i < k_gqa * k_d / 4; i += k_nt) {
+        cp_ca16(s_qs + 4 * i, p.q_scale + g * k_gqa * k_d + 4 * i);
+    }
+    for (int i = tid; i < k_gqa * k_rel_dim / 4; i += k_nt) {
+        cp_ca16(s_rs + 4 * i, p.r_scale + g * k_gqa * k_rel_dim + 4 * i);
+    }
+    if (owner) {
+        for (int i = tid; i < 2 * k_d; i += k_nt) {
+            const int kv = i / k_d;
+            const int q = i % k_d;
+            const float* w = kv ? p.v_conv : p.k_conv;
+            cp_ca16(s_w + 4 * i,
+                    Full ? (w + (q / (k_d / 4)) * k_conv_c + g * k_d + 4 * (q % (k_d / 4)))
+                         : (w + (g * k_d + q) * 4));
+        }
+    }
+}
+
+template <int M, bool Full>
+__device__ __forceinline__ void stage_decode_inputs(const DecodeBaseParams& p, int proj_cols, int g,
+                                                    int tid, bool owner, float* s_q, float* s_rel,
+                                                    float* s_sink, float* s_st, float* s_x,
+                                                    float* s_dyn) {
+    constexpr int k_rows = k_gqa * M;
+    for (int i = tid; i < M * k_gqa * k_d / 4; i += k_nt) {
+        cp_ca16(s_q + 4 * i,
+                p.proj + static_cast<std::size_t>(i / (k_gqa * k_d / 4)) * proj_cols +
+                    g * k_gqa * k_d + 4 * (i % (k_gqa * k_d / 4)));
+    }
+    for (int i = tid; i < M * k_gqa * k_rel_dim / 4; i += k_nt) {
+        cp_ca16(s_rel + 4 * i,
+                p.proj + static_cast<std::size_t>(i / (k_gqa * k_rel_dim / 4)) * proj_cols +
+                    k_off_rel + g * k_gqa * k_rel_dim + 4 * (i % (k_gqa * k_rel_dim / 4)));
+    }
+    for (int i = tid; i < k_rows; i += k_nt) {
+        cp_ca4(s_sink + i,
+               p.proj + static_cast<std::size_t>(i / k_gqa) * proj_cols + k_off_sink +
+                   g * k_gqa + (i % k_gqa));
+    }
+    if (owner) {
+        for (int i = tid; i < 3 * 2 * k_d / 4; i += k_nt) {
+            const int j = i / (2 * k_d / 4);
+            const int kv = (i / (k_d / 4)) % 2;
+            const int q = i % (k_d / 4);
+            cp_ca16(s_st + 4 * i, (kv ? p.conv_v : p.conv_k) + j * k_conv_c + g * k_d + 4 * q);
+        }
+        for (int i = tid; i < M * 2 * k_d / 4; i += k_nt) {
+            const int m = i / (2 * k_d / 4);
+            const int kv = (i / (k_d / 4)) % 2;
+            const int q = i % (k_d / 4);
+            cp_ca16(s_x + 4 * i,
+                    p.proj + static_cast<std::size_t>(m) * proj_cols + (kv ? k_off_v : k_off_k) +
+                        g * k_d + 4 * q);
+        }
+        if constexpr (Full) {
+            for (int i = tid; i < M * 2; i += k_nt) {
+                cp_ca16(s_dyn + 4 * i,
+                        p.proj + static_cast<std::size_t>(i / 2) * proj_cols +
+                            ((i % 2) ? k_off_vdyn : k_off_kdyn) + g * 4);
+            }
+        }
+    }
+}
 
 inline void fill_decode_base(DecodeBaseParams& p, const Decode& args, bool full, int cs,
                              bool use_cluster) noexcept {

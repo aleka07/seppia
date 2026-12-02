@@ -224,25 +224,21 @@ __global__ void __launch_bounds__(k_attn_threads)
         auto store_fp8 = [&](const Fp8TileRegs& src, int buf) {
             const int key_local = tid >> 3;
             const int piece = tid & 7;
-            const uint32_t kw[4] = {src.k.x, src.k.y, src.k.z, src.k.w};
-            const uint32_t vw[4] = {src.v.x, src.v.y, src.v.z, src.v.w};
-            uint32_t kb[8];
-            uint32_t vb[8];
+            auto unpack_store = [&](const uint4& raw, uint16_t* dst) {
+                const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+                uint32_t b[8];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                kb[2 * i] = fp8x::e4m3x2_to_bf16x2(kw[i]);
-                kb[2 * i + 1] = fp8x::e4m3x2_to_bf16x2(kw[i] >> 16);
-                vb[2 * i] = fp8x::e4m3x2_to_bf16x2(vw[i]);
-                vb[2 * i + 1] = fp8x::e4m3x2_to_bf16x2(vw[i] >> 16);
-            }
-            *reinterpret_cast<uint4*>(&kt[buf][swizzle_chunk<16>(key_local, 2 * piece)]) =
-                make_uint4(kb[0], kb[1], kb[2], kb[3]);
-            *reinterpret_cast<uint4*>(&kt[buf][swizzle_chunk<16>(key_local, 2 * piece + 1)]) =
-                make_uint4(kb[4], kb[5], kb[6], kb[7]);
-            *reinterpret_cast<uint4*>(&vt[buf][swizzle_chunk<16>(key_local, 2 * piece)]) =
-                make_uint4(vb[0], vb[1], vb[2], vb[3]);
-            *reinterpret_cast<uint4*>(&vt[buf][swizzle_chunk<16>(key_local, 2 * piece + 1)]) =
-                make_uint4(vb[4], vb[5], vb[6], vb[7]);
+                for (int i = 0; i < 4; ++i) {
+                    b[2 * i] = fp8x::e4m3x2_to_bf16x2(w[i]);
+                    b[2 * i + 1] = fp8x::e4m3x2_to_bf16x2(w[i] >> 16);
+                }
+                *reinterpret_cast<uint4*>(dst + swizzle_chunk<16>(key_local, 2 * piece)) =
+                    make_uint4(b[0], b[1], b[2], b[3]);
+                *reinterpret_cast<uint4*>(dst + swizzle_chunk<16>(key_local, 2 * piece + 1)) =
+                    make_uint4(b[4], b[5], b[6], b[7]);
+            };
+            unpack_store(src.k, kt[buf]);
+            unpack_store(src.v, vt[buf]);
         };
 
         Fp8TileRegs ra;

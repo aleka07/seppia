@@ -96,13 +96,11 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
         const int row_idx = rw + r;
         float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (row_idx < rows) {
-            const uint2 u = *reinterpret_cast<const uint2*>(
-                q_ptr + (static_cast<std::size_t>(row_idx / k_gqa) * k_hq + g * k_gqa + (row_idx % k_gqa)) * k_d +
-                4 * lane);
-            x[0] = bf16_lo_to_f32(u.x);
-            x[1] = bf16_hi_to_f32(u.x);
-            x[2] = bf16_lo_to_f32(u.y);
-            x[3] = bf16_hi_to_f32(u.y);
+            load_bf16x4(
+                reinterpret_cast<const uint16_t*>(q_ptr) +
+                    (static_cast<std::size_t>(row_idx / k_gqa) * k_hq + g * k_gqa + (row_idx % k_gqa)) * k_d +
+                    4 * lane,
+                x);
         }
         rotate_row(x, lane);
         const float qs = store_f16_row(x, qh + r * L::k_qhs, lane);
@@ -408,12 +406,7 @@ template <class Codec, bool FusedRel, int Nt>
 void launch_prefill_lb(const Prefill& args, cudaStream_t stream) {
     using L = PfLbSmem<Codec, FusedRel, Nt>;
     static const bool attr_ok = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(lb_prefill_kernel<Codec, FusedRel, Nt>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(L::k_bytes)));
-        CUDA_CHECK(cudaFuncSetAttribute(lb_prefill_kernel<Codec, FusedRel, Nt>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout,
-                                        cudaSharedmemCarveoutMaxShared));
+        configure_max_smem(lb_prefill_kernel<Codec, FusedRel, Nt>, L::k_bytes);
         return true;
     }();
     (void)attr_ok;
@@ -430,7 +423,7 @@ void prefill_lb(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& 
     (void)paths;
     dispatch_lb_format(args.format, [&](auto codec_tag) {
         using Codec = decltype(codec_tag);
-        if (Codec::k_aux_block_bytes == 0 && args.aux != nullptr) {
+        if (args.aux != nullptr) {
             if constexpr (Codec::k_key_block_bytes == kvf::i8::k_bytes) {
                 if (facts.sms > 0 && facts.sms < 100 && args.tokens >= 512) {
                     launch_prefill_lb<Codec, true, 320>(args, stream);
