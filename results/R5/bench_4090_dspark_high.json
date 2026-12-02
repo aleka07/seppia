@@ -1,0 +1,75 @@
+{
+  "bench": "llm-serving-bench v3.3",
+  "model_id": "inkling-2-mini",
+  "gpu_name": "NVIDIA GeForce RTX 4090",
+  "max_ctx_tokens": 512000,
+  "bench_dir": "/home/lurenss/.cache/llm-serving-bench",
+  "short": {
+    "categories": {
+      "mt_bench": {
+        "prompt_count": 10,
+        "decode_tok_s": 255.87152004400045,
+        "ttft_median_ms": 37.16848399999999,
+        "ttft_p90_ms": 43.939356,
+        "avg_tokens_per_verify": 1.8963730569948187
+      },
+      "translation": {
+        "prompt_count": 10,
+        "decode_tok_s": 298.36030584808464,
+        "ttft_median_ms": 36.937495999999996,
+        "ttft_p90_ms": 41.16092,
+        "avg_tokens_per_verify": 2.436222005842259
+      },
+      "summarization": {
+        "prompt_count": 10,
+        "decode_tok_s": 272.2800490774346,
+        "ttft_median_ms": 79.17872450000002,
+        "ttft_p90_ms": 108.461707,
+        "avg_tokens_per_verify": 2.286607142857143
+      },
+      "qa": {
+        "prompt_count": 10,
+        "decode_tok_s": 262.62731410414807,
+        "ttft_median_ms": 31.786084000000002,
+        "ttft_p90_ms": 42.332145000000004,
+        "avg_tokens_per_verify": 2.0200873362445413
+      },
+      "math_reasoning": {
+        "prompt_count": 10,
+        "decode_tok_s": 337.5862249579854,
+        "ttft_median_ms": 40.0277555,
+        "ttft_p90_ms": 44.799397,
+        "avg_tokens_per_verify": 3.0460624071322435
+      },
+      "rag": {
+        "prompt_count": 10,
+        "decode_tok_s": 331.32792610393733,
+        "ttft_median_ms": 81.81314850000001,
+        "ttft_p90_ms": 89.91573799999999,
+        "avg_tokens_per_verify": 2.8961625282167045
+      },
+      "code (HumanEval)": {
+        "prompt_count": 20,
+        "decode_tok_s": 313.7004599055253,
+        "ttft_median_ms": 47.661804000000004,
+        "ttft_p90_ms": 51.699276000000005,
+        "avg_tokens_per_verify": 2.530063822640242
+      }
+    },
+    "total_prompts": 80,
+    "decode_tok_s": 296.68422282459403,
+    "ttft_median_ms": 44.5822145,
+    "ttft_p90_ms": 82.246729,
+    "avg_tokens_per_verify": 2.4061444601808475
+  },
+  "agent": {
+    "session_count": 3,
+    "turn_count": 24,
+    "followup_count": 21,
+    "decode_tok_s": 335.3491030091436,
+    "first_ttft_median_ms": 218.64927600000001,
+    "followup_ttft_median_ms": 78.770454,
+    "followup_reused_ratio": 0.8403687337865818,
+    "avg_tokens_per_verify": 3.0302760463045413
+  }
+}

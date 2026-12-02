@@ -238,7 +238,10 @@ __device__ __forceinline__ float4 gate_blend4(const float* h, const float* msg, 
                                  gate_blend(h4.y, m4.y, f4.y, g4.y),
                                  gate_blend(h4.z, m4.z, f4.z, g4.z),
                                  gate_blend(h4.w, m4.w, f4.w, g4.w));
-    ss += dot4_r(y, y);
+    ss += y.x * y.x;
+    ss += y.y * y.y;
+    ss += y.z * y.z;
+    ss += y.w * y.w;
     return y;
 }
 
