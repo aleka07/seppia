@@ -37,6 +37,14 @@ inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view,
     {"none", Preset::none},
 });
 
+inline constexpr auto k_vision_format_names =
+    std::to_array<std::pair<std::string_view, VisionFormat>>({
+        {"auto", VisionFormat::auto_pick},
+        {"bf16", VisionFormat::bf16},
+        {"fp8", VisionFormat::fp8},
+        {"int8", VisionFormat::int8},
+    });
+
 enum class CtxMode : uint8_t {
     fixed,
     auto_fit,
@@ -67,6 +75,7 @@ struct Precision {
     weights::ExpertFormat w13_expert = weights::ExpertFormat::nvfp4;
     weights::ExpertFormat w2_expert = weights::ExpertFormat::nvfp4;
     kv::Format kv = kv::Format::int8;
+    VisionFormat vision = VisionFormat::int8;
     Paths paths{};
 
     constexpr bool operator==(const Precision&) const noexcept = default;
@@ -75,6 +84,7 @@ struct Precision {
 struct Overrides {
     std::optional<weights::DenseFormat> dense;
     std::optional<kv::Format> kv;
+    std::optional<VisionFormat> vision;
     std::optional<CtxLimit> ctx;
     std::optional<int> prefill_chunk_tokens;
     std::optional<draft::Kind> drafter;
@@ -98,6 +108,7 @@ Facts read(int device_index = 0);
 bool is_supported(kv::Format fmt, const Facts& facts) noexcept;
 bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept;
 bool is_supported(weights::ExpertFormat fmt, const Facts& facts) noexcept;
+bool is_supported(VisionFormat fmt, const Facts& facts) noexcept;
 bool is_supported(const Paths& paths, const Facts& facts) noexcept;
 
 Profile pick(const Facts& facts, Preset preset, const Overrides& overrides = {});
@@ -107,5 +118,9 @@ int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes,
 
 constexpr std::string_view name_of(Preset preset) noexcept { return lookup_name(k_preset_names, preset); }
 constexpr std::optional<Preset> parse(std::string_view s) noexcept { return lookup_value(k_preset_names, s); }
+constexpr std::string_view name_of(VisionFormat fmt) noexcept { return lookup_name(k_vision_format_names, fmt); }
+constexpr std::optional<VisionFormat> parse_vision(std::string_view s) noexcept {
+    return lookup_value(k_vision_format_names, s);
+}
 
 }  // namespace seppia::gpu

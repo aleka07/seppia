@@ -1,3 +1,4 @@
+#include "cli/args.h"
 #include "core/host/os.h"
 #include "engine/host/options.h"
 #include "test_support.h"
@@ -232,10 +233,71 @@ void test_validation_and_resolve() {
 
 }  // namespace
 
+void test_cli_quant_flags() {
+    auto parse_args = [](std::initializer_list<const char*> args) {
+        std::vector<std::string> storage(args.begin(), args.end());
+        std::vector<char*> argv;
+        argv.reserve(storage.size());
+        for (std::string& s : storage) argv.push_back(s.data());
+        cli::ArgParser ap("seppia", "test");
+        cli::EngineFlags flags{};
+        cli::add_engine_flags(ap, flags);
+        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        return cli::build_engine_options(ap, flags);
+    };
+
+    {
+        const Options opt = parse_args(
+            {"seppia", "model", "--quant", "dense=int8", "--quant", "kv=k8v4", "--quant", "vision=fp8"});
+        SEPPIA_TEST_CHECK(opt.overrides.dense == weights::DenseFormat::int8);
+        SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::k8v4);
+        SEPPIA_TEST_CHECK(opt.overrides.vision == gpu::VisionFormat::fp8);
+    }
+    {
+        const Options opt = parse_args(
+            {"seppia", "model", "--quant=dense=bf16,kv=fp8,vision=bf16"});
+        SEPPIA_TEST_CHECK(opt.overrides.dense == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::fp8);
+        SEPPIA_TEST_CHECK(opt.overrides.vision == gpu::VisionFormat::bf16);
+    }
+    {
+        const gpu::Facts f3090 = make_3090_facts();
+        const gpu::Facts f4090 = make_4090_facts();
+        Options o_auto = parse_args({"seppia", "model", "--quant", "vision=auto"});
+        SEPPIA_TEST_CHECK(resolve_options(o_auto, f4090).profile.precision.vision == gpu::VisionFormat::int8);
+        SEPPIA_TEST_CHECK(resolve_options(o_auto, f3090).profile.precision.vision == gpu::VisionFormat::int8);
+
+        Options o_fp8 = parse_args({"seppia", "model", "--quant", "vision=fp8"});
+        bool threw = false;
+        try {
+            (void)resolve_options(o_fp8, f3090);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+    }
+    for (const auto bad : std::vector<std::initializer_list<const char*>>{
+             {"seppia", "model", "--dense", "int8"},
+             {"seppia", "model", "--kv", "k8v4"},
+             {"seppia", "model", "--quant", "bad=fp8"},
+             {"seppia", "model", "--quant", "vision=q4_0"},
+             {"seppia", "model", "--quant", "dense"},
+         }) {
+        bool threw = false;
+        try {
+            (void)parse_args(bad);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+    }
+}
+
 int main() {
     return seppia::test::run("engine_options", [] {
         test_ctx_and_budget_parsers();
         test_env_parsing();
         test_validation_and_resolve();
+        test_cli_quant_flags();
     });
 }

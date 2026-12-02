@@ -1,5 +1,6 @@
 #include "serve/openai.h"
 
+#include "core/host/log.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"
@@ -92,6 +93,55 @@ const std::string* string_at(const Json& object, const char* key) {
     return it != object.end() && it->is_string() ? &it->get_ref<const std::string&>() : nullptr;
 }
 
+bool is_image_part(const Json& part) {
+    if (!part.is_object()) return false;
+    const std::string* type = string_at(part, "type");
+    return type && (*type == "image_url" || *type == "input_image" || *type == "image");
+}
+
+Json trim_excess_images(const Json& messages, int max_images, std::size_t total) {
+    Json trimmed = messages;
+    const std::size_t keep = static_cast<std::size_t>(max_images);
+    const std::size_t dropped = total - keep;
+    std::size_t seen = 0;
+    std::size_t last_dropped_msg = 0;
+    bool found_dropped = false;
+    for (std::size_t i = 0; i < trimmed.size(); ++i) {
+        Json& message = trimmed[i];
+        if (!message.is_object()) continue;
+        const auto content = message.find("content");
+        if (content == message.end() || !content->is_array()) continue;
+        Json kept_parts = Json::array();
+        for (const Json& part : *content) {
+            if (is_image_part(part)) {
+                if (seen < keep) {
+                    kept_parts.push_back(part);
+                } else {
+                    last_dropped_msg = i;
+                    found_dropped = true;
+                }
+                ++seen;
+            } else {
+                kept_parts.push_back(part);
+            }
+        }
+        *content = std::move(kept_parts);
+    }
+    const std::string note =
+        "[Note: the user attached " + std::to_string(total) +
+        " images, but only up to " + std::to_string(keep) +
+        " are supported; the first " + std::to_string(keep) +
+        " images were provided and " + std::to_string(dropped) +
+        " extra were omitted.]";
+    if (found_dropped) {
+        trimmed[last_dropped_msg]["content"].push_back(Json{{"type", "text"}, {"text", note}});
+    }
+    log::warn("serve: request attached " + std::to_string(total) + " images (max_images=" +
+              std::to_string(keep) + "); keeping first " + std::to_string(keep) +
+              " and omitting " + std::to_string(dropped));
+    return trimmed;
+}
+
 std::vector<ImagePart> collect_images(const Json& messages) {
     std::vector<ImagePart> parts;
     if (!messages.is_array()) return parts;
@@ -102,9 +152,7 @@ std::vector<ImagePart> collect_images(const Json& messages) {
         if (content == message.end() || !content->is_array()) continue;
         for (std::size_t j = 0; j < content->size(); ++j) {
             const Json& part = (*content)[j];
-            if (!part.is_object()) continue;
-            const std::string* type = string_at(part, "type");
-            if (!type || (*type != "image_url" && *type != "input_image" && *type != "image")) continue;
+            if (!is_image_part(part)) continue;
 
             ImagePart found;
             found.where = "messages[" + std::to_string(i) + "].content[" + std::to_string(j) + "]";
@@ -262,12 +310,24 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     const Json& msg_ref = messages == body.end() ? k_absent : *messages;
     const Json& tools_ref = tools == body.end() ? k_absent : *tools;
 
-    const std::vector<ImagePart> image_parts = collect_images(msg_ref);
+    std::vector<ImagePart> image_parts = collect_images(msg_ref);
     if (!image_parts.empty() && !image_options.enabled) {
         throw BadRequest("this server does not take images (vision is disabled)", "messages");
     }
+    if (!image_parts.empty() && image_options.max_images <= 0) {
+        throw BadRequest("the request has " + std::to_string(image_parts.size()) + " images; at most 0 are accepted",
+                         "messages");
+    }
 
-    text::RenderedPrompt rendered = fmt.render(msg_ref, tools_ref, chat_opts);
+    Json trimmed_messages;
+    const Json* render_messages = &msg_ref;
+    if (image_options.max_images > 0 && static_cast<int64_t>(image_parts.size()) > image_options.max_images) {
+        trimmed_messages = trim_excess_images(msg_ref, image_options.max_images, image_parts.size());
+        image_parts.resize(static_cast<std::size_t>(image_options.max_images));
+        render_messages = &trimmed_messages;
+    }
+
+    text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
     ChatRequest req;
     if (!image_parts.empty()) {
         const int32_t placeholder_id =

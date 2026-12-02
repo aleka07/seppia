@@ -99,7 +99,13 @@ text::ChatFormat make_test_chat_format() {
     const std::string tmpl =
         "{%- for m in messages -%}"
         "{%- if m.role == 'user' -%}"
-        "<|message_user|><|content_text|>{{ m.content }}<|end_message|>"
+        "<|message_user|>"
+        "{%- if m.content is string -%}<|content_text|>{{ m.content }}"
+        "{%- else -%}{%- for p in m.content -%}"
+        "{%- if p.type == 'text' -%}<|content_text|>{{ p.text }}"
+        "{%- elif p.type == 'image_url' -%}<|content_image|><|unused_200054|>"
+        "{%- endif -%}{%- endfor -%}{%- endif -%}"
+        "<|end_message|>"
         "{%- elif m.role == 'assistant' -%}"
         "<|message_model|><|content_text|>{{ m.content }}<|end_message|>"
         "{%- endif -%}"
@@ -340,11 +346,57 @@ void test_queue_full_503() {
     server.stop();
 }
 
+void test_max_images_truncation() {
+    const text::ChatFormat fmt = make_test_chat_format();
+    constexpr const char* k_png_1x1 =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    const Json img_part = {{"type", "image_url"}, {"image_url", {{"url", k_png_1x1}}}};
+    const Json body = {
+        {"model", "test"},
+        {"messages",
+         Json::array({{{"role", "user"},
+                       {"content", Json::array({{{"type", "text"}, {"text", "describe"}}, img_part, img_part, img_part})}}})},
+    };
+
+    serve::ImageOptions img_opts;
+    img_opts.enabled = true;
+    img_opts.max_images = 2;
+    const serve::ChatRequest req = serve::parse_request(body, fmt, 4096, Sampling{}, img_opts);
+    SEPPIA_TEST_EQ(req.images.size(), std::size_t{2});
+    const std::string decoded = fmt.tokenizer().decode(req.prompt_ids);
+    SEPPIA_TEST_CHECK(decoded.find("[Note: the user attached 3 images, but only up to 2 are supported; "
+                                   "the first 2 images were provided and 1 extra were omitted.]") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(decoded.find(text::k_image_placeholder) == std::string::npos);
+
+    img_opts.max_images = 0;
+    bool rejected_zero = false;
+    try {
+        (void)serve::parse_request(body, fmt, 4096, Sampling{}, img_opts);
+    } catch (const serve::BadRequest&) {
+        rejected_zero = true;
+    }
+    SEPPIA_TEST_CHECK(rejected_zero);
+
+    img_opts.enabled = false;
+    img_opts.max_images = 2;
+    bool rejected_disabled = false;
+    try {
+        (void)serve::parse_request(body, fmt, 4096, Sampling{}, img_opts);
+    } catch (const serve::BadRequest&) {
+        rejected_disabled = true;
+    }
+    SEPPIA_TEST_CHECK(rejected_disabled);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("serve_stats_http", [] {
         test_http_endpoints_and_completions();
         test_queue_full_503();
+        test_max_images_truncation();
     });
 }

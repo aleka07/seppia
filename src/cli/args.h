@@ -20,7 +20,7 @@ struct HelpRequested : std::exception {
 
 class ArgParser {
   public:
-    using Target = std::variant<bool*, std::string*, int*, double*>;
+    using Target = std::variant<bool*, std::string*, std::vector<std::string>*, int*, double*>;
 
     ArgParser(std::string prog, std::string description);
 
@@ -28,6 +28,8 @@ class ArgParser {
     void flag(std::string name, std::string help, bool* out);
     void option(std::string name, std::string metavar, std::string help, std::string* out,
                 std::vector<std::string> choices = {}, bool required = false);
+    void option(std::string name, std::string metavar, std::string help,
+                std::vector<std::string>* out, bool required = false);
     void option(std::string name, std::string metavar, std::string help, int* out,
                 bool required = false);
     void option(std::string name, std::string metavar, std::string help, double* out,
@@ -80,8 +82,7 @@ class ArgParser {
 struct EngineFlags {
     std::string model;
     std::string profile = "auto";
-    std::string dense;
-    std::string kv;
+    std::vector<std::string> quant;
     std::string ctx;
     int prefill_chunk = 0;
     std::string drafter;

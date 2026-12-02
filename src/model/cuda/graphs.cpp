@@ -59,10 +59,12 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan,
     if (cfg_.profile.has_vision) {
         if (cfg_.vision_path.has_value()) {
             vision_ = std::make_unique<VisionEncoder>(*cfg_.vision_path, cfg_.facts,
-                                                      cfg_.profile.precision.paths, stream_.get());
+                                                      cfg_.profile.precision.paths,
+                                                      cfg_.profile.precision.vision, stream_.get());
         } else if (has_vision_weights(cfg_.model_path)) {
             vision_ = std::make_unique<VisionEncoder>(cfg_.model_path, cfg_.facts,
-                                                      cfg_.profile.precision.paths, stream_.get());
+                                                      cfg_.profile.precision.paths,
+                                                      cfg_.profile.precision.vision, stream_.get());
         }
     }
 

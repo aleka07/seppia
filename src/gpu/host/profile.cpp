@@ -71,6 +71,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support) noexcep
     p.support = support;
     p.precision.w13_expert = weights::ExpertFormat::nvfp4;
     p.precision.w2_expert = weights::ExpertFormat::nvfp4;
+    p.precision.vision = VisionFormat::int8;
 
     if (preset == Preset::none) {
         p.precision.dense = weights::DenseFormat::bf16;
@@ -200,6 +201,11 @@ bool is_supported(weights::ExpertFormat fmt, const Facts& facts) noexcept {
     return true;
 }
 
+bool is_supported(VisionFormat fmt, const Facts& facts) noexcept {
+    if (fmt == VisionFormat::fp8) return facts.has_fp8;
+    return true;
+}
+
 bool is_supported(const Paths& paths, const Facts& facts) noexcept {
     if (paths.attn == AttnPath::cluster_reduce && !facts.has_clusters) return false;
     if (paths.gates_router == GatesRouterPath::cluster_reduce && !facts.has_clusters) return false;
@@ -239,6 +245,15 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides) {
                                         std::string(kv::name_of(*overrides.kv)) + "'");
         }
         p.precision.kv = *overrides.kv;
+    }
+    if (overrides.vision) {
+        const VisionFormat resolved =
+            (*overrides.vision == VisionFormat::auto_pick) ? VisionFormat::int8 : *overrides.vision;
+        if (!is_supported(resolved, facts)) {
+            throw std::invalid_argument("gpu::pick: unsupported vision format '" +
+                                        std::string(name_of(resolved)) + "'");
+        }
+        p.precision.vision = resolved;
     }
     if (overrides.ctx) {
         if (overrides.ctx->tokens < k_min_ctx_tokens) {

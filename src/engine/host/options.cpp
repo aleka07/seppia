@@ -115,6 +115,12 @@ Options options_from_env(Options base) {
         if (!parsed.has_value()) parse::fail("SEPPIA_KV", v, "unknown KV format");
         base.overrides.kv = *parsed;
     }
+    if (const std::string v = env::str("SEPPIA_VISION_QUANT"); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        const auto parsed = gpu::parse_vision(lower);
+        if (!parsed.has_value()) parse::fail("SEPPIA_VISION_QUANT", v, "unknown vision format");
+        base.overrides.vision = *parsed;
+    }
     if (const std::string v = env::str("SEPPIA_CTX"); !v.empty()) {
         base.overrides.ctx = parse_ctx_limit(v);
     }
