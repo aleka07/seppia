@@ -618,34 +618,54 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             moe::route(pf.idx, t_len, route_work, stream);
             const std::size_t proj_scratch_bytes =
                 static_cast<std::size_t>(pf.max_chunk) * k_proj_rows_full * sizeof(uint16_t);
-            auto try_quantize_fp8 = [&](const uint16_t* src, int rows, int cols, uint8_t*& fp8_out,
-                                        float*& scales_out) -> bool {
-                constexpr std::size_t k_fp8_align_bytes = 256;
+            auto bind_q_scratch = [&](int rows, int cols, uint8_t*& codes_out,
+                                      float*& scales_out) -> bool {
+                constexpr std::size_t k_q_align_bytes = 256;
                 const std::size_t code_bytes =
-                    math::align_up(static_cast<std::size_t>(rows) * cols, k_fp8_align_bytes);
+                    math::align_up(static_cast<std::size_t>(rows) * cols, k_q_align_bytes);
                 const std::size_t scale_bytes = static_cast<std::size_t>(rows) * sizeof(float);
                 if (code_bytes + scale_bytes > proj_scratch_bytes) return false;
-                fp8_out = reinterpret_cast<uint8_t*>(pf.proj);
-                scales_out = reinterpret_cast<float*>(fp8_out + code_bytes);
-                moe::quantize_fp8(src, rows, cols, fp8_out, scales_out, stream);
+                codes_out = reinterpret_cast<uint8_t*>(pf.proj);
+                scales_out = reinterpret_cast<float*>(codes_out + code_bytes);
                 return true;
             };
-            uint8_t* q_fp8 = nullptr;
+            uint8_t* q_bytes = nullptr;
             float* q_scales = nullptr;
             if (moe::wgemm_fp8_supported(layer.experts.w13_format, layer.experts.gate_up, true,
                                          facts) &&
-                try_quantize_fp8(pf.xm, t_len, k_hidden, q_fp8, q_scales)) {
-                moe::wgemm_gate_up_fp8(layer.experts, q_fp8, q_scales, t_len, route_work, pf.act,
+                bind_q_scratch(t_len, k_hidden, q_bytes, q_scales)) {
+                moe::quantize_fp8(pf.xm, t_len, k_hidden, q_bytes, q_scales, stream);
+                moe::wgemm_gate_up_fp8(layer.experts, q_bytes, q_scales, t_len, route_work, pf.act,
                                        facts, stream);
+                perf::state().moe_mma.hit(true);
+            } else if (!facts.has_fp8 &&
+                       moe::wgemm_int8_supported(layer.experts.w13_format, layer.experts.gate_up,
+                                                 true, facts) &&
+                       bind_q_scratch(t_len, k_hidden, q_bytes, q_scales)) {
+                auto* q_i8 = reinterpret_cast<int8_t*>(q_bytes);
+                moe::quantize_int8(pf.xm, t_len, k_hidden, q_i8, q_scales, stream);
+                moe::wgemm_gate_up_int8(layer.experts, q_i8, q_scales, t_len, route_work, pf.act,
+                                        facts, stream);
                 perf::state().moe_mma.hit(true);
             } else {
                 moe::wgemm_gate_up(layer.experts, pf.xm, t_len, route_work, pf.act, facts, stream);
             }
             if (moe::wgemm_fp8_supported(layer.experts.w2_format, weights::GateUpLayout::interleaved,
                                          false, facts) &&
-                try_quantize_fp8(pf.act, t_len * k_top_k, k_inter, q_fp8, q_scales)) {
-                moe::wgemm_down_fp8(layer.experts, q_fp8, q_scales, t_len, route_work, pf.down,
+                bind_q_scratch(t_len * k_top_k, k_inter, q_bytes, q_scales)) {
+                moe::quantize_fp8(pf.act, t_len * k_top_k, k_inter, q_bytes, q_scales, stream);
+                moe::wgemm_down_fp8(layer.experts, q_bytes, q_scales, t_len, route_work, pf.down,
                                     facts, stream);
+                perf::state().moe_mma.hit(true);
+            } else if (!facts.has_fp8 &&
+                       moe::wgemm_int8_supported(layer.experts.w2_format,
+                                                 weights::GateUpLayout::interleaved, false,
+                                                 facts) &&
+                       bind_q_scratch(t_len * k_top_k, k_inter, q_bytes, q_scales)) {
+                auto* q_i8 = reinterpret_cast<int8_t*>(q_bytes);
+                moe::quantize_int8(pf.act, t_len * k_top_k, k_inter, q_i8, q_scales, stream);
+                moe::wgemm_down_int8(layer.experts, q_i8, q_scales, t_len, route_work, pf.down,
+                                     facts, stream);
                 perf::state().moe_mma.hit(true);
             } else {
                 moe::wgemm_down(layer.experts, pf.act, t_len, route_work, pf.down, facts, stream);
