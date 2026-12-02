@@ -1,6 +1,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/moe/moe.h"
 
 #include <cuda_runtime.h>
@@ -16,144 +17,217 @@ constexpr int k_experts = arch::k_experts;
 constexpr int k_topk = arch::k_top_k;
 constexpr int k_hidden = arch::k_hidden;
 
-__global__ void topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
-                            int tokens, int32_t* __restrict__ idx, float* __restrict__ wts,
-                            int32_t* __restrict__ counts) {
-    const int t = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (t >= tokens) return;
+__global__ void __launch_bounds__(256)
+topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
+            int32_t* __restrict__ idx, float* __restrict__ wts, int32_t* __restrict__ counts) {
+    __shared__ int sh_counts[k_experts];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (counts != nullptr && tid < k_experts) sh_counts[tid] = 0;
+    if (counts != nullptr) __syncthreads();
 
-    float sc[4];
-    float key[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int e = lane + 32 * i;
-        sc[i] = 1.0f / (1.0f + expf(-logits[static_cast<std::size_t>(t) * k_experts + e]));
-        key[i] = sc[i] + bias[e];
-    }
-
-    int sel_e[k_topk];
-    float sel_s[k_topk];
-#pragma unroll
-    for (int k = 0; k < k_topk; ++k) {
-        float best = -INFINITY;
-        int be = k_experts;
+    const int t = static_cast<int>(blockIdx.x) * 8 + (tid >> 5);
+    const int lane = tid & 31;
+    if (t < tokens) {
+        const float* lrow = logits + static_cast<std::size_t>(t) * k_experts;
+        float sc[4];
+        uint64_t key[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            if (key[i] > best) {
-                best = key[i];
-                be = lane + 32 * i;
-            }
+            const int e = lane + 32 * i;
+            sc[i] = 1.0f / (1.0f + expf(-__ldg(lrow + e)));
+            const uint32_t o = float_order_key(sc[i] + __ldg(bias + e) + 0.0f);
+            key[i] = (static_cast<uint64_t>(o) << 7) | static_cast<uint64_t>(k_experts - 1 - e);
         }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ob = __shfl_xor_sync(0xFFFFFFFFu, best, o);
-            const int oe = __shfl_xor_sync(0xFFFFFFFFu, be, o);
-            if (ob > best || (ob == best && oe < be)) {
-                best = ob;
-                be = oe;
-            }
-        }
-        sel_e[k] = be;
-        float s_be = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (lane + 32 * i == be) {
-                s_be = sc[i];
-                key[i] = -INFINITY;
-            }
-        }
-        sel_s[k] = __shfl_sync(0xFFFFFFFFu, s_be, be & 31);
-    }
 
-    if (lane == 0) {
-        float sum = sel_s[0];
-#pragma unroll
-        for (int k = 1; k < k_topk; ++k) sum += sel_s[k];
-        const float den = sum + 1e-20f;
+        int sel_e = 0;
+        float sel_s = 0.0f;
 #pragma unroll
         for (int k = 0; k < k_topk; ++k) {
-            idx[static_cast<std::size_t>(t) * k_topk + k] = sel_e[k];
-            wts[static_cast<std::size_t>(t) * k_topk + k] = sel_s[k] / den * 8.0f;
-            if (counts != nullptr) atomicAdd(counts + sel_e[k], 1);
+            uint64_t best = key[0] > key[1] ? key[0] : key[1];
+            const uint64_t b23 = key[2] > key[3] ? key[2] : key[3];
+            if (b23 > best) best = b23;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+                if (other > best) best = other;
+            }
+            const int win_e = (k_experts - 1) - static_cast<int>(best & 127u);
+            const int win_lane = win_e & 31;
+            const int win_slot = win_e >> 5;
+            float my_s = sc[0];
+            if (win_slot == 1) my_s = sc[1];
+            else if (win_slot == 2) my_s = sc[2];
+            else if (win_slot == 3) my_s = sc[3];
+            if (lane == win_lane) {
+                if (win_slot == 0) key[0] = 0ULL;
+                else if (win_slot == 1) key[1] = 0ULL;
+                else if (win_slot == 2) key[2] = 0ULL;
+                else key[3] = 0ULL;
+            }
+            const float win_s = __shfl_sync(0xFFFFFFFFu, my_s, win_lane);
+            if (lane == k) {
+                sel_e = win_e;
+                sel_s = win_s;
+            }
         }
+
+        if (lane < k_topk) {
+            float sum = sel_s;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFu, sum, o);
+            const std::size_t off = static_cast<std::size_t>(t) * k_topk + lane;
+            idx[off] = sel_e;
+            wts[off] = sel_s / (sum + 1e-20f) * 8.0f;
+            if (counts != nullptr) atomicAdd(&sh_counts[sel_e], 1);
+        }
+    }
+
+    if (counts != nullptr) {
+        __syncthreads();
+        if (tid < k_experts && sh_counts[tid] > 0) atomicAdd(counts + tid, sh_counts[tid]);
     }
 }
 
-__global__ void __launch_bounds__(1024)
+__global__ void __launch_bounds__(1024, 1)
 route_kernel(const int32_t* __restrict__ idx, int tokens, int tr, RouteWork w) {
     __shared__ int sh_counts[k_experts];
     __shared__ int offs[k_experts];
     __shared__ int tile0[k_experts + 1];
     __shared__ int cursor[k_experts];
+    __shared__ int warp_c[4];
+    __shared__ int warp_t[4];
 
-    const int tid = threadIdx.x;
+    const int tid = static_cast<int>(threadIdx.x);
     if (tid < k_experts) {
         sh_counts[tid] = 0;
         cursor[tid] = 0;
     }
     __syncthreads();
 
-    const int total_pairs = tokens * k_topk;
-    for (int p = tid; p < total_pairs; p += blockDim.x) {
-        atomicAdd(&sh_counts[idx[p]], 1);
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        int o = 0;
-        int tl = 0;
-        for (int e = 0; e < k_experts; ++e) {
-            const int c = sh_counts[e];
-            offs[e] = o;
-            tile0[e] = tl;
-            o += c;
-            tl += (c + tr - 1) / tr;
-        }
-        tile0[k_experts] = tl;
-        *w.tiles_n = tl;
-    }
-    if (tid < k_experts && w.counts != nullptr) {
-        w.counts[tid] = sh_counts[tid];
+    const int total_pairs4 = (tokens * k_topk) >> 2;
+    const auto* idx4 = reinterpret_cast<const int4*>(idx);
+    for (int p4 = tid; p4 < total_pairs4; p4 += blockDim.x) {
+        const int4 v = __ldg(idx4 + p4);
+        atomicAdd(&sh_counts[v.x], 1);
+        atomicAdd(&sh_counts[v.y], 1);
+        atomicAdd(&sh_counts[v.z], 1);
+        atomicAdd(&sh_counts[v.w], 1);
     }
     __syncthreads();
 
     if (tid < k_experts) {
         const int c = sh_counts[tid];
+        const int tc = (c + tr - 1) / tr;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        int sc = c;
+        int st = tc;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
+            const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
+            if (lane >= off) {
+                sc += oc;
+                st += ot;
+            }
+        }
+        if (lane == 31) {
+            warp_c[warp] = sc;
+            warp_t[warp] = st;
+        }
+        offs[tid] = sc - c;
+        tile0[tid] = st - tc;
+        if (w.counts != nullptr) w.counts[tid] = c;
+    }
+    __syncthreads();
+
+    if (tid < k_experts) {
+        const int warp = tid >> 5;
+        int wc = 0;
+        int wt = 0;
+        if (warp > 0) {
+            wc += warp_c[0];
+            wt += warp_t[0];
+        }
+        if (warp > 1) {
+            wc += warp_c[1];
+            wt += warp_t[1];
+        }
+        if (warp > 2) {
+            wc += warp_c[2];
+            wt += warp_t[2];
+        }
+        const int o = offs[tid] + wc;
+        const int t0 = tile0[tid] + wt;
+        offs[tid] = o;
+        tile0[tid] = t0;
+        const int c = sh_counts[tid];
+        if (tid == k_experts - 1) {
+            const int tot = t0 + (c + tr - 1) / tr;
+            tile0[k_experts] = tot;
+            *w.tiles_n = tot;
+        }
         for (int i = 0; i * tr < c; ++i) {
-            w.tiles[tile0[tid] + i] = TileDesc{tid, offs[tid] + i * tr, min(tr, c - i * tr), 0};
+            w.tiles[t0 + i] = TileDesc{tid, o + i * tr, min(tr, c - i * tr), 0};
         }
     }
-    for (int p = tid; p < total_pairs; p += blockDim.x) {
-        const int e = idx[p];
-        const int pos = offs[e] + atomicAdd(&cursor[e], 1);
-        w.pair_token[pos] = p / k_topk;
-        w.pair_dst[pos] = p;
+    __syncthreads();
+
+    for (int p4 = tid; p4 < total_pairs4; p4 += blockDim.x) {
+        const int4 v = __ldg(idx4 + p4);
+        const int p0 = p4 << 2;
+        const int tok = p0 >> 3;
+        const int es[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int e = es[j];
+            const int pos = offs[e] + atomicAdd(&cursor[e], 1);
+            w.pair_token[pos] = tok;
+            w.pair_dst[pos] = p0 + j;
+        }
     }
 }
 
 __global__ void __launch_bounds__(k_hidden / 8)
 combine_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
                uint4* __restrict__ out) {
-    const int t = blockIdx.x;
-    const int c = threadIdx.x;
+    constexpr std::size_t k_row_u4 = k_hidden / 8;
+    const int t = static_cast<int>(blockIdx.x);
+    const int c = static_cast<int>(threadIdx.x);
+    const uint64_t pol_first = l2::policy<l2::Evict::first>();
+    const uint64_t pol_last = l2::policy<l2::Evict::last>();
+
+    const auto* w4 = reinterpret_cast<const float4*>(wts + static_cast<std::size_t>(t) * k_topk);
+    const float4 w0 = __ldg(w4);
+    const float4 w1 = __ldg(w4 + 1);
+    const float ws[k_topk] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+
+    const uint4* base = down + static_cast<std::size_t>(t) * k_topk * k_row_u4 + c;
+    uint4 d_cur = l2::ld_stream_256b<l2::Evict::first>(base, pol_first);
+
     float acc[8];
 #pragma unroll
     for (int k = 0; k < k_topk; ++k) {
-        const uint4 d = down[(static_cast<std::size_t>(t) * k_topk + k) * (k_hidden / 8) + c];
-        const float wk = __ldg(wts + static_cast<std::size_t>(t) * k_topk + k);
+        uint4 d_next{};
+        if (k + 1 < k_topk) {
+            d_next = l2::ld_stream_256b<l2::Evict::first>(base + (k + 1) * k_row_u4, pol_first);
+        }
+        const float wk = ws[k];
+        // Explicit __fmul_rn/__fadd_rn preserves exact 0-ULP parity with reference FP32 reduction.
         const float p[8] = {
-            __fmul_rn(bf16_lo_to_f32(d.x), wk), __fmul_rn(bf16_hi_to_f32(d.x), wk),
-            __fmul_rn(bf16_lo_to_f32(d.y), wk), __fmul_rn(bf16_hi_to_f32(d.y), wk),
-            __fmul_rn(bf16_lo_to_f32(d.z), wk), __fmul_rn(bf16_hi_to_f32(d.z), wk),
-            __fmul_rn(bf16_lo_to_f32(d.w), wk), __fmul_rn(bf16_hi_to_f32(d.w), wk),
+            __fmul_rn(bf16_lo_to_f32(d_cur.x), wk), __fmul_rn(bf16_hi_to_f32(d_cur.x), wk),
+            __fmul_rn(bf16_lo_to_f32(d_cur.y), wk), __fmul_rn(bf16_hi_to_f32(d_cur.y), wk),
+            __fmul_rn(bf16_lo_to_f32(d_cur.z), wk), __fmul_rn(bf16_hi_to_f32(d_cur.z), wk),
+            __fmul_rn(bf16_lo_to_f32(d_cur.w), wk), __fmul_rn(bf16_hi_to_f32(d_cur.w), wk),
         };
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] = k == 0 ? p[i] : __fadd_rn(acc[i], p[i]);
+        d_cur = d_next;
     }
-    out[static_cast<std::size_t>(t) * (k_hidden / 8) + c] = make_uint4(
-        pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]),
-        pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
+
+    const uint4 packed = make_uint4(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]),
+                                    pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
+    l2::st16<l2::Evict::last>(out + static_cast<std::size_t>(t) * k_row_u4 + c, packed, pol_last);
 }
 
 }  // namespace
