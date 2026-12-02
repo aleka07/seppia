@@ -16,12 +16,71 @@ struct SingleSelect {
     int nocut;
 };
 
+__host__ __device__ __forceinline__ int fast_parts_for(int rows) {
+    return rows <= 1 ? 128 : (rows <= 2 ? 64 : 32);
+}
+
+__device__ __forceinline__ bool finish_nparts(uint32_t* done, int parts, FastReduce& r) {
+    if (threadIdx.x == 0) {
+        __threadfence();
+        r.last = atomicAdd(done, 1u) == static_cast<uint32_t>(parts - 1);
+    }
+    __syncthreads();
+    if (!r.last) return false;
+    __threadfence();
+    return true;
+}
+
 __device__ __forceinline__ unsigned long long fixed_mass(float p) {
     return static_cast<unsigned long long>(static_cast<double>(p) * k_mass_one);
 }
 
 __device__ __forceinline__ uint32_t pass_mask(int shift) {
     return shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
+}
+
+__device__ __forceinline__ void online_merge(float z, float& m, float& s) {
+    if (z > m) {
+        s = (m > -CUDART_INF_F ? s * expf(m - z) : 0.0f) + 1.0f;
+        m = z;
+    } else if (m > -CUDART_INF_F) {
+        s += expf(z - m);
+    }
+}
+
+__device__ __forceinline__ void online_reduce_block(float m, float s, FastReduce& red,
+                                                    float& out_m, float& out_s) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xFFFFFFFFu, m, o);
+        const float os = __shfl_xor_sync(0xFFFFFFFFu, s, o);
+        const float nm = fmaxf(m, om);
+        if (nm > -CUDART_INF_F) {
+            s = (m > -CUDART_INF_F ? s * expf(m - nm) : 0.0f) +
+                (om > -CUDART_INF_F ? os * expf(om - nm) : 0.0f);
+        }
+        m = nm;
+    }
+    __shared__ float sm_m[k_fast_warps];
+    __shared__ float sm_s[k_fast_warps];
+    if ((threadIdx.x & 31) == 0) {
+        sm_m[threadIdx.x >> 5] = m;
+        sm_s[threadIdx.x >> 5] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bm = sm_m[0];
+        for (int w = 1; w < k_fast_warps; ++w) bm = fmaxf(bm, sm_m[w]);
+        float bs = 0.0f;
+        if (bm > -CUDART_INF_F) {
+            for (int w = 0; w < k_fast_warps; ++w) {
+                if (sm_m[w] > -CUDART_INF_F) bs += sm_s[w] * expf(sm_m[w] - bm);
+            }
+        }
+        out_m = bm;
+        out_s = bs;
+    }
+    (void)red;
 }
 
 __device__ uint32_t kth_key_single(const float* row, int vocab, float softcap, float inv_softcap,
@@ -171,55 +230,57 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
 }
 
 __global__ void __launch_bounds__(k_fast)
-softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, float softcap,
-                     float inv_softcap, float inv_t, bool use_div_temp, float temperature,
-                     SoftmaxPartials* __restrict__ part, uint32_t* __restrict__ done,
-                     float* __restrict__ qstats_out) {
+softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
+                     float softcap, float inv_softcap, float inv_t, bool use_div_temp,
+                     float temperature, SoftmaxPartials* __restrict__ part,
+                     uint32_t* __restrict__ done, float* __restrict__ qstats_out) {
     __shared__ FastReduce red;
-    __shared__ float bmax;
     const int r = blockIdx.y;
     const int b = blockIdx.x;
     const float* row = in + static_cast<int64_t>(r) * stride;
-    const int chunk = (vocab + k_fast_parts - 1) / k_fast_parts;
-    const int v0 = b * chunk;
-    const int v1 = min(vocab, (b + 1) * chunk);
 
-    auto load_z = [&](int v) -> float {
-        if (use_div_temp) return __fdiv_rn(row[v], temperature);
-        return transform_logit(row[v], softcap, inv_softcap, inv_t);
+    auto xform = [&](float x) -> float {
+        return use_div_temp ? __fdiv_rn(x, temperature)
+                            : transform_logit(x, softcap, inv_softcap, inv_t);
     };
 
     float m = -CUDART_INF_F;
-    for (int v = v0 + threadIdx.x; v < v1; v += k_fast) m = fmaxf(m, load_z(v));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
-    if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = m;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float x = red.f[0];
-        for (int w = 1; w < k_fast_warps; ++w) x = fmaxf(x, red.f[w]);
-        bmax = x;
-    }
-    __syncthreads();
-    m = bmax;
     float s = 0.0f;
-    if (m > -CUDART_INF_F) {
-        for (int v = v0 + threadIdx.x; v < v1; v += k_fast) s += expf(load_z(v) - m);
+    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            online_merge(xform(f.x), m, s);
+            online_merge(xform(f.y), m, s);
+            online_merge(xform(f.z), m, s);
+            online_merge(xform(f.w), m, s);
+        }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) online_merge(xform(row[tv]), m, s);
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) online_merge(xform(row[v]), m, s);
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = s;
-    __syncthreads();
+
+    float bm = -CUDART_INF_F;
+    float bs = 0.0f;
+    online_reduce_block(m, s, red, bm, bs);
     if (threadIdx.x == 0) {
-        float x = 0.0f;
-        for (int w = 0; w < k_fast_warps; ++w) x += red.f[w];
-        part->m[r][b] = m;
-        part->s[r][b] = x;
+        part->m[r][b] = bm;
+        part->s[r][b] = bs;
     }
-    if (!finish_part(&done[r], red)) return;
-    const float mk = const_cast<volatile float&>(part->m[r][threadIdx.x]);
-    const float sk = const_cast<volatile float&>(part->s[r][threadIdx.x]);
+    if (!finish_nparts(&done[r], parts, red)) return;
+    const float mk =
+        threadIdx.x < parts ? const_cast<volatile float&>(part->m[r][threadIdx.x]) : -CUDART_INF_F;
+    const float sk =
+        threadIdx.x < parts ? const_cast<volatile float&>(part->s[r][threadIdx.x]) : 0.0f;
     const float zmax = fast_max(mk, red);
     const float sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.0f, red);
     if (threadIdx.x == 0) {
@@ -234,19 +295,41 @@ softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, fl
 }
 
 __global__ void __launch_bounds__(k_fast)
-softmax_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, float softcap,
-                     float inv_softcap, float inv_t, const SoftmaxPartials* __restrict__ part,
-                     float* __restrict__ probs) {
+softmax_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
+                     float softcap, float inv_softcap, float inv_t,
+                     const SoftmaxPartials* __restrict__ part, float* __restrict__ probs) {
     const int r = blockIdx.y;
     const int b = blockIdx.x;
     const float* row = in + static_cast<int64_t>(r) * stride;
     float* pr = probs + static_cast<int64_t>(r) * vocab;
     const float zmax = part->zmax[r];
     const float sum = part->sum[r];
-    const int chunk = (vocab + k_fast_parts - 1) / k_fast_parts;
-    const int v1 = min(vocab, (b + 1) * chunk);
-    for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-        pr[v] = expf(transform_logit(row[v], softcap, inv_softcap, inv_t) - zmax) / sum;
+    if (((reinterpret_cast<std::uintptr_t>(row) | reinterpret_cast<std::uintptr_t>(pr)) & 15u) ==
+        0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        auto* pr4 = reinterpret_cast<float4*>(pr);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            pr4[q] = make_float4(
+                expf(transform_logit(f.x, softcap, inv_softcap, inv_t) - zmax) / sum,
+                expf(transform_logit(f.y, softcap, inv_softcap, inv_t) - zmax) / sum,
+                expf(transform_logit(f.z, softcap, inv_softcap, inv_t) - zmax) / sum,
+                expf(transform_logit(f.w, softcap, inv_softcap, inv_t) - zmax) / sum);
+        }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) pr[tv] = expf(transform_logit(row[tv], softcap, inv_softcap, inv_t) - zmax) / sum;
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
+            pr[v] = expf(transform_logit(row[v], softcap, inv_softcap, inv_t) - zmax) / sum;
+        }
     }
 }
 
@@ -267,8 +350,22 @@ trunc_init_kernel(int top_k, TruncState* __restrict__ st) {
     }
 }
 
+__device__ __forceinline__ void kth_accum(float x, float softcap, float inv_softcap, float inv_t,
+                                          uint32_t mask, uint32_t prefix, int shift, uint32_t* h,
+                                          uint32_t& run_bin, uint32_t& run) {
+    const uint32_t key = fkey(transform_logit(x, softcap, inv_softcap, inv_t));
+    if ((key & mask) != prefix) return;
+    const uint32_t bin = (key >> shift) & 255u;
+    if (bin != run_bin) {
+        if (run != 0u) atomicAdd(&h[run_bin], run);
+        run_bin = bin;
+        run = 0u;
+    }
+    ++run;
+}
+
 __global__ void __launch_bounds__(k_fast)
-kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, float softcap,
+kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts, float softcap,
                 float inv_softcap, float inv_t, int shift, TruncState* __restrict__ st,
                 uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
@@ -281,25 +378,39 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, float s
 
     const uint32_t prefix = st->prefix[r];
     const uint32_t mask = pass_mask(shift);
-    const int chunk = (vocab + k_fast_parts - 1) / k_fast_parts;
-    const int v1 = min(vocab, (b + 1) * chunk);
     uint32_t run_bin = 256u;
     uint32_t run = 0u;
-    for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-        const uint32_t key = fkey(transform_logit(row[v], softcap, inv_softcap, inv_t));
-        if ((key & mask) != prefix) continue;
-        const uint32_t bin = (key >> shift) & 255u;
-        if (bin != run_bin) {
-            if (run != 0u) atomicAdd(&h[run_bin], run);
-            run_bin = bin;
-            run = 0u;
+    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            kth_accum(f.x, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
+            kth_accum(f.y, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
+            kth_accum(f.z, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
+            kth_accum(f.w, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
         }
-        ++run;
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) {
+                kth_accum(row[tv], softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin,
+                          run);
+            }
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
+            kth_accum(row[v], softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
+        }
     }
     if (run != 0u) atomicAdd(&h[run_bin], run);
     __syncthreads();
     if (h[threadIdx.x] != 0u) atomicAdd(&st->hist[r][threadIdx.x], h[threadIdx.x]);
-    if (!finish_part(&done[r], red)) return;
+    if (!finish_nparts(&done[r], parts, red)) return;
 
     h[threadIdx.x] = const_cast<volatile uint32_t&>(st->hist[r][threadIdx.x]);
     st->hist[r][threadIdx.x] = 0u;
@@ -323,56 +434,66 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, float s
     }
 }
 
+__device__ __forceinline__ void trunc_stats_elem(float x, float softcap, float inv_softcap,
+                                                 float inv_t, uint32_t kth, float& m, float& s) {
+    const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+    if (fkey(z) >= kth) {
+        online_merge(z, m, s);
+    } else if (z > m) {
+        if (m > -CUDART_INF_F) s *= expf(m - z);
+        m = z;
+    }
+}
+
 __global__ void __launch_bounds__(k_fast)
-trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, float softcap,
-                   float inv_softcap, float inv_t, TruncState* __restrict__ st,
+trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
+                   float softcap, float inv_softcap, float inv_t, TruncState* __restrict__ st,
                    uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
-    __shared__ float bmax;
     const int r = blockIdx.y;
     const int b = blockIdx.x;
     const float* row = in + static_cast<int64_t>(r) * stride;
     const uint32_t kth = st->kth[r];
-    const int chunk = (vocab + k_fast_parts - 1) / k_fast_parts;
-    const int v0 = b * chunk;
-    const int v1 = min(vocab, (b + 1) * chunk);
 
     float m = -CUDART_INF_F;
-    for (int v = v0 + threadIdx.x; v < v1; v += k_fast) {
-        m = fmaxf(m, transform_logit(row[v], softcap, inv_softcap, inv_t));
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
-    if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = m;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float x = red.f[0];
-        for (int w = 1; w < k_fast_warps; ++w) x = fmaxf(x, red.f[w]);
-        bmax = x;
-    }
-    __syncthreads();
-    m = bmax;
     float s = 0.0f;
-    if (m > -CUDART_INF_F) {
-        for (int v = v0 + threadIdx.x; v < v1; v += k_fast) {
-            const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-            if (fkey(z) >= kth) s += expf(z - m);
+    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            trunc_stats_elem(f.x, softcap, inv_softcap, inv_t, kth, m, s);
+            trunc_stats_elem(f.y, softcap, inv_softcap, inv_t, kth, m, s);
+            trunc_stats_elem(f.z, softcap, inv_softcap, inv_t, kth, m, s);
+            trunc_stats_elem(f.w, softcap, inv_softcap, inv_t, kth, m, s);
+        }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) trunc_stats_elem(row[tv], softcap, inv_softcap, inv_t, kth, m, s);
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
+            trunc_stats_elem(row[v], softcap, inv_softcap, inv_t, kth, m, s);
         }
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = s;
-    __syncthreads();
+
+    float bm = -CUDART_INF_F;
+    float bs = 0.0f;
+    online_reduce_block(m, s, red, bm, bs);
     if (threadIdx.x == 0) {
-        float x = 0.0f;
-        for (int w = 0; w < k_fast_warps; ++w) x += red.f[w];
-        st->m[r][b] = m;
-        st->s[r][b] = x;
+        st->m[r][b] = bm;
+        st->s[r][b] = bs;
     }
-    if (!finish_part(&done[r], red)) return;
-    const float mk = const_cast<volatile float&>(st->m[r][threadIdx.x]);
-    const float sk = const_cast<volatile float&>(st->s[r][threadIdx.x]);
+    if (!finish_nparts(&done[r], parts, red)) return;
+    const float mk =
+        threadIdx.x < parts ? const_cast<volatile float&>(st->m[r][threadIdx.x]) : -CUDART_INF_F;
+    const float sk =
+        threadIdx.x < parts ? const_cast<volatile float&>(st->s[r][threadIdx.x]) : 0.0f;
     const float zmax = fast_max(mk, red);
     const float sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.0f, red);
     if (threadIdx.x == 0) {
@@ -383,8 +504,26 @@ trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, floa
     }
 }
 
+__device__ __forceinline__ void mass_accum(float x, float softcap, float inv_softcap, float inv_t,
+                                           uint32_t kth, uint32_t mask, uint32_t prefix, int shift,
+                                           float zmax, float inv_sum, unsigned long long* h,
+                                           uint32_t& run_bin, unsigned long long& run) {
+    const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+    const uint32_t key = fkey(z);
+    if (key < kth || (key & mask) != prefix) return;
+    const unsigned long long q = fixed_mass(expf(z - zmax) * inv_sum);
+    if (q == 0ULL) return;
+    const uint32_t bin = (key >> shift) & 255u;
+    if (bin != run_bin) {
+        if (run != 0ULL) atomicAdd(&h[run_bin], run);
+        run_bin = bin;
+        run = 0ULL;
+    }
+    run += q;
+}
+
 __global__ void __launch_bounds__(k_fast)
-mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, float softcap,
+mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts, float softcap,
                  float inv_softcap, float inv_t, int shift, unsigned long long limit,
                  TruncState* __restrict__ st, uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
@@ -401,28 +540,45 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, float 
     const uint32_t kth = st->kth[r];
     const float zmax = st->zmax[r];
     const float inv_sum = 1.0f / st->sum[r];
-    const int chunk = (vocab + k_fast_parts - 1) / k_fast_parts;
-    const int v1 = min(vocab, (b + 1) * chunk);
     uint32_t run_bin = 256u;
     unsigned long long run = 0ULL;
-    for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-        const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-        const uint32_t key = fkey(z);
-        if (key < kth || (key & mask) != prefix) continue;
-        const unsigned long long q = fixed_mass(expf(z - zmax) * inv_sum);
-        if (q == 0ULL) continue;
-        const uint32_t bin = (key >> shift) & 255u;
-        if (bin != run_bin) {
-            if (run != 0ULL) atomicAdd(&h[run_bin], run);
-            run_bin = bin;
-            run = 0ULL;
+
+    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            mass_accum(f.x, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
+                       run_bin, run);
+            mass_accum(f.y, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
+                       run_bin, run);
+            mass_accum(f.z, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
+                       run_bin, run);
+            mass_accum(f.w, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
+                       run_bin, run);
         }
-        run += q;
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) {
+                mass_accum(row[tv], softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax,
+                           inv_sum, h, run_bin, run);
+            }
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
+            mass_accum(row[v], softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum,
+                       h, run_bin, run);
+        }
     }
     if (run != 0ULL) atomicAdd(&h[run_bin], run);
     __syncthreads();
     if (h[threadIdx.x] != 0ULL) atomicAdd(&st->mass[r][threadIdx.x], h[threadIdx.x]);
-    if (!finish_part(&done[r], red)) return;
+    if (!finish_nparts(&done[r], parts, red)) return;
 
     h[threadIdx.x] = const_cast<volatile unsigned long long&>(st->mass[r][threadIdx.x]);
     st->mass[r][threadIdx.x] = 0ULL;
@@ -452,7 +608,7 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, float 
 }
 
 __global__ void __launch_bounds__(k_fast)
-trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, float softcap,
+trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts, float softcap,
                   float inv_softcap, float inv_t, TruncState* __restrict__ st,
                   uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
@@ -463,12 +619,38 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, float
     const uint32_t thr = st->thr[r];
     const float zmax = st->zmax[r];
     const float sum = st->sum[r];
-    const int chunk = (vocab + k_fast_parts - 1) / k_fast_parts;
-    const int v1 = min(vocab, (b + 1) * chunk);
     float k = 0.0f;
-    for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-        const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-        if (fkey(z) >= thr) k += expf(z - zmax) / sum;
+    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            const float z0 = transform_logit(f.x, softcap, inv_softcap, inv_t);
+            const float z1 = transform_logit(f.y, softcap, inv_softcap, inv_t);
+            const float z2 = transform_logit(f.z, softcap, inv_softcap, inv_t);
+            const float z3 = transform_logit(f.w, softcap, inv_softcap, inv_t);
+            if (fkey(z0) >= thr) k += expf(z0 - zmax) / sum;
+            if (fkey(z1) >= thr) k += expf(z1 - zmax) / sum;
+            if (fkey(z2) >= thr) k += expf(z2 - zmax) / sum;
+            if (fkey(z3) >= thr) k += expf(z3 - zmax) / sum;
+        }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) {
+                const float z = transform_logit(row[tv], softcap, inv_softcap, inv_t);
+                if (fkey(z) >= thr) k += expf(z - zmax) / sum;
+            }
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
+            const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
+            if (fkey(z) >= thr) k += expf(z - zmax) / sum;
+        }
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) k += __shfl_xor_sync(0xFFFFFFFFu, k, o);
@@ -479,8 +661,9 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, float
         for (int w = 0; w < k_fast_warps; ++w) x += red.f[w];
         st->s[r][b] = x;
     }
-    if (!finish_part(&done[r], red)) return;
-    const float kept = fast_sum(const_cast<volatile float&>(st->s[r][threadIdx.x]), red);
+    if (!finish_nparts(&done[r], parts, red)) return;
+    const float sk = threadIdx.x < parts ? const_cast<volatile float&>(st->s[r][threadIdx.x]) : 0.0f;
+    const float kept = fast_sum(sk, red);
     if (threadIdx.x == 0) {
         st->kept[r] = kept;
         done[r] = 0u;
@@ -488,8 +671,8 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, float
 }
 
 __global__ void __launch_bounds__(k_fast)
-trunc_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, float softcap,
-                   float inv_softcap, float inv_t, const TruncState* __restrict__ st,
+trunc_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
+                   float softcap, float inv_softcap, float inv_t, const TruncState* __restrict__ st,
                    float* __restrict__ probs) {
     const int r = blockIdx.y;
     const int b = blockIdx.x;
@@ -499,11 +682,30 @@ trunc_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, floa
     const float zmax = st->zmax[r];
     const float sum = st->sum[r];
     const float kept = st->kept[r];
-    const int chunk = (vocab + k_fast_parts - 1) / k_fast_parts;
-    const int v1 = min(vocab, (b + 1) * chunk);
-    for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-        const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-        pr[v] = fkey(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.0f;
+    auto eval = [&](float x) -> float {
+        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+        return fkey(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.0f;
+    };
+    if (((reinterpret_cast<std::uintptr_t>(row) | reinterpret_cast<std::uintptr_t>(pr)) & 15u) ==
+        0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        auto* pr4 = reinterpret_cast<float4*>(pr);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            pr4[q] = make_float4(eval(f.x), eval(f.y), eval(f.z), eval(f.w));
+        }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) pr[tv] = eval(row[tv]);
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) pr[v] = eval(row[v]);
     }
 }
 
@@ -516,30 +718,35 @@ bool plain_sampling(const SamplingParams& p, int vocab) noexcept {
 }
 
 void launch_truncation(const float* in, int rows, int vocab, int64_t stride, float softcap,
-                       float inv_t, const SamplingParams& p, const WorkspaceView& wv,
-                       Stream stream) {
+                       float inv_t, const SamplingParams& p, bool need_stats,
+                       const WorkspaceView& wv, Stream stream) {
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
-    const dim3 grid(k_fast_parts, static_cast<unsigned>(rows));
+    const int parts = fast_parts_for(rows);
+    const dim3 grid(static_cast<unsigned>(parts), static_cast<unsigned>(rows));
     trunc_init_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
         top_k_active(p, vocab) ? p.top_k : 0, wv.trunc);
     CUDA_CHECK(cudaGetLastError());
     if (top_k_active(p, vocab)) {
         for (int shift = 24; shift >= 0; shift -= 8) {
-            kth_pass_kernel<<<grid, k_fast, 0, stream>>>(in, vocab, stride, softcap, inv_softcap,
-                                                         inv_t, shift, wv.trunc, wv.trunc_done);
+            kth_pass_kernel<<<grid, k_fast, 0, stream>>>(in, vocab, stride, parts, softcap,
+                                                         inv_softcap, inv_t, shift, wv.trunc,
+                                                         wv.trunc_done);
             CUDA_CHECK(cudaGetLastError());
         }
     }
-    trunc_stats_kernel<<<grid, k_fast, 0, stream>>>(in, vocab, stride, softcap, inv_softcap, inv_t,
-                                                    wv.trunc, wv.trunc_done);
-    CUDA_CHECK(cudaGetLastError());
+    if (need_stats || p.top_p < 1.0f) {
+        trunc_stats_kernel<<<grid, k_fast, 0, stream>>>(in, vocab, stride, parts, softcap,
+                                                        inv_softcap, inv_t, wv.trunc,
+                                                        wv.trunc_done);
+        CUDA_CHECK(cudaGetLastError());
+    }
     if (p.top_p < 1.0f) {
         const unsigned long long limit =
             static_cast<unsigned long long>(static_cast<double>(p.top_p) * k_mass_one);
         for (int shift = 24; shift >= 0; shift -= 8) {
-            mass_pass_kernel<<<grid, k_fast, 0, stream>>>(in, vocab, stride, softcap, inv_softcap,
-                                                          inv_t, shift, limit, wv.trunc,
-                                                          wv.trunc_done);
+            mass_pass_kernel<<<grid, k_fast, 0, stream>>>(in, vocab, stride, parts, softcap,
+                                                          inv_softcap, inv_t, shift, limit,
+                                                          wv.trunc, wv.trunc_done);
             CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -551,9 +758,11 @@ namespace detail {
 
 void launch_qstats(const float* draft_logits, int rows, int vocab, int64_t stride,
                    float temperature, const WorkspaceView& ws, float* qstats_out, Stream stream) {
-    softmax_stats_kernel<<<dim3(k_fast_parts, static_cast<unsigned>(rows)), k_fast, 0, stream>>>(
-        draft_logits, vocab, stride, 0.0f, 0.0f, 1.0f / temperature, true, temperature, ws.softmax,
-        ws.softmax_done, qstats_out);
+    const int parts = fast_parts_for(rows);
+    softmax_stats_kernel<<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(rows)), k_fast,
+                           0, stream>>>(draft_logits, vocab, stride, parts, 0.0f, 0.0f,
+                                        1.0f / temperature, true, temperature, ws.softmax,
+                                        ws.softmax_done, qstats_out);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -574,29 +783,32 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
 
     if (rows <= k_fast_max_rows && plain_sampling(params, vocab)) {
         const WorkspaceView wv = bind_workspace(ws, rows);
-        const dim3 grid(k_fast_parts, static_cast<unsigned>(rows));
+        const int parts = fast_parts_for(rows);
+        const dim3 grid(static_cast<unsigned>(parts), static_cast<unsigned>(rows));
         softmax_stats_kernel<<<grid, k_fast, 0, stream>>>(
-            logits, vocab, logits_stride_elems, softcap, inv_softcap, inv_t, false,
+            logits, vocab, logits_stride_elems, parts, softcap, inv_softcap, inv_t, false,
             params.temperature, wv.softmax, wv.softmax_done, nullptr);
         CUDA_CHECK(cudaGetLastError());
         softmax_write_kernel<<<grid, k_fast, 0, stream>>>(
-            logits, vocab, logits_stride_elems, softcap, inv_softcap, inv_t, wv.softmax, probs);
+            logits, vocab, logits_stride_elems, parts, softcap, inv_softcap, inv_t, wv.softmax,
+            probs);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (rows <= k_fast_max_rows) {
         const WorkspaceView wv = bind_workspace(ws, rows);
-        launch_truncation(logits, rows, vocab, logits_stride_elems, softcap, inv_t, params, wv,
-                          stream);
-        const dim3 grid(k_fast_parts, static_cast<unsigned>(rows));
+        launch_truncation(logits, rows, vocab, logits_stride_elems, softcap, inv_t, params, true,
+                          wv, stream);
+        const int parts = fast_parts_for(rows);
+        const dim3 grid(static_cast<unsigned>(parts), static_cast<unsigned>(rows));
         if (params.top_p < 1.0f) {
             trunc_kept_kernel<<<grid, k_fast, 0, stream>>>(
-                logits, vocab, logits_stride_elems, softcap, inv_softcap, inv_t, wv.trunc,
+                logits, vocab, logits_stride_elems, parts, softcap, inv_softcap, inv_t, wv.trunc,
                 wv.trunc_done);
             CUDA_CHECK(cudaGetLastError());
         }
         trunc_write_kernel<<<grid, k_fast, 0, stream>>>(
-            logits, vocab, logits_stride_elems, softcap, inv_softcap, inv_t, wv.trunc, probs);
+            logits, vocab, logits_stride_elems, parts, softcap, inv_softcap, inv_t, wv.trunc, probs);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -630,8 +842,8 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
     }
     if (rows <= k_fast_max_rows) {
         const WorkspaceView wv = bind_workspace(ws, rows);
-        launch_truncation(logits, rows, vocab, logits_stride_elems, softcap, inv_t, params, wv,
-                          stream);
+        launch_truncation(logits, rows, vocab, logits_stride_elems, softcap, inv_t, params, false,
+                          wv, stream);
         launch_select_gumbel_logit(logits, rows, vocab, logits_stride_elems, softcap, inv_t,
                                    rng.seed, rng.counter++, wv.trunc->thr, wv, out, stream);
         return;
