@@ -213,12 +213,18 @@ __global__ void __launch_bounds__(Block) gemv_m1_kernel(const uint8_t* __restric
         } else {
             unpack_bf16x8(wv[i], wf);
         }
-        unpack_bf16x8(pdl_load_dep_u4(x + col), xf);
         if constexpr (k_epc == 16) {
+            float xf_lo[8];
             float xf_hi[8];
+            unpack_bf16x8(pdl_load_dep_u4(x + col), xf_lo);
             unpack_bf16x8(pdl_load_dep_u4(x + col + 8), xf_hi);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) xf[8 + j] = xf_hi[j];
+            for (int j = 0; j < 8; ++j) {
+                xf[j] = xf_lo[j];
+                xf[8 + j] = xf_hi[j];
+            }
+        } else {
+            unpack_bf16x8(pdl_load_dep_u4(x + col), xf);
         }
 #pragma unroll
         for (int j = 0; j < k_epc; ++j) acc = fmaf(wf[j], xf[j], acc);
@@ -232,11 +238,7 @@ __global__ void __launch_bounds__(Block) gemv_m1_kernel(const uint8_t* __restric
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-#define SEPPIA_GEMV_MMA_BOUNDS(threads) __maxnreg__(96)
-#else
 #define SEPPIA_GEMV_MMA_BOUNDS(threads) __launch_bounds__(threads)
-#endif
 
 template <weights::DenseFormat Fmt, int K, int M, int SplitK, int U, class Epi, bool Gather,
           l2::Evict Evict>
@@ -504,8 +506,8 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
 
         auto launch_with_evict = [&](auto evict_tag) {
             constexpr l2::Evict k_evict = decltype(evict_tag)::value;
-            const bool force_tc = (paths.dense_m1 == gpu::DenseM1Path::tensor_core);
             if constexpr (MM == 1 && Block > 0) {
+                const bool force_tc = (paths.dense_m1 == gpu::DenseM1Path::tensor_core);
                 constexpr int B = Block > 0 ? Block : 32;
                 if (w.format == weights::DenseFormat::fp8) {
                     if (force_tc) {

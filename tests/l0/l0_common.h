@@ -44,13 +44,17 @@ class DeviceArray {
     DeviceArray() noexcept = default;
     explicit DeviceArray(std::size_t n)
         : buf_(std::max<std::size_t>(n * sizeof(T), 16)), count_(n) {
-        if (n > 0) CUDA_CHECK(cudaMemset(buf_.data(), 0, n * sizeof(T)));
+        if (n > 0) {
+            CUDA_CHECK(cudaMemset(buf_.data(), 0, n * sizeof(T)));
+            cuda::sync_setup(nullptr);
+        }
     }
     explicit DeviceArray(std::span<const T> src)
         : buf_(std::max<std::size_t>(src.size() * sizeof(T), 16)), count_(src.size()) {
         if (!src.empty()) {
             CUDA_CHECK(cudaMemcpy(buf_.data(), src.data(), src.size() * sizeof(T),
                                   cudaMemcpyHostToDevice));
+            cuda::sync_setup(nullptr);
         }
     }
     explicit DeviceArray(const std::vector<T>& src) : DeviceArray(std::span<const T>(src)) {}
@@ -69,6 +73,7 @@ class DeviceArray {
         if (count_ > 0) {
             CUDA_CHECK(cudaMemcpy(buf_.data(), src.data(), count_ * sizeof(T),
                                   cudaMemcpyHostToDevice));
+            cuda::sync_setup(nullptr);
         }
     }
 

@@ -4,3 +4,5 @@ Format: `<YYYY-MM-DD HH:MM> <id> <what> <number>`
 
 2026-12-01 23:25 BASELINE wave1 e0ea500 CPU-host+GGUFv3+6-seams+text/image+serve/web+CLI 19/19_cpu_tests_pass 0_perf_lint_violations
 2026-12-01 23:35 LAB-INIT R0 created briefs/HOUSE.md PLAN.md SCHEDULE.md LOG.md briefs/R0/S0-01.md briefs/R0/S0-02.md target=RTX4090_only
+2026-12-02 00:34 S0-01 Hold1_silicon_ceilings+docs/ceilings.md GDDR6X_read=959.6GB/s D2D=919.6GB/s L2_64M=5036.7GB/s_cliff@96M=2189.8GB/s TC_BF16=329.9TF_INT8=675.8TOPS_FP8=639.8TF graph500=249.5us_vs_eager=582.1us bare_int8_k8v4_4K=238.7tok/s 500K_k8v4_fit=500.7K_safe
+2026-12-02 00:52 S0-02 sm89-release-build+gates build=241/241_0warn_0spills_0lint cpu=19/19 l0=6/9(3_tie_outliers_0_loosened) l1=5/5+1skip(graph_bit_exact+reuse_park_fixed) smoke_4090=173.6_plain/204.3_dspark_tok_s

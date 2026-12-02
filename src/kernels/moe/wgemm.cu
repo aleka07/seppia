@@ -450,14 +450,23 @@ __global__ void __launch_bounds__(k_nt) wgemm_generic_kernel(const WgemmArgs g) 
                 decode_row_chunk32<k_fmt>(g.codes + global_row[nt] * k_rb, g.scales, g.factors, e,
                                           global_row[nt], k_k, chunk32, w16[nt]);
             }
+            auto sel4 = [c](uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+                return c == 0 ? v0 : (c == 1 ? v1 : (c == 2 ? v2 : v3));
+            };
 #pragma unroll
             for (int sk = 0; sk < 2; ++sk) {
                 const int kk = sub * 2 + sk;
-                const uint32_t b00 = w16[0][sk * 8 + c];
-                const uint32_t b01 = w16[0][sk * 8 + 4 + c];
-                const uint32_t b10 = w16[1][sk * 8 + c];
-                const uint32_t b11 = w16[1][sk * 8 + 4 + c];
-                for (int mt = 0; mt < mact; ++mt) {
+                const uint32_t b00 =
+                    sel4(w16[0][sk * 8 + 0], w16[0][sk * 8 + 1], w16[0][sk * 8 + 2], w16[0][sk * 8 + 3]);
+                const uint32_t b01 =
+                    sel4(w16[0][sk * 8 + 4], w16[0][sk * 8 + 5], w16[0][sk * 8 + 6], w16[0][sk * 8 + 7]);
+                const uint32_t b10 =
+                    sel4(w16[1][sk * 8 + 0], w16[1][sk * 8 + 1], w16[1][sk * 8 + 2], w16[1][sk * 8 + 3]);
+                const uint32_t b11 =
+                    sel4(w16[1][sk * 8 + 4], w16[1][sk * 8 + 5], w16[1][sk * 8 + 6], w16[1][sk * 8 + 7]);
+#pragma unroll
+                for (int mt = 0; mt < k_tm / 16; ++mt) {
+                    if (mt >= mact) break;
                     uint32_t a_frag[4];
                     ldmatrix_x4(a_frag, a_smem_addr + a_off[kk] +
                                             static_cast<uint32_t>(mt * 16 * k_bk * 2));

@@ -134,15 +134,14 @@ void State::restore_checkpoint(const void* src_dev, Stream stream) {
     }
 }
 
-std::vector<ConstDeviceSpan> State::park_read_spans(int tokens) const {
+std::vector<ConstDeviceSpan> State::park_read_spans(const void* ckpt_dev, int tokens) const {
+    SEPPIA_CHECK(ckpt_dev != nullptr, "park_read_spans: null checkpoint");
     if (tokens < 0 || tokens > max_ctx_tokens) {
         throw std::invalid_argument("park_read_spans: tokens out of range");
     }
     std::vector<ConstDeviceSpan> spans;
-    spans.reserve(7 + static_cast<std::size_t>(arch::k_full_visits) * 3);
-    for (const CheckpointPart& part : checkpoint_parts(*this)) {
-        spans.emplace_back(part.ptr, part.bytes, 0, 1);
-    }
+    spans.reserve(1 + static_cast<std::size_t>(arch::k_full_visits) * 3);
+    spans.emplace_back(ckpt_dev, checkpoint_bytes(), 0, 1);
     if (tokens > 0) {
         const std::size_t kb = kv::k_bytes(kv_format, tokens);
         const std::size_t vb = kv::v_bytes(kv_format, tokens);
@@ -157,15 +156,14 @@ std::vector<ConstDeviceSpan> State::park_read_spans(int tokens) const {
     return spans;
 }
 
-std::vector<DeviceSpan> State::park_write_spans(int tokens) {
+std::vector<DeviceSpan> State::park_write_spans(void* ckpt_dev, int tokens) {
+    SEPPIA_CHECK(ckpt_dev != nullptr, "park_write_spans: null checkpoint");
     if (tokens < 0 || tokens > max_ctx_tokens) {
         throw std::invalid_argument("park_write_spans: tokens out of range");
     }
     std::vector<DeviceSpan> spans;
-    spans.reserve(7 + static_cast<std::size_t>(arch::k_full_visits) * 3);
-    for (const CheckpointPart& part : checkpoint_parts(*this)) {
-        spans.emplace_back(part.ptr, part.bytes, 0, 1);
-    }
+    spans.reserve(1 + static_cast<std::size_t>(arch::k_full_visits) * 3);
+    spans.emplace_back(ckpt_dev, checkpoint_bytes(), 0, 1);
     if (tokens > 0) {
         const std::size_t kb = kv::k_bytes(kv_format, tokens);
         const std::size_t vb = kv::v_bytes(kv_format, tokens);

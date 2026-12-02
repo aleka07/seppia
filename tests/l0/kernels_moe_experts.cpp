@@ -110,6 +110,9 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
                     std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
                 }
                 model::dequant_row_f32(weights::Storage::q4_k, rp, cols, &m.decoded[row_idx * cols]);
+                for (int c = 0; c < cols; ++c) {
+                    m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
+                }
             }
         }
         m.codes.emplace(raw);
@@ -130,6 +133,9 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
                     std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
                 }
                 model::dequant_row_f32(weights::Storage::q8_0, rp, cols, &m.decoded[row_idx * cols]);
+                for (int c = 0; c < cols; ++c) {
+                    m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
+                }
             }
         }
         m.codes.emplace(raw);

@@ -4,7 +4,8 @@
 
 #include <cuda_runtime.h>
 
-#include <cstdio>
+#include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -24,7 +25,9 @@ Facts read(int device_index) {
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device_index));
 
     Facts f{};
-    std::snprintf(f.name.data(), f.name.size(), "%s", prop.name);
+    const std::size_t name_len = std::min(std::strlen(prop.name), f.name.size() - 1);
+    std::memcpy(f.name.data(), prop.name, name_len);
+    f.name[name_len] = '\0';
     f.cc_major = prop.major;
     f.cc_minor = prop.minor;
     f.sms = prop.multiProcessorCount;

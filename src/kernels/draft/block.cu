@@ -58,8 +58,9 @@ __device__ __forceinline__ void load_alpha_row(const uint16_t* alpha, int part, 
     const uint4 v = ld_weight_cg(alpha + 8 * (part >> 1));
     float f[8];
     unpack_bf16x8(v, f);
+    const bool hi = (part & 1) != 0;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) a[j] = f[4 * (part & 1) + j];
+    for (int j = 0; j < 4; ++j) a[j] = hi ? f[4 + j] : f[j];
 }
 
 __device__ __forceinline__ float norm_rope_head(float x, const uint16_t* __restrict__ weight,
@@ -170,8 +171,11 @@ __global__ void __launch_bounds__(k_row_threads)
     const int r = blockIdx.x;
     const int part = part0 + blockIdx.y;
     const int col = 8 * threadIdx.x;
-    const uint16_t* norm =
-        part < 3 ? layers.ctx_norm_bf16[part] : (part == 3 ? w.f_norm : w.in_norm);
+    const uint16_t* norm = part == 0   ? layers.ctx_norm_bf16[0]
+                           : part == 1 ? layers.ctx_norm_bf16[1]
+                           : part == 2 ? layers.ctx_norm_bf16[2]
+                           : part == 3 ? w.f_norm
+                                       : w.in_norm;
     const uint4 wv = ld_weight_cg(norm + col);
     uint4 aux[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -195,8 +199,9 @@ __global__ void __launch_bounds__(k_row_threads)
         const int start = p->round_start;
         n = *in.accepted_dev + 1;
         taps = in.taps_bf16[0];
-        for (int i = 0; i < in.num_widths; ++i) {
-            if (in.widths[i] == width) taps = in.taps_bf16[i];
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            if (i < in.num_widths && in.widths[i] == width) taps = in.taps_bf16[i];
         }
         anchor = p->temperature > 0.0f ? *in.next_sampled_dev : *in.next_greedy_dev;
         if (r == 0 && blockIdx.y == 0 && threadIdx.x == 0) {

@@ -168,27 +168,25 @@ SEPPIA_HD float quant_ue4m3_to_f32(uint8_t bits) {
 }
 
 SEPPIA_HD int8_t iq4nl_value(uint8_t idx) {
-    constexpr int8_t k_table[16] = {
-        -127, -104, -83, -65, -49, -35, -22, -10,
-        1,    13,   25,  38,  53,  69,  89,  113,
-    };
-    return k_table[idx & 0x0Fu];
+    constexpr uint64_t k_lo = 0xF6EADDCFBFAD9881ULL;
+    constexpr uint64_t k_hi = 0x7159453526190D01ULL;
+    const uint8_t u = idx & 0x0Fu;
+    const uint64_t w = (u & 8u) ? k_hi : k_lo;
+    return static_cast<int8_t>((w >> (8u * (u & 7u))) & 0xFFu);
 }
 
 SEPPIA_HD int8_t mxfp4_value(uint8_t idx) {
-    constexpr int8_t k_table[16] = {
-        0, 1, 2, 3, 4, 6, 8, 12,
-        0, -1, -2, -3, -4, -6, -8, -12,
-    };
-    return k_table[idx & 0x0Fu];
+    constexpr uint64_t k_mag = 0x0C08060403020100ULL;
+    const uint8_t u = idx & 0x0Fu;
+    const int8_t m = static_cast<int8_t>((k_mag >> (8u * (u & 7u))) & 0xFFu);
+    return (u & 8u) ? static_cast<int8_t>(-m) : m;
 }
 
 SEPPIA_HD float e2m1_value(uint8_t idx) {
-    constexpr float k_table[16] = {
-        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-    };
-    return k_table[idx & 0x0Fu];
+    constexpr uint64_t k_mag = 0x0C08060403020100ULL;
+    const uint8_t u = idx & 0x0Fu;
+    const float v = static_cast<float>((k_mag >> (8u * (u & 7u))) & 0xFFu) * 0.5f;
+    return (u & 8u) ? -v : v;
 }
 
 SEPPIA_HD void decode_k4_scale_min(int j, const uint8_t* scales, uint8_t& sc, uint8_t& m) {

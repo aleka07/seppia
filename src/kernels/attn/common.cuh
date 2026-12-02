@@ -45,7 +45,7 @@ inline constexpr float k_neg_init = -1e30f;
 inline constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
 inline constexpr float k_inv_3 = 1.0f / 3.0f;
 
-constexpr std::size_t part_bytes(int max_m) noexcept {
+__host__ __device__ constexpr std::size_t part_bytes(int max_m) noexcept {
     return static_cast<std::size_t>(k_hkv) * k_max_splits * k_gqa * max_m * k_pstr * sizeof(float);
 }
 

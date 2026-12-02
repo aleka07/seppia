@@ -280,7 +280,6 @@ residual_point_mass_kernel(const float* __restrict__ p, int vocab,
                            const float* __restrict__ u, float* __restrict__ ws_sum,
                            float* __restrict__ resid, AcceptResult* __restrict__ out) {
     __shared__ int sh_acc;
-    __shared__ int sh_n;
     __shared__ int sh_rej_tok;
     __shared__ float scratch[k_res_threads / 32];
     if (threadIdx.x == 0) {
@@ -292,7 +291,6 @@ residual_point_mass_kernel(const float* __restrict__ p, int vocab,
             if (!(u[acc] < pd)) break;
         }
         sh_acc = acc;
-        sh_n = n;
         sh_rej_tok = acc < n ? drafts[acc] : -1;
         if (blockIdx.x == 0) out->accepted = acc;
     }
