@@ -25,7 +25,7 @@
 namespace seppia {
 namespace {
 
-constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{512} << 20;
+constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
 constexpr int k_image_tile_px = 40;
 constexpr int k_min_fitted_ctx_tokens = 16;
 
