@@ -1,0 +1,75 @@
+{
+  "bench": "llm-serving-bench v3.3",
+  "model_id": "inkling-2-mini",
+  "gpu_name": "NVIDIA GeForce RTX 3090",
+  "max_ctx_tokens": 512000,
+  "bench_dir": "/home/zuppif/.cache/llm-serving-bench",
+  "short": {
+    "categories": {
+      "mt_bench": {
+        "prompt_count": 10,
+        "decode_tok_s": 194.08670942646475,
+        "ttft_median_ms": 48.784205,
+        "ttft_p90_ms": 70.426418,
+        "avg_tokens_per_verify": 1.838012958963283
+      },
+      "translation": {
+        "prompt_count": 10,
+        "decode_tok_s": 225.2753368995661,
+        "ttft_median_ms": 48.4203035,
+        "ttft_p90_ms": 57.003983,
+        "avg_tokens_per_verify": 2.4139626352015733
+      },
+      "summarization": {
+        "prompt_count": 10,
+        "decode_tok_s": 205.39261131617923,
+        "ttft_median_ms": 161.640156,
+        "ttft_p90_ms": 236.268339,
+        "avg_tokens_per_verify": 2.2650709219858154
+      },
+      "qa": {
+        "prompt_count": 10,
+        "decode_tok_s": 203.55372725957776,
+        "ttft_median_ms": 42.221602000000004,
+        "ttft_p90_ms": 53.583137,
+        "avg_tokens_per_verify": 2.054125998225377
+      },
+      "math_reasoning": {
+        "prompt_count": 10,
+        "decode_tok_s": 251.4161154474005,
+        "ttft_median_ms": 56.4591415,
+        "ttft_p90_ms": 71.38889599999999,
+        "avg_tokens_per_verify": 2.982808022922636
+      },
+      "rag": {
+        "prompt_count": 10,
+        "decode_tok_s": 259.68509908074816,
+        "ttft_median_ms": 168.2857705,
+        "ttft_p90_ms": 191.030304,
+        "avg_tokens_per_verify": 3.1574415744157442
+      },
+      "code (HumanEval)": {
+        "prompt_count": 20,
+        "decode_tok_s": 242.24916252004328,
+        "ttft_median_ms": 77.7074005,
+        "ttft_p90_ms": 88.88709300000001,
+        "avg_tokens_per_verify": 2.606382978723404
+      }
+    },
+    "total_prompts": 80,
+    "decode_tok_s": 226.99032059188474,
+    "ttft_median_ms": 67.7866205,
+    "ttft_p90_ms": 170.195156,
+    "avg_tokens_per_verify": 2.432940391459075
+  },
+  "agent": {
+    "session_count": 3,
+    "turn_count": 24,
+    "followup_count": 21,
+    "decode_tok_s": 250.52696886991941,
+    "first_ttft_median_ms": 480.65362700000003,
+    "followup_ttft_median_ms": 176.483684,
+    "followup_reused_ratio": 0.8403687337865818,
+    "avg_tokens_per_verify": 2.920769230769231
+  }
+}

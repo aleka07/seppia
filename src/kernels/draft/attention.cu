@@ -13,16 +13,14 @@ namespace {
 constexpr int k_q_per_kv = k_q_heads / k_kv_heads;
 constexpr int k_queries_per_kv = k_q_per_kv * k_block_tokens;
 constexpr int k_attn_threads = 128;
+constexpr float k_scale_log2e = 0.08838834764831845f * 1.4426950408889634f;
 
 static_assert(k_q_per_kv == 3 && k_block_tokens == 8 && k_head_dim == 128 &&
-              k_attn_max_chunks <= k_head_dim);
+              k_attn_max_chunks <= 64);
 
-template <bool k_fp8>
-struct TileRegs {
-    static constexpr int k_loads = k_fp8 ? 1 : 2;
-    uint4 k[k_loads];
-    uint4 v[k_loads];
-    int ctx_pos_val;
+struct Fp8TileRegs {
+    uint4 k;
+    uint4 v;
 };
 
 template <bool k_local, bool k_fp8>
@@ -30,14 +28,9 @@ __global__ void __launch_bounds__(k_attn_threads)
     attn_partial_kernel(const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
                         int num_keys, int chunk_keys, const int32_t* ctx_pos, const Params* p,
                         float* ws_o, float* ws_ml) {
-    constexpr int k_row_bytes = k_fp8 ? k_head_dim : 2 * k_head_dim;
-    constexpr int k_loads = TileRegs<k_fp8>::k_loads;
-    constexpr float k_scale = 0.08838834764831845f;
-
     __shared__ __align__(16) uint16_t qs[k_q_per_kv][k_block_tokens][k_head_dim];
-    __shared__ __align__(16) uint16_t kt[2][k_attn_tile][k_head_dim];
-    __shared__ __align__(16) uint16_t vt[2][k_attn_tile][k_head_dim];
-    __shared__ __align__(16) uint16_t pt[k_q_per_kv][k_block_tokens][k_attn_tile];
+    __shared__ __align__(16) uint16_t kt[2][k_attn_tile * k_head_dim];
+    __shared__ __align__(16) uint16_t vt[2][k_attn_tile * k_head_dim];
     __shared__ uint32_t vmask[2];
 
     pdl_trigger();
@@ -66,28 +59,6 @@ __global__ void __launch_bounds__(k_attn_threads)
     const int t = lane & 3;
     const int lm = lane >> 3;
     const int lr = lane & 7;
-
-    auto load_tile = [&](TileRegs<k_fp8>& dst, int t0) {
-#pragma unroll
-        for (int j = 0; j < k_loads; ++j) {
-            const int idx = tid + k_attn_threads * j;
-            const int key = t0 + idx / (k_row_bytes / 16);
-            const int piece = idx % (k_row_bytes / 16);
-            const std::size_t at = (std::size_t(key) * k_kv_heads + g) * k_row_bytes + 16 * piece;
-            const bool live = key < kend;
-            dst.k[j] = live ? l2::ld_kv<l2::Evict::none>(k_cache + at, 0) : make_uint4(0, 0, 0, 0);
-            dst.v[j] = live ? l2::ld_kv<l2::Evict::none>(v_cache + at, 0) : make_uint4(0, 0, 0, 0);
-        }
-        dst.ctx_pos_val = 0;
-        if constexpr (k_local) {
-            if (tid < k_attn_tile && t0 + tid < k_window) dst.ctx_pos_val = ctx_pos[t0 + tid];
-        }
-    };
-
-    TileRegs<k_fp8> ra;
-    TileRegs<k_fp8> rb;
-    load_tile(ra, k0);
-    if (k0 + k_attn_tile < kend) load_tile(rb, k0 + k_attn_tile);
 
     {
         uint4 qv[k_q_per_kv];
@@ -127,64 +98,13 @@ __global__ void __launch_bounds__(k_attn_threads)
         oacc[d][3] = 0.0f;
     }
 
-    auto process_tile = [&](TileRegs<k_fp8>& src, int t0, int buf) {
-        if (warp == 0) {
-            const int j = t0 + lane;
-            bool valid_key = lane < k_attn_tile && j < kend;
-            if constexpr (k_local) {
-                if (j < k_window) {
-                    valid_key = valid_key && src.ctx_pos_val >= 0 && src.ctx_pos_val < pos &&
-                                src.ctx_pos_val >= pos - k_window;
-                }
-            }
-            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, valid_key);
-            if (lane == 0) vmask[buf] = mask;
-        }
-        __syncthreads();
-        const uint32_t mask = vmask[buf];
-        if (mask == 0u) {
-            if (t0 + 2 * k_attn_tile < kend) load_tile(src, t0 + 2 * k_attn_tile);
-            return;
-        }
-
-#pragma unroll
-        for (int j = 0; j < k_loads; ++j) {
-            const int idx = tid + k_attn_threads * j;
-            const int key = idx / (k_row_bytes / 16);
-            const int piece = idx % (k_row_bytes / 16);
-            if constexpr (k_fp8) {
-                const uint32_t kw[4] = {src.k[j].x, src.k[j].y, src.k[j].z, src.k[j].w};
-                const uint32_t vw[4] = {src.v[j].x, src.v[j].y, src.v[j].z, src.v[j].w};
-                uint32_t kb[8];
-                uint32_t vb[8];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    kb[2 * i] = fp8x::e4m3x2_to_bf16x2(kw[i]);
-                    kb[2 * i + 1] = fp8x::e4m3x2_to_bf16x2(kw[i] >> 16);
-                    vb[2 * i] = fp8x::e4m3x2_to_bf16x2(vw[i]);
-                    vb[2 * i + 1] = fp8x::e4m3x2_to_bf16x2(vw[i] >> 16);
-                }
-                uint4* kd = reinterpret_cast<uint4*>(&kt[buf][key][16 * piece]);
-                uint4* vd = reinterpret_cast<uint4*>(&vt[buf][key][16 * piece]);
-                kd[0] = make_uint4(kb[0], kb[1], kb[2], kb[3]);
-                kd[1] = make_uint4(kb[4], kb[5], kb[6], kb[7]);
-                vd[0] = make_uint4(vb[0], vb[1], vb[2], vb[3]);
-                vd[1] = make_uint4(vb[4], vb[5], vb[6], vb[7]);
-            } else {
-                *reinterpret_cast<uint4*>(&kt[buf][key][8 * piece]) = src.k[j];
-                *reinterpret_cast<uint4*>(&vt[buf][key][8 * piece]) = src.v[j];
-            }
-        }
-        __syncthreads();
-
-        if (t0 + 2 * k_attn_tile < kend) load_tile(src, t0 + 2 * k_attn_tile);
-        if (!is_head_warp) return;
-
+    auto compute_tile = [&](int buf, uint32_t mask) {
+        if (mask == 0u || !is_head_warp) return;
         float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int s = 0; s < k_head_dim / 16; ++s) {
             uint32_t a[4];
-            ldmatrix_x4(a, &kt[buf][8 * (lm & 1) + lr][16 * s + 8 * (lm >> 1)]);
+            ldmatrix_x4(a, &kt[buf][swizzle_chunk<16>(8 * (lm & 1) + lr, 2 * s + (lm >> 1))]);
             mma_m16n8k16_bf16(sc, a, qb[s]);
         }
 
@@ -197,7 +117,7 @@ __global__ void __launch_bounds__(k_attn_threads)
             float mt = -INFINITY;
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
-                xs[kk] = valid[kk] ? sc[2 * kk + e] * k_scale : -INFINITY;
+                xs[kk] = valid[kk] ? sc[2 * kk + e] * k_scale_log2e : -INFINITY;
                 mt = fmaxf(mt, xs[kk]);
             }
 #pragma unroll
@@ -205,11 +125,11 @@ __global__ void __launch_bounds__(k_attn_threads)
             const float m_new = fmaxf(m_run[e], mt);
             alpha[e] = m_new == m_run[e]
                            ? 1.0f
-                           : (m_run[e] == -INFINITY ? 0.0f : __expf(m_run[e] - m_new));
+                           : (m_run[e] == -INFINITY ? 0.0f : ex2_approx_ftz(m_run[e] - m_new));
             float ps = 0.0f;
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
-                pb16[e][kk] = f32_to_bf16_bits(valid[kk] ? __expf(xs[kk] - m_new) : 0.0f);
+                pb16[e][kk] = f32_to_bf16_bits(valid[kk] ? ex2_approx_ftz(xs[kk] - m_new) : 0.0f);
                 ps += bf16_bits_to_f32(pb16[e][kk]);
             }
 #pragma unroll
@@ -218,15 +138,11 @@ __global__ void __launch_bounds__(k_attn_threads)
             m_run[e] = m_new;
         }
 
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-#pragma unroll
-            for (int kk = 0; kk < 2; ++kk) pt[warp][2 * t + e][gl + 8 * kk] = pb16[e][kk];
-        }
-        __syncwarp();
-
-        uint32_t pf[2];
-        ldmatrix_x2(pf, &pt[warp][lr][8 * (lm & 1)]);
+        const uint32_t p0 =
+            static_cast<uint32_t>(pb16[0][0]) | (static_cast<uint32_t>(pb16[1][0]) << 16);
+        const uint32_t p1 =
+            static_cast<uint32_t>(pb16[0][1]) | (static_cast<uint32_t>(pb16[1][1]) << 16);
+        const uint32_t pf[2] = {movmatrix_x1(p0), movmatrix_x1(p1)};
 
         const bool rescale = __any_sync(0xFFFFFFFFu, alpha[0] != 1.0f || alpha[1] != 1.0f);
 #pragma unroll
@@ -238,15 +154,117 @@ __global__ void __launch_bounds__(k_attn_threads)
                 oacc[d][3] *= alpha[1];
             }
             uint32_t a[4];
-            ldmatrix_x4_trans(a, &vt[buf][8 * (lm >> 1) + lr][16 * d + 8 * (lm & 1)]);
+            ldmatrix_x4_trans(
+                a, &vt[buf][swizzle_chunk<16>(8 * (lm >> 1) + lr, 2 * d + (lm & 1))]);
             mma_m16n8k16_bf16(oacc[d], a, pf);
         }
     };
 
-    for (int t0 = k0; t0 < kend; t0 += 2 * k_attn_tile) {
-        process_tile(ra, t0, 0);
-        if (t0 + k_attn_tile < kend) process_tile(rb, t0 + k_attn_tile, 1);
+    auto eval_mask = [&](int t0, int buf) {
+        if (warp == 0) {
+            const int j = t0 + lane;
+            bool valid_key = lane < k_attn_tile && j < kend;
+            if constexpr (k_local) {
+                if (valid_key && j < k_window) {
+                    const int cp = ctx_pos[j];
+                    valid_key = cp >= 0 && cp < pos && cp >= pos - k_window;
+                }
+            }
+            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, valid_key);
+            if (lane == 0) vmask[buf] = mask;
+        }
+    };
+
+    if constexpr (!k_fp8) {
+        auto issue_bf16 = [&](int stage, int t0) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int idx = tid + k_attn_threads * j;
+                const int key_local = idx >> 4;
+                const int piece = idx & 15;
+                const int key = t0 + key_local;
+                const bool live = key < kend;
+                const std::size_t at =
+                    (std::size_t(live ? key : 0) * k_kv_heads + g) * (2 * k_head_dim) + 16 * piece;
+                cp_async16(&kt[stage][swizzle_chunk<16>(key_local, piece)], k_cache + at,
+                           live ? 16 : 0);
+                cp_async16(&vt[stage][swizzle_chunk<16>(key_local, piece)], v_cache + at,
+                           live ? 16 : 0);
+            }
+            cp_async_commit();
+        };
+
+        issue_bf16(0, k0);
+        int step = 0;
+        for (int t0 = k0; t0 < kend; t0 += k_attn_tile, ++step) {
+            const int cur = step & 1;
+            const bool has_next = t0 + k_attn_tile < kend;
+            if (has_next) {
+                issue_bf16(cur ^ 1, t0 + k_attn_tile);
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            eval_mask(t0, cur);
+            __syncthreads();
+            compute_tile(cur, vmask[cur]);
+            if (has_next) __syncthreads();
+        }
+    } else {
+        auto load_fp8 = [&](Fp8TileRegs& dst, int t0) {
+            const int key = t0 + (tid >> 3);
+            const int piece = tid & 7;
+            const bool live = key < kend;
+            const std::size_t at =
+                (std::size_t(live ? key : 0) * k_kv_heads + g) * k_head_dim + 16 * piece;
+            dst.k = live ? l2::ld_kv<l2::Evict::none>(k_cache + at, 0) : make_uint4(0, 0, 0, 0);
+            dst.v = live ? l2::ld_kv<l2::Evict::none>(v_cache + at, 0) : make_uint4(0, 0, 0, 0);
+        };
+
+        auto store_fp8 = [&](const Fp8TileRegs& src, int buf) {
+            const int key_local = tid >> 3;
+            const int piece = tid & 7;
+            const uint32_t kw[4] = {src.k.x, src.k.y, src.k.z, src.k.w};
+            const uint32_t vw[4] = {src.v.x, src.v.y, src.v.z, src.v.w};
+            uint32_t kb[8];
+            uint32_t vb[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kb[2 * i] = fp8x::e4m3x2_to_bf16x2(kw[i]);
+                kb[2 * i + 1] = fp8x::e4m3x2_to_bf16x2(kw[i] >> 16);
+                vb[2 * i] = fp8x::e4m3x2_to_bf16x2(vw[i]);
+                vb[2 * i + 1] = fp8x::e4m3x2_to_bf16x2(vw[i] >> 16);
+            }
+            *reinterpret_cast<uint4*>(&kt[buf][swizzle_chunk<16>(key_local, 2 * piece)]) =
+                make_uint4(kb[0], kb[1], kb[2], kb[3]);
+            *reinterpret_cast<uint4*>(&kt[buf][swizzle_chunk<16>(key_local, 2 * piece + 1)]) =
+                make_uint4(kb[4], kb[5], kb[6], kb[7]);
+            *reinterpret_cast<uint4*>(&vt[buf][swizzle_chunk<16>(key_local, 2 * piece)]) =
+                make_uint4(vb[0], vb[1], vb[2], vb[3]);
+            *reinterpret_cast<uint4*>(&vt[buf][swizzle_chunk<16>(key_local, 2 * piece + 1)]) =
+                make_uint4(vb[4], vb[5], vb[6], vb[7]);
+        };
+
+        Fp8TileRegs ra;
+        Fp8TileRegs rb;
+        load_fp8(ra, k0);
+        if (k0 + k_attn_tile < kend) load_fp8(rb, k0 + k_attn_tile);
+        for (int t0 = k0; t0 < kend; t0 += 2 * k_attn_tile) {
+            eval_mask(t0, 0);
+            store_fp8(ra, 0);
+            __syncthreads();
+            if (t0 + 2 * k_attn_tile < kend) load_fp8(ra, t0 + 2 * k_attn_tile);
+            compute_tile(0, vmask[0]);
+            if (t0 + k_attn_tile < kend) {
+                eval_mask(t0 + k_attn_tile, 1);
+                store_fp8(rb, 1);
+                __syncthreads();
+                if (t0 + 3 * k_attn_tile < kend) load_fp8(rb, t0 + 3 * k_attn_tile);
+                compute_tile(1, vmask[1]);
+            }
+        }
     }
+
     if (!is_head_warp) return;
 
     const std::size_t base = std::size_t(chunk) * k_kv_heads + g;
@@ -269,13 +287,16 @@ __global__ void __launch_bounds__(k_attn_threads)
 
 __global__ void __launch_bounds__(k_head_dim)
     attn_combine_kernel(const float* ws_o, const float* ws_ml, int chunks, uint16_t* out) {
-    __shared__ float scratch[33];
-    __shared__ float f[k_head_dim];
+    __shared__ float sh_m[2];
+    __shared__ float sh_l[2];
+    __shared__ float f[k_attn_max_chunks];
     pdl_trigger();
     pdl_wait();
     const int g = blockIdx.x / k_queries_per_kv;
     const int qi = blockIdx.x % k_queries_per_kv;
     const int d = threadIdx.x;
+    const int warp = d >> 5;
+    const int lane = d & 31;
 
     float mc = -INFINITY;
     float lc = 0.0f;
@@ -285,10 +306,21 @@ __global__ void __launch_bounds__(k_head_dim)
         mc = ml.x;
         lc = ml.y;
     }
-    const float m = block_reduce_max(mc, scratch);
-    const float fc = (mc == -INFINITY || lc == 0.0f) ? 0.0f : __expf(mc - m);
-    f[d] = fc;
-    const float l = block_reduce_sum(lc * fc, scratch);
+    if (warp < 2) {
+        const float wm = warp_reduce_max(mc);
+        if (lane == 0) sh_m[warp] = wm;
+    }
+    __syncthreads();
+    const float m = fmaxf(sh_m[0], sh_m[1]);
+    if (warp < 2) {
+        const float fc = (d < chunks && mc != -INFINITY && lc != 0.0f) ? ex2_approx_ftz(mc - m) : 0.0f;
+        if (d < k_attn_max_chunks) f[d] = fc;
+        const float wl = warp_reduce_sum(lc * fc);
+        if (lane == 0) sh_l[warp] = wl;
+    }
+    __syncthreads();
+    const float l = sh_l[0] + sh_l[1];
+
     float o = 0.0f;
     for (int c = 0; c < chunks; ++c) {
         const float w = f[c];

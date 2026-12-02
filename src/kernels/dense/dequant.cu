@@ -2,6 +2,7 @@
 #include "core/host/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/weight_tile.cuh"
 
@@ -114,50 +115,80 @@ __device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
     return (mags ^ mask) + sbit;
 }
 
-__device__ __forceinline__ uint32_t i8x4_to_e4m3x4(uint32_t packed) {
+__device__ __forceinline__ uint32_t i8_sm_word_to_e4m3x4(uint32_t word) {
+#if __CUDA_ARCH__ >= 890
+    // fma by 64.0 (+ +0.0) rescales i8_sm q*2^-6 to exact BF16 integers and canonicalizes -0 to +0.
+    uint32_t lo = i8_sm_lo_to_bf16x2(word);
+    uint32_t hi = i8_sm_hi_to_bf16x2(word);
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(lo) : "r"(lo), "r"(0x42804280u), "r"(0u));
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(hi) : "r"(hi), "r"(0x42804280u), "r"(0u));
+    return fp8x::f32x4_to_e4m3x4(bf16_lo_to_f32(lo), bf16_hi_to_f32(lo),
+                                 bf16_lo_to_f32(hi), bf16_hi_to_f32(hi));
+#else
+    const uint32_t packed = i8_sm_word_to_i8x4(word);
     const float a = static_cast<float>(static_cast<int8_t>(packed & 0xFFu));
     const float b = static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xFFu));
     const float c = static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xFFu));
     const float d = static_cast<float>(static_cast<int8_t>((packed >> 24) & 0xFFu));
     return fp8x::f32x4_to_e4m3x4(a, b, c, d);
+#endif
 }
 
 template <bool ToFp8>
 __device__ __forceinline__ uint4 unpack_int8_u4(uint4 u) {
-    const uint32_t x0 = i8_sm_word_to_i8x4(u.x);
-    const uint32_t x1 = i8_sm_word_to_i8x4(u.y);
-    const uint32_t x2 = i8_sm_word_to_i8x4(u.z);
-    const uint32_t x3 = i8_sm_word_to_i8x4(u.w);
     if constexpr (ToFp8) {
-        return make_uint4(i8x4_to_e4m3x4(x0), i8x4_to_e4m3x4(x1), i8x4_to_e4m3x4(x2),
-                          i8x4_to_e4m3x4(x3));
+        return make_uint4(i8_sm_word_to_e4m3x4(u.x), i8_sm_word_to_e4m3x4(u.y),
+                          i8_sm_word_to_e4m3x4(u.z), i8_sm_word_to_e4m3x4(u.w));
     }
-    return make_uint4(x0, x1, x2, x3);
+    return make_uint4(i8_sm_word_to_i8x4(u.x), i8_sm_word_to_i8x4(u.y),
+                      i8_sm_word_to_i8x4(u.z), i8_sm_word_to_i8x4(u.w));
 }
 
 template <bool ToFp8>
 __global__ void __launch_bounds__(256)
 unpack_int8_linear_kernel(const uint4* __restrict__ q, int64_t valid16, int64_t total16,
                           uint4* __restrict__ out) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
-    if (i >= total16) return;
-    out[i] = i < valid16 ? unpack_int8_u4<ToFp8>(__ldg(q + i)) : make_uint4(0u, 0u, 0u, 0u);
+    const uint64_t pol = l2::policy<l2::Evict::first>();
+    const int64_t base = static_cast<int64_t>(blockIdx.x) * 1024 + threadIdx.x;
+    if (base + 768 < valid16) {
+        const uint4 u0 = l2::ld_stream<l2::Evict::first>(q + base, pol);
+        const uint4 u1 = l2::ld_stream<l2::Evict::first>(q + base + 256, pol);
+        const uint4 u2 = l2::ld_stream<l2::Evict::first>(q + base + 512, pol);
+        const uint4 u3 = l2::ld_stream<l2::Evict::first>(q + base + 768, pol);
+        out[base] = unpack_int8_u4<ToFp8>(u0);
+        out[base + 256] = unpack_int8_u4<ToFp8>(u1);
+        out[base + 512] = unpack_int8_u4<ToFp8>(u2);
+        out[base + 768] = unpack_int8_u4<ToFp8>(u3);
+        return;
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int64_t i = base + k * 256;
+        if (i < total16) {
+            out[i] = i < valid16 ? unpack_int8_u4<ToFp8>(l2::ld_stream<l2::Evict::first>(q + i, pol))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
 }
 
 template <bool ToFp8>
 __global__ void __launch_bounds__(256)
 unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict__ row_map,
                           int valid_rows, int cols16, uint4* __restrict__ out) {
-    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (c >= cols16) return;
+    const uint64_t pol = l2::policy<l2::Evict::first>();
     const int row = static_cast<int>(blockIdx.y);
-    uint4* dst = out + static_cast<int64_t>(row) * cols16 + c;
+    uint4* dst = out + static_cast<int64_t>(row) * cols16;
     if (row >= valid_rows) {
-        *dst = make_uint4(0u, 0u, 0u, 0u);
+        for (int c = static_cast<int>(threadIdx.x); c < cols16; c += 256) {
+            dst[c] = make_uint4(0u, 0u, 0u, 0u);
+        }
         return;
     }
     const int64_t phys_row = static_cast<int64_t>(__ldg(row_map + row));
-    *dst = unpack_int8_u4<ToFp8>(__ldg(q + phys_row * cols16 + c));
+    const uint4* src = q + phys_row * cols16;
+    for (int c = static_cast<int>(threadIdx.x); c < cols16; c += 256) {
+        dst[c] = unpack_int8_u4<ToFp8>(l2::ld_stream<l2::Evict::first>(src + c, pol));
+    }
 }
 
 }  // namespace
@@ -245,12 +276,11 @@ void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Str
     if (w.row_map == nullptr) {
         const int64_t valid16 = static_cast<int64_t>(w.rows) * cols16;
         const int64_t total16 = static_cast<int64_t>(pad_rows) * cols16;
-        unpack_int8_linear_kernel<false><<<static_cast<unsigned>((total16 + 255) / 256), 256, 0,
+        unpack_int8_linear_kernel<false><<<static_cast<unsigned>((total16 + 1023) / 1024), 256, 0,
                                            stream>>>(static_cast<const uint4*>(w.data), valid16,
                                                      total16, reinterpret_cast<uint4*>(out_i8));
     } else {
-        const dim3 grid(static_cast<unsigned>((cols16 + 255) / 256),
-                        static_cast<unsigned>(pad_rows));
+        const dim3 grid(1u, static_cast<unsigned>(pad_rows));
         unpack_int8_mapped_kernel<false><<<grid, 256, 0, stream>>>(
             static_cast<const uint4*>(w.data), w.row_map, w.rows, cols16,
             reinterpret_cast<uint4*>(out_i8));
@@ -267,12 +297,11 @@ void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream) {
     const int cols16 = w.cols >> 4;
     if (w.row_map == nullptr) {
         const int64_t total16 = static_cast<int64_t>(w.rows) * cols16;
-        unpack_int8_linear_kernel<true><<<static_cast<unsigned>((total16 + 255) / 256), 256, 0,
+        unpack_int8_linear_kernel<true><<<static_cast<unsigned>((total16 + 1023) / 1024), 256, 0,
                                           stream>>>(static_cast<const uint4*>(w.data), total16,
                                                     total16, static_cast<uint4*>(out_fp8));
     } else {
-        const dim3 grid(static_cast<unsigned>((cols16 + 255) / 256),
-                        static_cast<unsigned>(w.rows));
+        const dim3 grid(1u, static_cast<unsigned>(w.rows));
         unpack_int8_mapped_kernel<true><<<grid, 256, 0, stream>>>(
             static_cast<const uint4*>(w.data), w.row_map, w.rows, cols16,
             static_cast<uint4*>(out_fp8));

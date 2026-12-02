@@ -231,6 +231,101 @@ __device__ __forceinline__ void owner_conv(const float* st, const float* x, cons
     }
 }
 
+struct TreePack {
+    uint64_t mask_bits = 0xFF7F3F1F0F070301ULL;
+    uint64_t delta_bits = 0x0706050403020100ULL;
+
+    template <int M, bool Tree>
+    __device__ __forceinline__ static TreePack load(const uint8_t* tree_mask,
+                                                    const int8_t* pos_delta) {
+        TreePack tp{};
+        if constexpr (Tree) {
+            tp.mask_bits = 0ULL;
+            tp.delta_bits = 0ULL;
+#pragma unroll
+            for (int i = 0; i < M; ++i) {
+                tp.mask_bits |= static_cast<uint64_t>(__ldg(tree_mask + i)) << (8 * i);
+                tp.delta_bits |=
+                    static_cast<uint64_t>(static_cast<uint8_t>(__ldg(pos_delta + i))) << (8 * i);
+            }
+        }
+        return tp;
+    }
+
+    __device__ __forceinline__ uint32_t mask(int idx) const {
+        return static_cast<uint32_t>((mask_bits >> (idx * 8)) & 0xFFu);
+    }
+
+    template <bool Tree>
+    __device__ __forceinline__ int delta(int idx) const {
+        if constexpr (Tree) {
+            return static_cast<int>(static_cast<int8_t>((delta_bits >> (idx * 8)) & 0xFFu));
+        } else {
+            return idx;
+        }
+    }
+};
+
+// Explicit __fadd_rn / __fmul_rn prevents FMA contraction; reads st/x directly from SMEM to avoid local array spills.
+template <int M, bool Full>
+__device__ __forceinline__ void owner_conv_tree(const float* st, const float* x, const float* w,
+                                                const float* dyn, float* nkf, int tid,
+                                                uint64_t tmask_pack) {
+    for (int idx = tid; idx < 2 * k_d; idx += k_nt) {
+        const int kv = idx / k_d;
+        const int ch = idx % k_d;
+        auto load_e = [&](int s) -> float {
+            return (s < 3) ? st[(s * 2 + kv) * k_d + ch]
+                           : x[((s - 3) * 2 + kv) * k_d + ch];
+        };
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            uint32_t anc =
+                static_cast<uint32_t>((tmask_pack >> (m * 8)) & 0xFFu) & ((1u << m) - 1u);
+            const int i0 = 3 + m;
+            int i1 = 2;
+            int i2 = 1;
+            int i3 = 0;
+            if (anc != 0u) {
+                const int p1 = 31 - __clz(anc);
+                i1 = 3 + p1;
+                anc ^= (1u << p1);
+                if (anc != 0u) {
+                    const int p2 = 31 - __clz(anc);
+                    i2 = 3 + p2;
+                    anc ^= (1u << p2);
+                    i3 = (anc != 0u) ? (3 + (31 - __clz(anc))) : 2;
+                } else {
+                    i2 = 2;
+                    i3 = 1;
+                }
+            }
+            const float v0 = load_e(i0);
+            const float v1 = load_e(i1);
+            const float v2 = load_e(i2);
+            const float v3 = load_e(i3);
+            float y;
+            if constexpr (Full) {
+                const float* wk = w + kv * 4 * k_d + ch;
+                const float* dk = dyn + (m * 2 + kv) * 4;
+                float o = __fmul_rn(__fadd_rn(wk[0 * k_d], dk[0]), v0);
+                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[1 * k_d], dk[1]), v1));
+                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[2 * k_d], dk[2]), v2));
+                o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[3 * k_d], dk[3]), v3));
+                y = __fmul_rn(__fadd_rn(o, v0), k_inv_3);
+            } else {
+                const float* wc = w + (kv * k_d + ch) * 4;
+                float o = __fmul_rn(wc[0], v3);
+                o = __fadd_rn(o, __fmul_rn(wc[1], v2));
+                o = __fadd_rn(o, __fmul_rn(wc[2], v1));
+                o = __fadd_rn(o, __fmul_rn(wc[3], v0));
+                y = __fmul_rn(__fadd_rn(o, v0), k_inv_sqrt5);
+            }
+            nkf[(kv * M + m) * k_d + ch] = round_bf16(y);
+        }
+    }
+}
+
 __device__ __forceinline__ float sigmoid_fast(float x) {
     return 1.0f / (1.0f + ex2_approx_ftz(-x * k_log2e));
 }

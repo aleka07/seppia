@@ -178,6 +178,60 @@ std::vector<DeviceSpan> State::park_write_spans(void* ckpt_dev, int tokens) {
     return spans;
 }
 
+void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
+                         const kernels::control::VerifyBackup& backup,
+                         const float* const hist[4], Stream stream) {
+    SEPPIA_CHECK(pos0 >= 0 && pos0 + m <= max_ctx_tokens,
+                 "State::compact_tree: pos0+m exceeds max_ctx_tokens");
+    SEPPIA_CHECK(path != nullptr && path_len >= 1 && path_len <= m &&
+                     m <= kernels::attn::k_max_decode_m,
+                 "State::compact_tree: invalid path");
+
+    kernels::attn::CompactKv full_args{};
+    full_args.format = kv_format;
+    full_args.window = 0;
+    full_args.pos0 = pos0;
+    full_args.m = m;
+    full_args.path_len = path_len;
+    for (int k = 0; k < path_len; ++k) full_args.path[k] = path[k];
+    for (int i = 0; i < arch::k_full_visits; ++i) {
+        const auto idx = static_cast<std::size_t>(i);
+        full_args.k_cache = k_full[idx];
+        full_args.v_cache = v_full[idx];
+        kernels::attn::compact_kv(full_args, stream);
+    }
+
+    kernels::attn::CompactKv ring_args{};
+    ring_args.format = kv::Format::bf16;
+    ring_args.window = k_window;
+    ring_args.pos0 = pos0;
+    ring_args.m = m;
+    ring_args.path_len = path_len;
+    ring_args.num_rings = arch::k_sliding_visits;
+    for (int k = 0; k < path_len; ++k) ring_args.path[k] = path[k];
+    ring_args.k_cache = k_ring;
+    ring_args.v_cache = v_ring;
+    ring_args.kpos = ring_pos;
+    ring_args.backup_k = backup.k;
+    ring_args.backup_v = backup.v;
+    ring_args.backup_pos = backup.pos;
+    kernels::attn::compact_kv(ring_args, stream);
+
+    kernels::attn::CompactConv conv_args{};
+    conv_args.conv[0] = conv_k;
+    conv_args.conv[1] = conv_v;
+    conv_args.conv[2] = conv_attn;
+    conv_args.conv[3] = conv_mlp;
+    for (int t = 0; t < 4; ++t) {
+        conv_args.backup[t] = backup.conv[t];
+        conv_args.hist[t] = hist[t];
+    }
+    conv_args.m = m;
+    conv_args.path_len = path_len;
+    for (int k = 0; k < path_len; ++k) conv_args.path[k] = path[k];
+    kernels::attn::compact_conv(conv_args, stream);
+}
+
 std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stream stream) {
     if (cap_ctx_tokens < 16 || cap_ctx_tokens > (1 << 30)) {
         throw std::invalid_argument("make_state: cap_ctx_tokens must be in 16..2^30");

@@ -14,7 +14,10 @@ namespace seppia::kernels::draft {
 namespace {
 
 constexpr int k_row_threads = k_hidden / 8;
-static_assert(k_hidden % 8 == 0 && k_row_threads % 32 == 0);
+constexpr int k_rope_cta_warps = 4;
+constexpr float k_rope_log2_step = -19.931568569324174f / static_cast<float>(k_head_dim / 2);
+constexpr float k_rope_half_scale = 0.001f;
+static_assert(k_hidden % 8 == 0 && k_row_threads % 32 == 0 && k_head_dim == 128);
 
 __device__ __forceinline__ float rms_scale(const float (&x)[8], float* scratch) {
     float ss = 0.0f;
@@ -63,28 +66,29 @@ __device__ __forceinline__ void load_alpha_row(const uint16_t* alpha, int part, 
     for (int j = 0; j < 4; ++j) a[j] = hi ? f[4 + j] : f[j];
 }
 
-__device__ __forceinline__ float norm_rope_head(float x, const uint16_t* __restrict__ weight,
-                                                int pos, float* scratch, float* pair) {
-    const int d = threadIdx.x;
-    const float ss = block_reduce_sum(x * x, scratch);
+__device__ __forceinline__ void norm_rope_head_warp(const float (&x)[4],
+                                                    const uint16_t* __restrict__ weight, int pos,
+                                                    int lane, float (&o)[4]) {
+    float ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
+    ss = warp_reduce_sum(ss);
     const float rs = rsqrtf(ss / static_cast<float>(k_head_dim) + k_eps);
-    const float y = round_bf16(__fmul_rn(__fmul_rn(x, rs), bf16_bits_to_f32(weight[d])));
-    pair[d] = y;
-    __syncthreads();
-    const int half = k_head_dim / 2;
-    const int i = d & (half - 1);
-    const float inv =
-        powf(k_rope_theta, (-static_cast<float>(i) * 2.0f) / static_cast<float>(k_head_dim));
-    const float ang = __fmul_rn(static_cast<float>(pos), inv);
-    float s = 0.0f;
-    float c = 0.0f;
-    sincosf(ang, &s, &c);
-    const float x1 = pair[i];
-    const float x2 = pair[i + half];
-    const float o = d < half ? __fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s))
-                             : __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s));
-    __syncthreads();
-    return round_bf16(o);
+    float y[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        y[j] = round_bf16(__fmul_rn(__fmul_rn(x[j], rs), bf16_bits_to_f32(weight[lane + 32 * j])));
+    }
+    const float inv0 = exp2f(k_rope_log2_step * static_cast<float>(lane));
+    const float inv1 = __fmul_rn(inv0, k_rope_half_scale);
+    float s0 = 0.0f;
+    float c0 = 0.0f;
+    float s1 = 0.0f;
+    float c1 = 0.0f;
+    sincosf(__fmul_rn(static_cast<float>(pos), inv0), &s0, &c0);
+    sincosf(__fmul_rn(static_cast<float>(pos), inv1), &s1, &c1);
+    o[0] = round_bf16(__fsub_rn(__fmul_rn(y[0], c0), __fmul_rn(y[2], s0)));
+    o[2] = round_bf16(__fadd_rn(__fmul_rn(y[2], c0), __fmul_rn(y[0], s0)));
+    o[1] = round_bf16(__fsub_rn(__fmul_rn(y[1], c1), __fmul_rn(y[3], s1)));
+    o[3] = round_bf16(__fadd_rn(__fmul_rn(y[3], c1), __fmul_rn(y[1], s1)));
 }
 
 __global__ void set_inputs_kernel(Params* p, int32_t anchor, int32_t pos, float temperature) {
@@ -124,26 +128,34 @@ __global__ void __launch_bounds__(k_row_threads)
         mix_row(taps + std::size_t(row) * 4 * k_hidden, col, a, wv, scratch);
 }
 
-__global__ void __launch_bounds__(k_head_dim)
-    ctx_kv_store_kernel(const uint16_t* kv, const Params* p, int row0, int keep_from,
+__global__ void __launch_bounds__(32 * k_rope_cta_warps)
+    ctx_kv_store_kernel(const uint16_t* kv, int n_rows, const Params* p, int row0, int keep_from,
                         const uint16_t* __restrict__ k_norm, void* k_cache, void* v_cache,
                         bool is_fp8, int ring_slots, int32_t* ctx_pos) {
-    __shared__ float scratch[33];
-    __shared__ float pair[k_head_dim];
     pdl_trigger();
     pdl_wait();
-    const int r = keep_from + blockIdx.x;
-    const int g = blockIdx.y;
-    const int d = threadIdx.x;
+    const int wid = (static_cast<int>(blockIdx.x) * k_rope_cta_warps) + (threadIdx.x >> 5);
+    if (wid >= n_rows * k_kv_heads) return;
+    const int lane = threadIdx.x & 31;
+    const int r = keep_from + wid / k_kv_heads;
+    const int g = wid % k_kv_heads;
     const int pos = p->start + row0 + r;
     const int slot = pos % ring_slots;
     const uint16_t* row = kv + std::size_t(r) * 2 * k_kv_dim;
-    const float k = norm_rope_head(bf16_bits_to_f32(row[g * k_head_dim + d]), k_norm, pos,
-                                   scratch, pair);
-    const std::size_t at = (std::size_t(slot) * k_kv_heads + g) * k_head_dim + d;
-    store_cache(k_cache, at, k, is_fp8);
-    store_cache(v_cache, at, bf16_bits_to_f32(row[k_kv_dim + g * k_head_dim + d]), is_fp8);
-    if (ctx_pos != nullptr && g == 0 && d == 0) ctx_pos[slot] = pos;
+    float kx[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) kx[j] = bf16_bits_to_f32(row[g * k_head_dim + lane + 32 * j]);
+    float ko[4];
+    norm_rope_head_warp(kx, k_norm, pos, lane, ko);
+    const std::size_t base = (std::size_t(slot) * k_kv_heads + g) * k_head_dim;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = lane + 32 * j;
+        store_cache(k_cache, base + d, ko[j], is_fp8);
+        store_cache(v_cache, base + d, bf16_bits_to_f32(row[k_kv_dim + g * k_head_dim + d]),
+                    is_fp8);
+    }
+    if (ctx_pos != nullptr && g == 0 && lane == 0) ctx_pos[slot] = pos;
 }
 
 struct RowWeights {
@@ -270,41 +282,71 @@ __global__ void __launch_bounds__(k_head_dim)
     if (r >= p->commit_rows) return;
     const int pos = p->start + r;
     const int slot = pos % layers.ring_slots[l];
-    const float* row = kv + std::size_t(r) * k_layers * 2 * k_kv_dim + std::size_t(l) * 2 * k_kv_dim;
-    const float k = norm_rope_head(row[g * k_head_dim + d], layers.k_norm_ctx_bf16[l], pos, scratch,
-                                   pair);
+    const float* row =
+        kv + std::size_t(r) * k_layers * 2 * k_kv_dim + std::size_t(l) * 2 * k_kv_dim;
+    const float x = row[g * k_head_dim + d];
+    const float ss = block_reduce_sum(x * x, scratch);
+    const float rs = rsqrtf(ss / static_cast<float>(k_head_dim) + k_eps);
+    const float y = round_bf16(__fmul_rn(__fmul_rn(x, rs), bf16_bits_to_f32(layers.k_norm_ctx_bf16[l][d])));
+    pair[d] = y;
+    __syncthreads();
+    const int half = k_head_dim / 2;
+    const int i = d & (half - 1);
+    const float inv = exp2f(k_rope_log2_step * static_cast<float>(i));
+    float s = 0.0f;
+    float c = 0.0f;
+    sincosf(__fmul_rn(static_cast<float>(pos), inv), &s, &c);
+    const float x1 = pair[i];
+    const float x2 = pair[i + half];
+    const float k = round_bf16(d < half ? __fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s))
+                                        : __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s)));
     const std::size_t at = (std::size_t(slot) * k_kv_heads + g) * k_head_dim + d;
     store_cache(layers.k_cache[l], at, k, layers.is_fp8[l]);
     store_cache(layers.v_cache[l], at, row[k_kv_dim + g * k_head_dim + d], layers.is_fp8[l]);
     if (layers.ctx_pos[l] != nullptr && g == 0 && d == 0) layers.ctx_pos[l][slot] = pos;
 }
 
-__global__ void __launch_bounds__(k_head_dim)
+__global__ void __launch_bounds__(32 * k_rope_cta_warps)
     qkv_rope_kernel(const float* qkv, const uint16_t* __restrict__ q_norm,
                     const uint16_t* __restrict__ k_norm, const Params* p, uint16_t* q_out,
                     void* k_cache, void* v_cache, bool is_fp8, bool is_local, int ctx_slots) {
-    __shared__ float scratch[33];
-    __shared__ float pair[k_head_dim];
     pdl_trigger();
     pdl_wait();
-    const int r = blockIdx.x;
-    const int h = blockIdx.y;
-    const int d = threadIdx.x;
+    constexpr int k_total_heads = k_q_heads + 2 * k_kv_heads;
+    const int wid = (static_cast<int>(blockIdx.x) * k_rope_cta_warps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int r = wid / k_total_heads;
+    const int h = wid % k_total_heads;
     const int pos = p->pos + r;
     const float* row = qkv + std::size_t(r) * k_qkv_rows;
     const int slot = is_local ? (k_window + r) : (pos % ctx_slots);
     if (h < k_q_heads) {
-        const float q = norm_rope_head(row[h * k_head_dim + d], q_norm, pos, scratch, pair);
-        q_out[(std::size_t(r) * k_q_heads + h) * k_head_dim + d] = f32_to_bf16_bits(q);
+        float x[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) x[j] = row[h * k_head_dim + lane + 32 * j];
+        float o[4];
+        norm_rope_head_warp(x, q_norm, pos, lane, o);
+        const std::size_t base = (std::size_t(r) * k_q_heads + h) * k_head_dim;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) q_out[base + lane + 32 * j] = f32_to_bf16_bits(o[j]);
     } else if (h < k_q_heads + k_kv_heads) {
         const int g = h - k_q_heads;
-        const float k =
-            norm_rope_head(row[k_q_dim + g * k_head_dim + d], k_norm, pos, scratch, pair);
-        store_cache(k_cache, (std::size_t(slot) * k_kv_heads + g) * k_head_dim + d, k, is_fp8);
+        float x[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) x[j] = row[k_q_dim + g * k_head_dim + lane + 32 * j];
+        float o[4];
+        norm_rope_head_warp(x, k_norm, pos, lane, o);
+        const std::size_t base = (std::size_t(slot) * k_kv_heads + g) * k_head_dim;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) store_cache(k_cache, base + lane + 32 * j, o[j], is_fp8);
     } else {
         const int g = h - k_q_heads - k_kv_heads;
-        store_cache(v_cache, (std::size_t(slot) * k_kv_heads + g) * k_head_dim + d,
-                    row[k_q_dim + k_kv_dim + g * k_head_dim + d], is_fp8);
+        const std::size_t base = (std::size_t(slot) * k_kv_heads + g) * k_head_dim;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = lane + 32 * j;
+            store_cache(v_cache, base + d, row[k_q_dim + k_kv_dim + g * k_head_dim + d], is_fp8);
+        }
     }
 }
 
@@ -549,9 +591,9 @@ __global__ void __launch_bounds__(32 * SplitK)
     cs[warp][g + 8][2 * t + 1] = c[3];
     __syncthreads();
 
-    if (threadIdx.x < M * 16) {
-        const int m = threadIdx.x >> 4;
-        const int r = threadIdx.x & 15;
+    for (int idx = threadIdx.x; idx < M * 16; idx += 32 * SplitK) {
+        const int m = idx >> 4;
+        const int r = idx & 15;
         if (!DynamicRows || r0 + r < active) {
             float sum = 0.0f;
 #pragma unroll
@@ -641,9 +683,9 @@ __global__ void __launch_bounds__(32 * SplitK)
     cs_u[warp][g + 8][2 * t + 1] = cu[3];
     __syncthreads();
 
-    if (threadIdx.x < 128) {
-        const int m = threadIdx.x >> 4;
-        const int r = threadIdx.x & 15;
+    for (int idx = threadIdx.x; idx < 128; idx += 32 * SplitK) {
+        const int m = idx >> 4;
+        const int r = idx & 15;
         float sg = 0.0f;
         float su = 0.0f;
 #pragma unroll
@@ -651,7 +693,7 @@ __global__ void __launch_bounds__(32 * SplitK)
             sg += cs_g[w][r][m];
             su += cs_u[w][r][m];
         }
-        const float y = (sg / (1.0f + expf(-sg))) * su;
+        const float y = __fdividef(sg, __fadd_rn(1.0f, __expf(-sg))) * su;
         act_bf16[std::size_t(m) * inter + r0 + r] = f32_to_bf16_bits(y);
     }
 }
@@ -699,12 +741,15 @@ void ctx_kv_store(const uint16_t* kv_bf16, int rows, const Params* p, int row0, 
                   const uint16_t* k_norm_bf16, void* k_cache, void* v_cache, bool is_fp8,
                   int ring_slots, int32_t* ctx_pos, Stream stream, bool enable_pdl) {
     SEPPIA_CHECK(keep_from >= 0 && ring_slots > 0, "draft::ctx_kv_store: invalid keep_from/ring_slots");
-    if (rows - keep_from <= 0) return;
+    const int n_rows = rows - keep_from;
+    if (n_rows <= 0) return;
     SEPPIA_CHECK(kv_bf16 != nullptr && p != nullptr && k_norm_bf16 != nullptr &&
                      k_cache != nullptr && v_cache != nullptr,
                  "draft::ctx_kv_store: null pointer");
-    launch_pdl(ctx_kv_store_kernel, dim3(rows - keep_from, k_kv_heads), dim3(k_head_dim), stream,
-               enable_pdl, kv_bf16, p, row0, keep_from, k_norm_bf16, k_cache, v_cache, is_fp8,
+    const unsigned blocks = static_cast<unsigned>((n_rows * k_kv_heads + k_rope_cta_warps - 1) /
+                                                  k_rope_cta_warps);
+    launch_pdl(ctx_kv_store_kernel, dim3(blocks), dim3(32 * k_rope_cta_warps), stream, enable_pdl,
+               kv_bf16, n_rows, p, row0, keep_from, k_norm_bf16, k_cache, v_cache, is_fp8,
                ring_slots, ctx_pos);
 }
 
@@ -798,9 +843,11 @@ void qkv_rope(const float* qkv_f32, const uint16_t* q_norm_bf16, const uint16_t*
                      v_cache != nullptr,
                  "draft::qkv_rope: null pointer");
     SEPPIA_CHECK(is_local || ctx_slots >= k_block_tokens, "draft::qkv_rope: ctx_slots too small");
-    launch_pdl(qkv_rope_kernel, dim3(k_block_tokens, k_q_heads + 2 * k_kv_heads), dim3(k_head_dim),
-               stream, enable_pdl, qkv_f32, q_norm_bf16, k_norm_bf16, p, q_out_bf16, k_cache,
-               v_cache, is_fp8, is_local, ctx_slots);
+    launch_pdl(
+        qkv_rope_kernel,
+        dim3(static_cast<unsigned>((k_block_tokens * (k_q_heads + 2 * k_kv_heads)) / k_rope_cta_warps)),
+        dim3(32 * k_rope_cta_warps), stream, enable_pdl, qkv_f32, q_norm_bf16, k_norm_bf16, p,
+        q_out_bf16, k_cache, v_cache, is_fp8, is_local, ctx_slots);
 }
 
 void add_rmsnorm(uint16_t* res_bf16, const float* delta_f32, const uint16_t* weight_bf16,
@@ -909,10 +956,10 @@ void gemv_int4_g64(const uint16_t* x_bf16, const Int4Matrix& w, float* out_f32, 
     const auto* nib = static_cast<const uint8_t*>(w.nibbles);
     const int32_t* no_active = nullptr;
     if (w.cols == 2304 && x_inputs == 1) {
-        launch_pdl(gemv_int4_g64_kernel<2304, 6, 1>, grid, dim3(192), stream, enable_pdl, x_bf16,
+        launch_pdl(gemv_int4_g64_kernel<2304, 3, 1>, grid, dim3(96), stream, enable_pdl, x_bf16,
                    nib, w.scales_f16, no_active, w.rows, out_f32);
     } else if (w.cols == 2304 && x_inputs == 3) {
-        launch_pdl(gemv_int4_g64_kernel<2304, 6, 3>, grid, dim3(192), stream, enable_pdl, x_bf16,
+        launch_pdl(gemv_int4_g64_kernel<2304, 3, 3>, grid, dim3(96), stream, enable_pdl, x_bf16,
                    nib, w.scales_f16, no_active, w.rows, out_f32);
     } else if (w.cols == 3072 && x_inputs == 1) {
         launch_pdl(gemv_int4_g64_kernel<3072, 8, 1>, grid, dim3(256), stream, enable_pdl, x_bf16,

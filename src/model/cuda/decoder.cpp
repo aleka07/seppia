@@ -56,7 +56,7 @@ Decoder::Decoder(const Weights& weights, const edit::Plan& edit_plan, State& sta
 Decoder::~Decoder() = default;
 
 void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, bool record_taps,
-                     Stream stream) {
+                     Stream stream, const uint8_t* tree_mask_dev, const int8_t* pos_delta_dev) {
     SEPPIA_CHECK(b.m >= 1 && b.m <= 8, "Decoder::decode: invalid m");
     SEPPIA_CHECK(!history || b.has_history, "Decoder::decode: history requested without buffers");
 
@@ -186,6 +186,8 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         a.conv_k_state = state_.conv_k_at(v);
         a.conv_v_state = state_.conv_v_at(v);
         a.pos = pos_dev;
+        a.tree_mask = tree_mask_dev;
+        a.pos_delta = pos_delta_dev;
         a.workspace = ds.attn;
         a.out = b.attn_out;
         if (layer.full) {

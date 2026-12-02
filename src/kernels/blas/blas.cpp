@@ -13,9 +13,52 @@ namespace seppia::kernels::blas {
 namespace {
 
 inline constexpr std::size_t k_max_cached_algos = 1024;
-inline constexpr int k_ada_pinned_algo_id = 21;
-inline constexpr int k_ada_pinned_min_k = 1024;
+inline constexpr int k_pinned_algo_id = 21;
+inline constexpr int k_pinned_min_k = 1024;
 inline constexpr int k_fp8_heuristic_candidates = 16;
+
+int device_cc(int device) {
+    thread_local int cache[16] = {};
+    if (device >= 0 && device < 16 && cache[device] != 0) return cache[device];
+    int major = 0;
+    int minor = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    const int cc = major * 10 + minor;
+    if (device >= 0 && device < 16) cache[device] = cc;
+    return cc;
+}
+
+struct Int8Pin {
+    uint32_t tile = 0;
+    uint32_t stages = 0;
+    bool valid = false;
+};
+
+int64_t tile_grid_count(int m, int n, int tm, int tn) noexcept {
+    return static_cast<int64_t>((m + tm - 1) / tm) * static_cast<int64_t>((n + tn - 1) / tn);
+}
+
+Int8Pin pick_sm86_int8_pin(const Gemm& g) noexcept {
+    if (!g.trans_w || g.trans_x || g.batches != 1 || g.bias != nullptr || g.beta != 0.0f) {
+        return {};
+    }
+    if (g.k < k_pinned_min_k) return {};
+    if (g.ab_type != CUDA_R_8I || g.cd_type != CUDA_R_32I || g.compute != CUBLAS_COMPUTE_32I) {
+        return {};
+    }
+    const int64_t half_sms = static_cast<int64_t>(g.sms / 2);
+    if (g.m >= 256 && g.n >= 256 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 128) > half_sms)) {
+        return {CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x5, true};
+    }
+    if (g.m >= 128 && g.n >= 128 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 64) > half_sms)) {
+        return {CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x6, true};
+    }
+    if (g.m >= 128 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 64, 64) >= half_sms)) {
+        return {CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_128x5, true};
+    }
+    return {};
+}
 
 struct Descs {
     cublasLtMatmulDesc_t op = nullptr;
@@ -132,7 +175,7 @@ bool try_pinned_algo(cublasLtHandle_t h, const Descs& d, cublasComputeType_t com
                      uint32_t tile, uint32_t stages, std::size_t ws_bytes,
                      cublasLtMatmulAlgo_t& out_algo) {
     if (cublasLtMatmulAlgoInit(h, compute, scale_type, ab_type, ab_type, cd_type, cd_type,
-                               k_ada_pinned_algo_id, &out_algo) != CUBLAS_STATUS_SUCCESS) {
+                               k_pinned_algo_id, &out_algo) != CUBLAS_STATUS_SUCCESS) {
         return false;
     }
     const uint32_t splitk = 1;
@@ -165,7 +208,7 @@ bool qualifies_for_pinned(const Gemm& g) noexcept {
     if (!g.trans_w || g.trans_x || g.batches != 1 || g.bias != nullptr || g.beta != 0.0f) {
         return false;
     }
-    if (g.k < k_ada_pinned_min_k) return false;
+    if (g.k < k_pinned_min_k) return false;
     const bool is_bf16 =
         g.ab_type == CUDA_R_16BF && g.cd_type == CUDA_R_16BF && g.compute == CUBLAS_COMPUTE_32F;
     const bool is_int8 =
@@ -176,8 +219,7 @@ bool qualifies_for_pinned(const Gemm& g) noexcept {
         g.compute == CUBLAS_COMPUTE_32F;
     if (!is_bf16 && !is_int8 && !is_fp8) return false;
     if (is_fp8) return g.m >= 128 && g.n >= 256;
-    const int64_t tiles = static_cast<int64_t>((g.m + 127) / 128) * static_cast<int64_t>((g.n + 127) / 128);
-    return g.sms <= 0 || tiles > static_cast<int64_t>(g.sms / 2);
+    return g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 128) > static_cast<int64_t>(g.sms / 2);
 }
 
 void resolve_lds(const Gemm& g, int64_t& ldw, int64_t& ldx, int64_t& ldy) noexcept {
@@ -257,7 +299,8 @@ bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int f
     return false;
 }
 
-CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_pinned) {
+CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_pinned,
+                       const Int8Pin& sm86_pin) {
     CachedAlgo entry{};
     if (want_pinned && g.ab_type == CUDA_R_16BF) {
         if (try_pinned_algo(handle(), d, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF,
@@ -269,9 +312,12 @@ CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_
         }
         perf::state().prefill_gemm_pin.hit(false, "algo_check_rejected");
     } else if (want_pinned && g.ab_type == CUDA_R_8I) {
+        const uint32_t tile =
+            sm86_pin.valid ? sm86_pin.tile : static_cast<uint32_t>(CUBLASLT_MATMUL_TILE_128x128);
+        const uint32_t stages =
+            sm86_pin.valid ? sm86_pin.stages : static_cast<uint32_t>(CUBLASLT_MATMUL_STAGES_64x5);
         if (try_pinned_algo(handle(), d, CUBLAS_COMPUTE_32I, CUDA_R_32I, CUDA_R_8I, CUDA_R_32I,
-                            CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x5, ws_bytes,
-                            entry.algo)) {
+                            tile, stages, ws_bytes, entry.algo)) {
             entry.found = true;
             entry.used_pinned = true;
             return entry;
@@ -354,8 +400,9 @@ bool try_gemm(const Gemm& g, Stream stream) {
 
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
+    const Int8Pin sm86_pin = (device_cc(device) == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
     const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
-    const bool want_pinned = qualifies_for_pinned(g);
+    const bool want_pinned = qualifies_for_pinned(g) || sm86_pin.valid;
     const AlgoKey key{device,
                       g.m,
                       g.n,
@@ -385,7 +432,7 @@ bool try_gemm(const Gemm& g, Stream stream) {
     if (it == algo_cache.end()) {
         Descs built;
         build_descs(g, built, ldw, ldx, ldy);
-        CachedAlgo entry = select_algo(g, built, ws_bytes, want_pinned);
+        CachedAlgo entry = select_algo(g, built, ws_bytes, want_pinned, sm86_pin);
         if (g.bias == nullptr && entry.found) {
             if (built.pref != nullptr) {
                 cublasLtMatmulPreferenceDestroy(built.pref);

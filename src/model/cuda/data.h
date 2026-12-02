@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace seppia::draft {
@@ -254,6 +255,9 @@ struct State {
     void restore_checkpoint(const void* src_dev, Stream stream);
     std::vector<ConstDeviceSpan> park_read_spans(const void* ckpt_dev, int tokens) const;
     std::vector<DeviceSpan> park_write_spans(void* ckpt_dev, int tokens);
+    void compact_tree(int pos0, int m, const uint8_t* path, int path_len,
+                      const kernels::control::VerifyBackup& backup,
+                      const float* const hist[4], Stream stream);
 };
 
 struct Buffers {
@@ -314,7 +318,8 @@ class Decoder {
     Decoder& operator=(const Decoder&) = delete;
 
     void decode(const Buffers& b, const int64_t* pos_dev, bool history, bool record_taps,
-                Stream stream);
+                Stream stream, const uint8_t* tree_mask_dev = nullptr,
+                const int8_t* pos_delta_dev = nullptr);
 
   private:
     const Weights& weights_;
@@ -343,5 +348,22 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
                           Workspace& ws, const gpu::Facts& facts, const gpu::Profile& profile,
                           VisionEncoder* vision, const PrefillRequest& req,
                           draft::Drafter* drafter, Stream stream);
+
+struct TreePlan {
+    int m = 0;
+    uint8_t mask[kernels::attn::k_max_decode_m]{};
+    int8_t pos_delta[kernels::attn::k_max_decode_m]{};
+    int8_t parent[kernels::attn::k_max_decode_m]{};
+    int32_t tokens[kernels::attn::k_max_decode_m]{};
+};
+
+TreePlan make_linear_tree(std::span<const int32_t> tokens) noexcept;
+
+TreePlan make_fork_tree(int32_t anchor, std::span<const int32_t> primary, int fork_depth,
+                        int32_t alt_token, std::span<const int32_t> alt_tail = {}) noexcept;
+
+int trace_tree_greedy_path(const TreePlan& plan, std::span<const int32_t> target_argmax,
+                           uint8_t (&out_path)[kernels::attn::k_max_decode_m],
+                           int32_t (&out_tokens)[kernels::attn::k_max_decode_m]) noexcept;
 
 }  // namespace seppia::model

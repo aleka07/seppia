@@ -565,4 +565,73 @@ SpecStats Runtime::run_spec_decode(
     return stats;
 }
 
+TreePlan make_linear_tree(std::span<const int32_t> tokens) noexcept {
+    TreePlan plan{};
+    const int n = std::min(static_cast<int>(tokens.size()), kernels::attn::k_max_decode_m);
+    plan.m = n;
+    for (int i = 0; i < n; ++i) {
+        plan.mask[i] = static_cast<uint8_t>((1u << (i + 1)) - 1u);
+        plan.pos_delta[i] = static_cast<int8_t>(i);
+        plan.parent[i] = static_cast<int8_t>(i - 1);
+        plan.tokens[i] = tokens[static_cast<std::size_t>(i)];
+    }
+    return plan;
+}
+
+TreePlan make_fork_tree(int32_t anchor, std::span<const int32_t> primary, int fork_depth,
+                        int32_t alt_token, std::span<const int32_t> alt_tail) noexcept {
+    constexpr int k_cap = kernels::attn::k_max_decode_m;
+    TreePlan plan{};
+    plan.m = 1;
+    plan.mask[0] = 1u;
+    plan.pos_delta[0] = 0;
+    plan.parent[0] = -1;
+    plan.tokens[0] = anchor;
+
+    const int max_primary = std::min(static_cast<int>(primary.size()), k_cap - 1);
+    const int clamped_fork = std::clamp(fork_depth, 0, max_primary);
+    const int reserve_alt = std::min(1 + static_cast<int>(alt_tail.size()), k_cap - 1 - clamped_fork);
+    const int keep_primary = std::min(max_primary, k_cap - 1 - reserve_alt);
+    auto append = [&](int parent, int32_t tok) {
+        const int idx = plan.m++;
+        plan.parent[idx] = static_cast<int8_t>(parent);
+        plan.pos_delta[idx] = static_cast<int8_t>(plan.pos_delta[parent] + 1);
+        plan.mask[idx] = static_cast<uint8_t>(plan.mask[parent] | (1u << idx));
+        plan.tokens[idx] = tok;
+        return idx;
+    };
+    for (int i = 0; i < keep_primary; ++i) append(plan.m - 1, primary[static_cast<std::size_t>(i)]);
+    if (plan.m < k_cap && clamped_fork < plan.m) {
+        int cur_parent = append(clamped_fork, alt_token);
+        for (int i = 0; i < static_cast<int>(alt_tail.size()) && plan.m < k_cap; ++i) {
+            cur_parent = append(cur_parent, alt_tail[static_cast<std::size_t>(i)]);
+        }
+    }
+    return plan;
+}
+
+int trace_tree_greedy_path(const TreePlan& plan, std::span<const int32_t> target_argmax,
+                           uint8_t (&out_path)[kernels::attn::k_max_decode_m],
+                           int32_t (&out_tokens)[kernels::attn::k_max_decode_m]) noexcept {
+    if (plan.m <= 0 || static_cast<int>(target_argmax.size()) < plan.m) return 0;
+    int cur = 0;
+    int len = 0;
+    while (len < plan.m) {
+        out_path[len] = static_cast<uint8_t>(cur);
+        const int32_t want = target_argmax[static_cast<std::size_t>(cur)];
+        out_tokens[len] = want;
+        ++len;
+        int next_node = -1;
+        for (int c = cur + 1; c < plan.m; ++c) {
+            if (plan.parent[c] == cur && plan.tokens[c] == want) {
+                next_node = c;
+                break;
+            }
+        }
+        if (next_node < 0) break;
+        cur = next_node;
+    }
+    return len;
+}
+
 }  // namespace seppia::model
