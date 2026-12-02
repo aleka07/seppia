@@ -18,7 +18,6 @@ constexpr int k_mix_v = k_ref_w / k_mix_w;
 static_assert(k_mix_t % 32 == 0 && k_mix_v * k_mix_w == k_ref_w);
 
 constexpr int k_experts = arch::k_experts;
-constexpr int k_topk = arch::k_top_k;
 constexpr int k_l2_nw = 9;
 constexpr int k_l2_nt = 32 * k_l2_nw;
 constexpr int k_l2_grps = k_l2_nt / 8;
@@ -530,64 +529,6 @@ __device__ __forceinline__ bool arrive_last_cta_mono(uint32_t* cnt, uint32_t& s_
     }
     __syncthreads();
     return s_last != 0u;
-}
-
-template <bool GlobalCg>
-__device__ __forceinline__ void warp_select_top8(int m, const float* __restrict__ logits,
-                                                 const float* __restrict__ bias,
-                                                 int* __restrict__ idx, float* __restrict__ wts) {
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    float s[4];
-    uint64_t k[4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int e = r * 32 + lane;
-        const float l = GlobalCg ? __ldcg(logits + e) : logits[e];
-        const float b = __ldg(bias + e);
-        s[r] = 1.0f / (1.0f + expf(-l));
-        const uint32_t o = float_order_key(s[r] + b + 0.0f);
-        k[r] = (static_cast<uint64_t>(o) << 7) | static_cast<uint64_t>(k_experts - 1 - e);
-    }
-
-    int sel_e = 0;
-    float sel_s = 0.0f;
-#pragma unroll
-    for (int rank = 0; rank < k_topk; ++rank) {
-        uint64_t best = k[0] > k[1] ? k[0] : k[1];
-        const uint64_t b23 = k[2] > k[3] ? k[2] : k[3];
-        if (b23 > best) best = b23;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, off);
-            if (other > best) best = other;
-        }
-        const int win_e = (k_experts - 1) - static_cast<int>(best & 127u);
-        const int win_lane = win_e & 31;
-        const int win_slot = win_e >> 5;
-        float my_s = s[0];
-        if (win_slot == 1) my_s = s[1];
-        else if (win_slot == 2) my_s = s[2];
-        else if (win_slot == 3) my_s = s[3];
-        if (lane == win_lane) {
-            if (win_slot == 0) k[0] = 0ULL;
-            else if (win_slot == 1) k[1] = 0ULL;
-            else if (win_slot == 2) k[2] = 0ULL;
-            else k[3] = 0ULL;
-        }
-        const float win_s = __shfl_sync(0xFFFFFFFFu, my_s, win_lane);
-        if (lane == rank) {
-            sel_e = win_e;
-            sel_s = win_s;
-        }
-    }
-
-    if (lane < k_topk) {
-        float sum = sel_s;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFu, sum, off);
-        idx[m * k_topk + lane] = sel_e;
-        wts[m * k_topk + lane] = sel_s / (sum + 1e-20f) * 8.0f;
-    }
 }
 
 template <int Cl, int M, bool UseCgX>
@@ -1569,13 +1510,7 @@ void mix_pair(const Mix& primary, const Mix& msg, const gpu::Paths& paths, Strea
 
 void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts& facts,
                 const gpu::Paths& paths, Stream stream) {
-    gpu::GatesRouterPath mode = paths.gates_router;
-    if (mode == gpu::GatesRouterPath::cluster_reduce && !facts.has_clusters) {
-        mode = gpu::GatesRouterPath::non_coop;
-    }
-    if (mode == gpu::GatesRouterPath::coop_grid && !facts.has_coop_launch) {
-        mode = gpu::GatesRouterPath::non_coop;
-    }
+    const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
 
     const bool fast_m = (mix_args.m == 1 || mix_args.m == 2 || mix_args.m == 4 || mix_args.m == 8);
     const bool can_fuse =
@@ -1610,13 +1545,7 @@ void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts
 
 void mix_pair_gates(const Mix& primary, const Mix& msg, const Gates& gate_args,
                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
-    gpu::GatesRouterPath mode = paths.gates_router;
-    if (mode == gpu::GatesRouterPath::cluster_reduce && !facts.has_clusters) {
-        mode = gpu::GatesRouterPath::non_coop;
-    }
-    if (mode == gpu::GatesRouterPath::coop_grid && !facts.has_coop_launch) {
-        mode = gpu::GatesRouterPath::non_coop;
-    }
+    const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
 
     const int m = primary.m;
     const bool fast_m = (m == 1 || m == 2 || m == 4 || m == 8);
@@ -1661,13 +1590,7 @@ void mix_pair_gates(const Mix& primary, const Mix& msg, const Gates& gate_args,
 
 void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& router_args,
                      const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
-    gpu::GatesRouterPath mode = paths.gates_router;
-    if (mode == gpu::GatesRouterPath::cluster_reduce && !facts.has_clusters) {
-        mode = gpu::GatesRouterPath::non_coop;
-    }
-    if (mode == gpu::GatesRouterPath::coop_grid && !facts.has_coop_launch) {
-        mode = gpu::GatesRouterPath::non_coop;
-    }
+    const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
 
     const int m = mix_args.m;
     const bool fast_m = (m == 1 || m == 2 || m == 4 || m == 8);

@@ -420,8 +420,8 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q) {
     const int prefilled = std::max(0, lr.prompt_tokens - lr.reused_tokens);
     const double prefill_tok_s = lr.prefill_s > 0.0 ? static_cast<double>(prefilled) / lr.prefill_s : 0.0;
     const double decode_tok_s =
-        (lr.decode_s > 0.0 && lr.generated_tokens > 0)
-            ? static_cast<double>(lr.generated_tokens) / lr.decode_s
+        (lr.decode_s > 0.0 && lr.generated_tokens > 1)
+            ? static_cast<double>(lr.generated_tokens - 1) / lr.decode_s
             : 0.0;
     const double spec_tpr =
         lr.spec_rounds > 0

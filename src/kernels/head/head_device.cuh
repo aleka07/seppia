@@ -198,10 +198,10 @@ __device__ __forceinline__ void fast_argmax(float& v, int& i, FastReduce& r) {
     }
 }
 
-__device__ __forceinline__ bool finish_part(uint32_t* done, FastReduce& r) {
+__device__ __forceinline__ bool finish_nparts(uint32_t* done, int parts, FastReduce& r) {
     if (threadIdx.x == 0) {
         __threadfence();
-        r.last = atomicAdd(done, 1u) == k_fast_parts - 1;
+        r.last = atomicAdd(done, 1u) == static_cast<uint32_t>(parts - 1);
     }
     __syncthreads();
     if (!r.last) return false;

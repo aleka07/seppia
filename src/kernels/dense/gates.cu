@@ -584,13 +584,7 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
                      args.norm_w && args.out_bf16,
                  "dense::gates: null argument");
 
-    gpu::GatesRouterPath mode = paths.gates_router;
-    if (mode == gpu::GatesRouterPath::cluster_reduce && !facts.has_clusters) {
-        mode = gpu::GatesRouterPath::non_coop;
-    }
-    if (mode == gpu::GatesRouterPath::coop_grid && !facts.has_coop_launch) {
-        mode = gpu::GatesRouterPath::non_coop;
-    }
+    const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
 
     const int l2_b =
         (mode == gpu::GatesRouterPath::non_coop)

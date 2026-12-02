@@ -536,17 +536,6 @@ struct Wgemm64Cfg {
     static_assert(k_k % k_wk == 0 && k_smem <= 49152);
 };
 
-__device__ __forceinline__ uint32_t mxfp8_pair_bf16x2(uint32_t u16, __nv_bfloat162 sc2) {
-    // E4M3 fields placed in BF16 read as code*2^-120; *2^120 then *2^(s-127) is exact.
-    const uint32_t t = prmt(u16, 0u, 0x4140u);
-    const uint32_t b = ((t << 4) & 0x07F007F0u) | ((t << 8) & 0x80008000u);
-    const __nv_bfloat162 up =
-        __bfloat162bfloat162(__ushort_as_bfloat16(static_cast<uint16_t>(247u << 7)));
-    const __nv_bfloat162 v =
-        __hmul2(__hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b), up), sc2);
-    return *reinterpret_cast<const uint32_t*>(&v);
-}
-
 template <int k_fmt, int k_k>
 __global__ void __launch_bounds__(k_nt, 2) wgemm_down_sm89_64_kernel(const WgemmArgs g) {
     constexpr int k_tm = 64;
@@ -704,8 +693,8 @@ __global__ void __launch_bounds__(k_nt, 2) wgemm_down_sm89_64_kernel(const Wgemm
                 const uint32_t w0 = (c >> 1) ? q.y : q.x;
                 const uint32_t w1 = (c >> 1) ? q.w : q.z;
                 const int sh = 16 * (c & 1);
-                b[nt][0] = mxfp8_pair_bf16x2(w0 >> sh, s);
-                b[nt][1] = mxfp8_pair_bf16x2(w1 >> sh, s);
+                b[nt][0] = mxfp8_pair_bf16x2(w0 >> sh, 0x4140u, s);
+                b[nt][1] = mxfp8_pair_bf16x2(w1 >> sh, 0x4140u, s);
             }
             asm volatile("" : "+r"(b[nt][0]), "+r"(b[nt][1]));
         }

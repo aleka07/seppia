@@ -20,17 +20,6 @@ __host__ __device__ __forceinline__ int fast_parts_for(int rows) {
     return rows <= 1 ? 128 : (rows <= 2 ? 64 : 32);
 }
 
-__device__ __forceinline__ bool finish_nparts(uint32_t* done, int parts, FastReduce& r) {
-    if (threadIdx.x == 0) {
-        __threadfence();
-        r.last = atomicAdd(done, 1u) == static_cast<uint32_t>(parts - 1);
-    }
-    __syncthreads();
-    if (!r.last) return false;
-    __threadfence();
-    return true;
-}
-
 __device__ __forceinline__ unsigned long long fixed_mass(float p) {
     return static_cast<unsigned long long>(static_cast<double>(p) * k_mass_one);
 }

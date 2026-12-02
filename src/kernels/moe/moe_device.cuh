@@ -165,23 +165,29 @@ __device__ __forceinline__ void decode_fast_chunk(const FastChunk<0>& ch, float 
 #endif
 }
 
-__device__ __forceinline__ void decode_fast_chunk(const FastChunk<1>& ch, float /*factor*/,
+__device__ __forceinline__ uint32_t mxfp8_pair_bf16x2(uint32_t u32, uint32_t sel,
+                                                      __nv_bfloat162 sc2) {
+    // E4M3 fields placed in BF16 read as code*2^-120; multiplying by 2^120 then 2^(s-127) is exact.
+    const uint32_t t = prmt(u32, 0u, sel);
+    const uint32_t b = ((t << 4) & 0x07F007F0u) | ((t << 8) & 0x80008000u);
+    const __nv_bfloat162 up =
+        __bfloat162bfloat162(__ushort_as_bfloat16(static_cast<uint16_t>(247u << 7)));
+    const __nv_bfloat162 v =
+        __hmul2(__hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b), up), sc2);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ void decode_fast_chunk(const FastChunk<1>& ch, float,
                                                   uint32_t (&o)[16]) {
     const uint32_t words[8] = {ch.q0.x, ch.q0.y, ch.q0.z, ch.q0.w,
                                ch.q1.x, ch.q1.y, ch.q1.z, ch.q1.w};
-    // E4M3 fields placed in BF16 read as code*2^-120; multiplying by 2^120 then 2^(s-127) is exact.
-    const __nv_bfloat162 up = __bfloat162bfloat162(__ushort_as_bfloat16(static_cast<uint16_t>(247u << 7)));
     const __nv_bfloat162 sc2 = __bfloat162bfloat162(__ushort_as_bfloat16(
         ch.s ? static_cast<uint16_t>(static_cast<uint32_t>(ch.s) << 7) : static_cast<uint16_t>(0x0040u)));
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
-            const uint32_t t = prmt(words[w], 0u, hh ? 0x4342u : 0x4140u);
-            const uint32_t b = ((t << 4) & 0x07F007F0u) | ((t << 8) & 0x80008000u);
-            const __nv_bfloat162 v =
-                __hmul2(__hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b), up), sc2);
-            o[2 * w + hh] = *reinterpret_cast<const uint32_t*>(&v);
+            o[2 * w + hh] = mxfp8_pair_bf16x2(words[w], hh ? 0x4342u : 0x4140u, sc2);
         }
     }
 }
@@ -603,18 +609,20 @@ moe_up_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ i
     }
 }
 
+template <int TileCols = k_tile>
 __device__ __forceinline__ void apply_down_epilogue(int tile, int m,
-                                                    const float (&sbuf)[k_max_m][k_tile],
+                                                    const float (&sbuf)[k_max_m][TileCols],
                                                     const float* __restrict__ conv_w,
                                                     float* __restrict__ conv_state,
                                                     float* __restrict__ out,
                                                     float* __restrict__ conv_hist) {
-    if (threadIdx.x >= k_tile) return;
-    const int ch = tile * k_tile + threadIdx.x;
+    const int col = static_cast<int>(threadIdx.x);
+    if (col >= TileCols) return;
+    const int ch = tile * TileCols + col;
     if (conv_w == nullptr) {
 #pragma unroll
         for (int mm = 0; mm < k_max_m; ++mm) {
-            if (mm < m) out[static_cast<std::size_t>(mm) * k_h + ch] = sbuf[mm][threadIdx.x];
+            if (mm < m) out[static_cast<std::size_t>(mm) * k_h + ch] = sbuf[mm][col];
         }
         return;
     }
@@ -625,7 +633,7 @@ __device__ __forceinline__ void apply_down_epilogue(int tile, int m,
     ext[1] = pdl_load_dep_f32(conv_state + k_h + ch);
     ext[2] = pdl_load_dep_f32(conv_state + 2 * k_h + ch);
 #pragma unroll
-    for (int mm = 0; mm < k_max_m; ++mm) ext[mm + 3] = mm < m ? sbuf[mm][threadIdx.x] : 0.0f;
+    for (int mm = 0; mm < k_max_m; ++mm) ext[mm + 3] = mm < m ? sbuf[mm][col] : 0.0f;
     constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
 #pragma unroll
     for (int mm = 0; mm < k_max_m; ++mm) {
@@ -1646,45 +1654,7 @@ moe_down_fused8_compact_kernel(const uint16_t* __restrict__ act, const int32_t* 
     if (n0 < m) sbuf[n0][g] = round_bf16(acc0);
     if (n1 < m) sbuf[n1][g] = round_bf16(acc1);
     __syncwarp();
-    if (lane >= 8) return;
-    const int ch = tile * 8 + lane;
-    if (conv_w == nullptr) {
-#pragma unroll
-        for (int mm = 0; mm < k_max_m; ++mm) {
-            if (mm < m) out[static_cast<std::size_t>(mm) * k_h + ch] = sbuf[mm][lane];
-        }
-        return;
-    }
-    const float4 cw = *reinterpret_cast<const float4*>(conv_w + 4 * ch);
-    float ext[k_max_m + 3];
-    ext[0] = pdl_load_dep_f32(conv_state + ch);
-    ext[1] = pdl_load_dep_f32(conv_state + k_h + ch);
-    ext[2] = pdl_load_dep_f32(conv_state + 2 * k_h + ch);
-#pragma unroll
-    for (int mm = 0; mm < k_max_m; ++mm) ext[mm + 3] = mm < m ? sbuf[mm][lane] : 0.0f;
-    constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
-#pragma unroll
-    for (int mm = 0; mm < k_max_m; ++mm) {
-        if (mm < m) {
-            float acc = __fmul_rn(cw.x, ext[mm]);
-            acc = __fadd_rn(acc, __fmul_rn(cw.y, ext[mm + 1]));
-            acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[mm + 2]));
-            acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[mm + 3]));
-            out[static_cast<std::size_t>(mm) * k_h + ch] =
-                __fmul_rn(__fadd_rn(acc, ext[mm + 3]), k_inv_sqrt5);
-            if (conv_hist != nullptr) {
-                conv_hist[static_cast<std::size_t>(mm) * k_h + ch] = ext[mm + 3];
-            }
-        }
-    }
-    // Select chain keeps ext[] in registers (dynamic indexing spills ext[] to local memory).
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        float v = ext[j];
-#pragma unroll
-        for (int mm = 1; mm <= k_max_m; ++mm) v = mm <= m ? ext[mm + j] : v;
-        conv_state[j * k_h + ch] = v;
-    }
+    apply_down_epilogue<8>(tile, m, sbuf, conv_w, conv_state, out, conv_hist);
 }
 
 #ifdef SEPPIA_HAS_SM120A

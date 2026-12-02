@@ -140,6 +140,10 @@ SpecStats Runtime::run_plain_decode(
             }
             int32_t tok = 0;
             if (static_cast<std::size_t>(i) < sampling.forced.size()) {
+                if (i == 0) {
+                    chain_done_[0].record(s);
+                    chain_done_[0].sync();
+                }
                 tok = sampling.forced[static_cast<std::size_t>(i)];
             } else {
                 tok = sample_host_token(cur_logits, sp, rng, host_blk, dev_blk, chain_done_[0],
@@ -273,10 +277,15 @@ SpecStats Runtime::run_spec_decode(
     const ctrl::Widths widths = pack_widths(verify_widths_);
     const int max_verify_w = verify_widths_.back();
 
-    const int32_t initial =
-        forced ? sampling.forced[0]
-               : sample_host_token(first_logits_dev, sp, rng, host_blk, dev_blk, chain_done_[0],
-                                   ds.head, s);
+    int32_t initial = 0;
+    if (forced) {
+        chain_done_[0].record(s);
+        chain_done_[0].sync();
+        initial = sampling.forced[0];
+    } else {
+        initial = sample_host_token(first_logits_dev, sp, rng, host_blk, dev_blk, chain_done_[0],
+                                    ds.head, s);
+    }
     int32_t anchor = initial;
 
     ++stats.generated_tokens;

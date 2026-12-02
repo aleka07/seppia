@@ -253,9 +253,9 @@ class LiveEngine final : public Engine {
             const Session::PrefillOutcome pre = session_->prepare_and_prefill(prompt, cancel);
             stats.reuse = pre.reuse;
             stats.reused_tokens = pre.reused_tokens;
-            stats.prefill_s = seconds_since(t_req);
 
             if (pre.cancelled) {
+                stats.prefill_s = seconds_since(t_req);
                 stats.ttft_s = stats.prefill_s;
                 stats.finish = FinishReason::cancelled;
                 session_->forget_state();
@@ -264,26 +264,30 @@ class LiveEngine final : public Engine {
             }
 
             if (budget == 0) {
+                cuda::sync_download(runtime_->stream());
+                stats.prefill_s = seconds_since(t_req);
                 stats.ttft_s = stats.prefill_s;
                 stats.finish = hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
-                cuda::sync_download(runtime_->stream());
                 finalize_request_metrics(stats);
                 return stats;
             }
 
             bool saw_first = false;
+            auto decode_t0 = t_req;
             std::vector<int32_t> generated;
             generated.reserve(static_cast<std::size_t>(budget));
             auto emit_cb = [&](std::span<const int32_t> chunk) -> bool {
                 if (!saw_first && !chunk.empty()) {
-                    stats.ttft_s = seconds_since(t_req);
+                    const auto t_first = std::chrono::steady_clock::now();
+                    stats.ttft_s = std::chrono::duration<double>(t_first - t_req).count();
+                    stats.prefill_s = stats.ttft_s;
+                    decode_t0 = t_first;
                     saw_first = true;
                 }
                 generated.insert(generated.end(), chunk.begin(), chunk.end());
                 return on_tokens ? on_tokens(chunk) : true;
             };
 
-            const auto t_dec = std::chrono::steady_clock::now();
             const model::SpecStats dec =
                 use_spec
                     ? runtime_->run_spec_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
@@ -292,8 +296,13 @@ class LiveEngine final : public Engine {
                                                  stop_ids, emit_cb, cancel);
             cuda::sync_download(runtime_->stream());
 
-            stats.decode_s = seconds_since(t_dec);
-            if (!saw_first) stats.ttft_s = stats.prefill_s + stats.decode_s;
+            if (saw_first) {
+                stats.decode_s = dec.generated_tokens > 1 ? seconds_since(decode_t0) : 0.0;
+            } else {
+                stats.prefill_s = seconds_since(t_req);
+                stats.ttft_s = stats.prefill_s;
+                stats.decode_s = 0.0;
+            }
             stats.generated_tokens = dec.generated_tokens;
             stats.spec_rounds = dec.rounds;
             stats.spec_accepted_tokens = dec.accepted_tokens;
