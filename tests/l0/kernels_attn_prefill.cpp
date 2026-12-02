@@ -103,8 +103,11 @@ std::vector<double> prefill_oracle(const PrefillInputs& in, const std::vector<fl
                 if (s[j] == -INFINITY) continue;
                 const double p = std::exp(s[j] - mx);
                 z += p;
+                const double pf =
+                    static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(p * 32768.0)))) *
+                    (1.0 / 32768.0);
                 const float* v = &V[(static_cast<std::size_t>(j) * k_hk + g) * k_d];
-                for (int e = 0; e < k_d; ++e) o[e] += p * v[e];
+                for (int e = 0; e < k_d; ++e) o[e] += pf * v[e];
             }
             const double lse = mx + std::log(z);
             const double factor = 1.0 / (1.0 + std::exp(sink - lse));
