@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
 #include "core/host/math.h"
@@ -308,6 +309,32 @@ struct BlockTables {
     const float* const* final_blocks_dev = nullptr;
 };
 
+struct TreeSpecRuntime {
+    cuda::Graph verify_graph;
+    cuda::Graph accept_graph;
+    cuda::MappedHost record_host;
+    cuda::DeviceBuffer dev_buf;
+    bool verify_ready = false;
+    bool accept_ready = false;
+    const void* bound_prop = nullptr;
+
+    int32_t* branch_dev() const noexcept {
+        return static_cast<int32_t*>(dev_buf.data());
+    }
+    int32_t* argmax_dev() const noexcept {
+        return static_cast<int32_t*>(dev_buf.data()) + 4;
+    }
+    void* record_host_ptr() noexcept { return record_host.data(); }
+    void* record_dev_ptr() const noexcept { return record_host.device_ptr(); }
+    void reset_graphs() noexcept {
+        verify_graph.reset();
+        accept_graph.reset();
+        verify_ready = false;
+        accept_ready = false;
+        bound_prop = nullptr;
+    }
+};
+
 class Decoder {
   public:
     Decoder(const Weights& weights, const edit::Plan& edit_plan, State& state, Workspace& ws,
@@ -321,6 +348,8 @@ class Decoder {
                 Stream stream, const uint8_t* tree_mask_dev = nullptr,
                 const int8_t* pos_delta_dev = nullptr);
 
+    TreeSpecRuntime& tree_spec() noexcept { return tree_spec_; }
+
   private:
     const Weights& weights_;
     const edit::Plan& edit_;
@@ -332,6 +361,7 @@ class Decoder {
     const int* seg_sliding_single_ = nullptr;
     const int* seg_sliding_multi_ = nullptr;
     const int* seg_full_ = nullptr;
+    TreeSpecRuntime tree_spec_{};
 };
 
 std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,

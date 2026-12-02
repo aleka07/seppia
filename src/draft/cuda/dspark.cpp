@@ -7,6 +7,7 @@
 #include "core/host/convert.h"
 #include "core/host/math.h"
 #include "core/host/parse.h"
+#include "core/host/os.h"
 #include "core/host/perf.h"
 #include "draft/host/shared.h"
 #include "kernels/dense/dense.h"
@@ -228,6 +229,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
     enable_pdl_ = paths_.pdl == gpu::PdlMode::on;
     min_confidence_ = settings.min_confidence;
+    tree_opt_in_ = env::flag("SEPPIA_TREE_SPEC").value_or(false);
 
     heap_.reserve(k_heap_va_reserve_bytes);
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
@@ -530,6 +532,19 @@ void Dspark::init_scratch_and_shortlist(Stream stream) {
     markov_bar_ =
         static_cast<uint32_t*>(heap_.alloc(kd::k_markov_barrier_u32s * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemsetAsync(markov_bar_, 0, kd::k_markov_barrier_u32s * sizeof(uint32_t), stream));
+    tree_prop_ = static_cast<kd::TreeProposal*>(heap_.alloc(sizeof(kd::TreeProposal)));
+    tree_ws_ = heap_.alloc(kd::k_tree_ws_bytes);
+    kd::TreeProposal init_tp{};
+    for (int i = 0; i < k_block; ++i) {
+        init_tp.mask[i] = static_cast<uint8_t>((1u << (i + 1)) - 1u);
+        init_tp.pos_delta[i] = static_cast<int8_t>(i);
+        init_tp.parent[i] = static_cast<int8_t>(i - 1);
+    }
+    init_tp.reach_prob[0] = 1.0f;
+    init_tp.selected_m = 2;
+    init_tp.is_tree = 0;
+    copy_small_host_pinned(tree_prop_, &init_tp, sizeof(init_tp), stream);
+    CUDA_CHECK(cudaMemsetAsync(tree_ws_, 0, kd::k_tree_ws_bytes, stream));
 
     cand_val_ = alloc_f32(std::size_t(k_gamma) * kd::k_candidates);
     cand_logits_ = alloc_f32(std::size_t(k_gamma) * kd::k_candidates);
@@ -721,15 +736,23 @@ void Dspark::capture_graphs(Stream stream) {
 
     kd::set_inputs(params_, 0, 0, 0.0f, stream);
     kd::set_commit(params_, warm_taps_, k_block, 0, stream);
-    for (int b : buckets) run_draft(b, stream);
+    for (int b : buckets) {
+        run_draft(b, false, stream);
+        run_draft(b, true, stream);
+    }
     run_small_commit(stream);
     cuda::sync_setup(stream);
 
     for (int b : buckets) {
         cuda::Graph g;
-        g.capture(stream, [&] { run_draft(b, stream); });
+        g.capture(stream, [&] { run_draft(b, false, stream); });
         g.instantiate(stream);
         draft_graphs_.emplace(b, std::move(g));
+
+        cuda::Graph gt;
+        gt.capture(stream, [&] { run_draft(b, true, stream); });
+        gt.instantiate(stream);
+        draft_tree_graphs_.emplace(b, std::move(gt));
     }
     commit_graph_.capture(stream, [&] { run_small_commit(stream); });
     commit_graph_.instantiate(stream);
@@ -979,11 +1002,11 @@ void Dspark::commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos,
     length_ = start_pos + rows;
 }
 
-void Dspark::run_draft(int bucket, Stream stream) {
+void Dspark::run_draft(int bucket, bool tree_mode, Stream stream) {
     kd::embed_block(static_cast<const uint16_t*>(shared_.embed.data), shared_.embed_norm_dev,
                     mask_embed_, layers_[0].in_norm, params_, res_, xn_, picks_, stream,
                     enable_pdl_);
-    run_layers(bucket, stream);
+    run_layers(bucket, tree_mode, stream);
 }
 
 void Dspark::run_advance(int bucket, Stream stream) {
@@ -997,7 +1020,7 @@ void Dspark::run_advance(int bucket, Stream stream) {
         kdense::proj(commit_xin_, k_block, wkv_all_, seg_kv_, 3, commit_kv_, facts_, paths_, stream);
     }
     kd::commit_store(commit_kv_, params_, ctx_layers_, stream, enable_pdl_);
-    run_layers(bucket, stream);
+    run_layers(bucket, tree_opt_in_ || bucket > k_tree_min_pos, stream);
 }
 
 bool Dspark::has_round_binding(const kd::RoundInputs& in) const noexcept {
@@ -1055,7 +1078,7 @@ void Dspark::finish_overlapped(std::span<const int32_t> tokens, int committed_ro
     }
 }
 
-void Dspark::run_layers(int bucket, Stream stream) {
+void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
     for (int l = 0; l < kd::k_layers; ++l) {
         const Layer& L = layers_[static_cast<std::size_t>(l)];
         const bool local = is_local_layer(l);
@@ -1101,7 +1124,8 @@ void Dspark::run_layers(int bucket, Stream stream) {
                       fold_b_, cand_val_, cand_idx_, cand_row_, state_, latent_, cand_logits_,
                       picks_, prev_cand_, draft_logits_, k_logits_stride_elems, tokens_, conf_,
                       qstats_, params_, markov_bar_, markov_grid_ctas_, stream, enable_pdl_,
-                      effective_min_confidence());
+                      effective_min_confidence(), tree_mode ? tree_prop_ : nullptr,
+                      tree_mode ? tree_ws_ : nullptr);
 }
 
 void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
@@ -1126,11 +1150,13 @@ Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature,
     ensure_seed(seed, stream);
     kd::set_inputs(params_, safe_anchor, token_pos, temperature, stream);
     mark_global_written(token_pos, token_pos + k_block);
+    const bool tree_mode = (temperature <= 0.0f) && tree_enabled_at(token_pos);
     const int bucket = bucket_for(token_pos);
-    if (const auto it = draft_graphs_.find(bucket); it != draft_graphs_.end()) {
+    const auto& graphs = tree_mode ? draft_tree_graphs_ : draft_graphs_;
+    if (const auto it = graphs.find(bucket); it != graphs.end()) {
         it->second.launch(stream);
     } else {
-        run_draft(bucket, stream);
+        run_draft(bucket, tree_mode, stream);
     }
     sync_and_merge_suffix(token_pos, std::span<const int32_t>(&safe_anchor, 1), true, stream);
     return make_proposal();
@@ -1166,11 +1192,13 @@ Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
     }
 
     mark_global_written(next_pos, next_pos + k_block);
+    const bool tree_mode = (temperature <= 0.0f) && tree_enabled_at(next_pos);
     const int bucket = bucket_for(next_pos);
-    if (const auto it = draft_graphs_.find(bucket); it != draft_graphs_.end()) {
+    const auto& graphs = tree_mode ? draft_tree_graphs_ : draft_graphs_;
+    if (const auto it = graphs.find(bucket); it != graphs.end()) {
         it->second.launch(stream);
     } else {
-        run_draft(bucket, stream);
+        run_draft(bucket, tree_mode, stream);
     }
     sync_and_merge_suffix(first_verified_pos, verified_tokens, true, stream);
     return make_proposal();
@@ -1484,7 +1512,8 @@ void Dspark::sync_and_merge_suffix(int start_pos, std::span<const int32_t> token
         }
     }
     kd::hybrid_merge(gpu_suffix_, small, suffix_gen_, cand, merge_now, params_, tokens_, conf_,
-                     effective_min_confidence(), stream, enable_pdl_);
+                     effective_min_confidence(), stream, enable_pdl_,
+                     (merge_now && tree_enabled_at(length_)) ? tree_prop_ : nullptr);
 }
 
 }  // namespace seppia::draft

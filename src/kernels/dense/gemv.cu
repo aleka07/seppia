@@ -185,6 +185,86 @@ struct ConvEpi {
     }
 };
 
+template <int M>
+struct ConvTreeEpi {
+    static constexpr int k_inputs = 1;
+    static constexpr bool k_scatter = false;
+    const __nv_bfloat16* x;
+    const float* conv_w;
+    const float* state;
+    float* out;
+    float* hist;
+    const uint8_t* tree_mask;
+
+    __device__ __forceinline__ int input_of(int) const { return 0; }
+    __device__ __forceinline__ const __nv_bfloat16* x_of(int) const { return x; }
+
+    __device__ __forceinline__ void load_ext(int c, const float (&acc)[M],
+                                             float (&ext)[M + 3]) const {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) ext[j] = state[j * k_h + c];
+#pragma unroll
+        for (int m = 0; m < M; ++m) ext[3 + m] = round_bf16(acc[m]);
+    }
+
+    // Select chain keeps ext[] in registers (dynamic indexing spills ext[] to local memory).
+    __device__ __forceinline__ float pick_ext(int idx, const float (&ext)[M + 3]) const {
+        float v = ext[0];
+#pragma unroll
+        for (int k = 1; k < M + 3; ++k) v = (k == idx) ? ext[k] : v;
+        return v;
+    }
+
+    __device__ __forceinline__ void emit_token_tree(int c, int m, float4 cw,
+                                                    const float (&ext)[M + 3]) const {
+        uint32_t anc = static_cast<uint32_t>(__ldg(tree_mask + m)) & ((1u << m) - 1u);
+        int i1 = 2;
+        int i2 = 1;
+        int i3 = 0;
+        if (anc != 0u) {
+            const int p1 = 31 - __clz(anc);
+            i1 = 3 + p1;
+            anc ^= (1u << p1);
+            if (anc != 0u) {
+                const int p2 = 31 - __clz(anc);
+                i2 = 3 + p2;
+                anc ^= (1u << p2);
+                i3 = (anc != 0u) ? (3 + (31 - __clz(anc))) : 2;
+            } else {
+                i2 = 2;
+                i3 = 1;
+            }
+        }
+        const float v0 = ext[3 + m];
+        const float v1 = pick_ext(i1, ext);
+        const float v2 = pick_ext(i2, ext);
+        const float v3 = pick_ext(i3, ext);
+        const float s = cw.x * v3 + cw.y * v2 + cw.z * v1 + cw.w * v0;
+        out[static_cast<std::size_t>(m) * k_h + c] = (s + v0) * (1.0f / sqrtf(5.0f));
+        if (hist) hist[static_cast<std::size_t>(m) * k_h + c] = v0;
+    }
+
+    __device__ __forceinline__ void store(int c, const float (&acc)[M], int gl,
+                                          uint32_t mask) const {
+        (void)mask;
+        float ext[M + 3];
+        load_ext(c, acc, ext);
+        const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            if (gl == m) emit_token_tree(c, m, cw, ext);
+        }
+    }
+
+    __device__ __forceinline__ void store_row(int c, const float (&acc)[M]) const {
+        float ext[M + 3];
+        load_ext(c, acc, ext);
+        const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
+#pragma unroll
+        for (int m = 0; m < M; ++m) emit_token_tree(c, m, cw, ext);
+    }
+};
+
 template <weights::DenseFormat Fmt>
 __device__ __forceinline__ float native_row_scale(const float* scales, std::size_t wrow) {
     if constexpr (Fmt == weights::DenseFormat::bf16) return 1.0f;
@@ -1112,6 +1192,24 @@ void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* 
             constexpr int MM = decltype(mc)::value;
             return ConvEpi<MM>{static_cast<const __nv_bfloat16*>(x_bf16), conv_w, conv_state, out,
                                conv_hist};
+        });
+}
+
+void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
+                    float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    if (tree_mask == nullptr || m == 1) {
+        proj_conv(x_bf16, m, w, conv_w, conv_state, out, conv_hist, facts, paths, stream);
+        return;
+    }
+    SEPPIA_CHECK(x_bf16 && conv_w && conv_state && out, "dense::proj_conv_tree: null argument");
+    SEPPIA_CHECK(w.rows == k_h, "dense::proj_conv_tree: w.rows must be 2304");
+    validate_dense(w, 3072, false);
+    dispatch_gemv_impl<3072, 32, k_conv_splitk, k_mma_u_q, ConvTreeEpi, false, false>(
+        w, m, facts, paths, stream, [&](auto mc) {
+            constexpr int MM = decltype(mc)::value;
+            return ConvTreeEpi<MM>{static_cast<const __nv_bfloat16*>(x_bf16), conv_w, conv_state,
+                                   out, conv_hist, tree_mask};
         });
 }
 
