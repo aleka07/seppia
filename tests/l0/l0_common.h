@@ -294,4 +294,39 @@ struct Fnv64 {
     }
 };
 
+
+inline void pack_int8_sm(const int* q, uint8_t* out) noexcept {
+    auto ms = [&](int m, int s) {
+        return static_cast<uint8_t>(std::abs(q[m]) | (q[s] < 0 ? 0x80 : 0));
+    };
+    out[0] = ms(0, 2);
+    out[1] = ms(3, 0);
+    out[2] = ms(1, 3);
+    out[3] = ms(2, 1);
+}
+
+inline std::vector<int> proj_segments(bool full, bool single_input) {
+    const int begin[9] = {0, 3072, 6144, 6528, 6552, 7576, 8600, 8632, 8664};
+    const int input[8] = {0, 0, 0, 0, 1, 2, 1, 2};
+    std::vector<int> seg;
+    for (int s = 0; s < (full ? 8 : 6); ++s) {
+        seg.push_back(begin[s]);
+        seg.push_back(begin[s + 1]);
+        seg.push_back(single_input ? 0 : input[s]);
+    }
+    return seg;
+}
+
+inline void clip_rows(std::vector<double>& x, int rows, int n, double t) {
+    for (int r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double v = x[static_cast<std::size_t>(r) * n + i];
+            ss += v * v;
+        }
+        const double f = std::min(1.0, t / (std::sqrt(ss) + 1e-6));
+        for (int i = 0; i < n; ++i) x[static_cast<std::size_t>(r) * n + i] *= f;
+    }
+}
+
 }  // namespace seppia::test::l0

@@ -18,16 +18,6 @@ namespace {
 constexpr int k_h = kd::k_hidden;
 constexpr int k_d = kd::k_head_dim;
 
-void pack_int8_sm(const int* q, uint8_t* out) {
-    auto ms = [&](int m, int s) {
-        return static_cast<uint8_t>(std::abs(q[m]) | (q[s] < 0 ? 0x80 : 0));
-    };
-    out[0] = ms(0, 2);
-    out[1] = ms(3, 0);
-    out[2] = ms(1, 3);
-    out[3] = ms(2, 1);
-}
-
 std::vector<double> rms_row_f64(const float* x, int n, const float* w) {
     double ss = 0.0;
     for (int i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * x[i];
@@ -254,7 +244,7 @@ bool test_block_attention(const GpuContext& ctx, Rng& rng) {
 }
 
 bool test_markov_and_accept(const GpuContext& ctx, Rng& rng) {
-    const int v_len = 2048;  // >= 1024 and multiple of 4
+    const int v_len = 2048;
     const auto rnn_w = randn_bf16(rng, static_cast<std::size_t>(kd::k_rnn_out) * kd::k_rnn_in, 0.02);
     const auto rnn_b = randn_bf16(rng, kd::k_rnn_out, 0.5);
     const auto w1 = randn_bf16(rng, static_cast<std::size_t>(v_len) * kd::k_rank, 1.0);
@@ -289,7 +279,6 @@ bool test_markov_and_accept(const GpuContext& ctx, Rng& rng) {
     const auto cand_idx = d_idx.download();
     const auto part = d_part.download();
 
-    // Also test INT8 fold_w
     std::vector<uint8_t> fq_bytes(static_cast<std::size_t>(v_len) * kd::k_rank);
     std::vector<float> fs(v_len), fq_vals(static_cast<std::size_t>(v_len) * kd::k_rank);
     for (int r = 0; r < v_len; ++r) {
@@ -356,7 +345,6 @@ bool test_markov_and_accept(const GpuContext& ctx, Rng& rng) {
         ctx.sync();
     }
 
-    // greedy_accept
     {
         DeviceArray<int32_t> dtgt(std::vector<int32_t>{10, 20, 30, 40}),
             ddraft(std::vector<int32_t>{10, 20, 99});
@@ -367,7 +355,6 @@ bool test_markov_and_accept(const GpuContext& ctx, Rng& rng) {
         ok &= (res.accepted == 2 && res.next == 30);
     }
 
-    // sampled_accept
     {
         const int v = 16;
         const int n = 2;

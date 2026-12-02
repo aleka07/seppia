@@ -24,7 +24,6 @@ int main() {
         const std::vector<int32_t> suffix = make_random_ids(204, 24);
         const Sampling greedy = greedy_sampling();
 
-        // Reference: fresh ReuseMode::none on prompt_a, then follow_a with ReuseMode::none
         const GenOut ref_a = run_generate(*engine, prompt_a, 16, greedy);
         SEPPIA_TEST_EQ(ref_a.stats.reuse, ReuseMode::none);
         SEPPIA_TEST_EQ(ref_a.tokens.size(), std::size_t{16});
@@ -33,14 +32,12 @@ int main() {
         follow_a.insert(follow_a.end(), ref_a.tokens.begin(), ref_a.tokens.begin() + 2);
         follow_a.insert(follow_a.end(), suffix.begin(), suffix.end());
 
-        // Strict extension of prompt_a (ReuseMode::extend)
         (void)run_generate(*engine, prompt_other, 4, greedy);
         (void)run_generate(*engine, prompt_a, 0, greedy);
         const GenOut ext_out = run_generate(*engine, follow_a, 24, greedy);
         SEPPIA_TEST_EQ(ext_out.stats.reuse, ReuseMode::extend);
         SEPPIA_TEST_EQ(ext_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
 
-        // Checkpoint restore (ReuseMode::checkpoint): decode moved past prompt_a, then follow_a rewinds to checkpoint
         (void)run_generate(*engine, prompt_other, 4, greedy);
         const GenOut gen_a = run_generate(*engine, prompt_a, 32, greedy);
         SEPPIA_TEST_EQ(gen_a.tokens.size(), std::size_t{32});
@@ -49,7 +46,6 @@ int main() {
         SEPPIA_TEST_EQ(ckpt_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
         SEPPIA_TEST_CHECK(ckpt_out.tokens == ext_out.tokens);
 
-        // Fresh ReuseMode::none baseline for follow_a (clear state via prompt_other with no matching prefix)
         (void)run_generate(*engine, prompt_other, 4, greedy);
         opt.tier.host_mode = tier::HostMode::disabled;
         engine.reset();
@@ -60,7 +56,6 @@ int main() {
         SEPPIA_TEST_CHECK(none_out.tokens == ckpt_out.tokens);
         fresh_engine.reset();
 
-        // Parked host-RAM reuse (ReuseMode::parked): A -> B (parks A) -> follow_a (restores A)
         opt.tier.host_mode = tier::HostMode::fixed_bytes;
         auto park_engine = open_engine(opt);
         const GenOut pa = run_generate(*park_engine, prompt_a, 16, greedy);

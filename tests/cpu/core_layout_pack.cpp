@@ -67,7 +67,6 @@ void verify_no_overlap(std::span<const layout::Slot> slots, const layout::Placem
 void test_pack_slots_reuse_and_persistent_counters() {
     constexpr int k_inf = std::numeric_limits<int>::max();
 
-    // Two disjoint 4 KiB transients reuse memory; persistent [0, INT_MAX] counters never alias any transient.
     const std::vector<layout::Slot> slots = {
         {.bytes = 4096, .birth = 0, .death = 1, .align_bytes = 256},
         {.bytes = 4096, .birth = 2, .death = 3, .align_bytes = 256},
@@ -80,16 +79,12 @@ void test_pack_slots_reuse_and_persistent_counters() {
     const layout::Placement p = layout::pack_slots(slots, 256);
     verify_no_overlap(slots, p, 256);
 
-    // Slot 0 and Slot 1 are disjoint in time, so largest-first places both at offset 0.
     SEPPIA_TEST_EQ(p.offsets[0], std::size_t{0});
     SEPPIA_TEST_EQ(p.offsets[1], std::size_t{0});
-    // Slot 4 overlaps both [0,1] and [2,3], so it must sit >= 4096.
     SEPPIA_TEST_CHECK(p.offsets[4] >= 4096);
-    // Persistent counter slots 2 and 3 must not alias slots 0, 1, 4, or each other.
     SEPPIA_TEST_CHECK(p.offsets[2] >= 5120);
     SEPPIA_TEST_CHECK(p.offsets[3] >= 5120);
     SEPPIA_TEST_EQ(p.offsets[3] % 512, std::size_t{0});
-    // Total memory is strictly less than the naive sum (4096 + 4096 + 1024 + 128 + 64 = 9408).
     SEPPIA_TEST_CHECK(p.total_bytes < 7000);
 }
 

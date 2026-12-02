@@ -33,11 +33,9 @@ int main() {
             SEPPIA_TEST_CHECK(tok >= 0 && tok < arch::k_vocab_unpadded);
         }
 
-        // Re-running identical prompt reproduces identical greedy output
         const GenOut g2 = run_generate(*engine, prompt, 16, greedy_sampling());
         SEPPIA_TEST_CHECK(g1.tokens == g2.tokens);
 
-        // Sampled generation also produces valid non-empty tokens
         Sampling sampled;
         sampled.temperature = 0.8f;
         sampled.top_k = 40;

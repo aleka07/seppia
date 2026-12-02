@@ -145,9 +145,9 @@ int serve(int argc, char** argv) {
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
     ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &top_p);
     ap.option("--top-k", "N", "default top_k (0 = off)", &top_k);
-    ap.option("--image-max-tokens", "N", "max tiles per image (default: 4096)", &image_max_tokens);
-    ap.option("--max-images", "N", "max images per request (default: 16)", &max_images);
-    ap.option("--max-image-tokens", "N", "max total image tokens per request (default: 32768)", &max_image_tokens);
+    ap.option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)", &image_max_tokens);
+    ap.option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)", &max_images);
+    ap.option("--max-image-tokens", "N", "max total image tokens across all images in a request (default: 32768)", &max_image_tokens);
     ap.parse(argc, argv);
 
     if (image_max_tokens < 1 || image_max_tokens > image::k_max_tokens || max_images < 0 || max_image_tokens < 0) {

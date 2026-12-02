@@ -13,35 +13,6 @@ namespace {
 
 using namespace seppia;
 
-class ScopedEnv {
-  public:
-    ScopedEnv(const char* name, const char* value) : name_(name) {
-        const std::string prev = os::env_var(name);
-        if (!prev.empty()) {
-            had_prev_ = true;
-            prev_ = prev;
-        }
-        if (value != nullptr) {
-            os::set_env(name, value);
-        } else {
-            os::unset_env(name);
-        }
-    }
-
-    ~ScopedEnv() {
-        if (had_prev_) {
-            os::set_env(name_.c_str(), prev_.c_str());
-        } else {
-            os::unset_env(name_.c_str());
-        }
-    }
-
-  private:
-    std::string name_;
-    std::string prev_;
-    bool had_prev_ = false;
-};
-
 gpu::Facts make_4090_facts() {
     gpu::Facts f{};
     const char* name = "NVIDIA GeForce RTX 4090";
@@ -124,24 +95,24 @@ void test_ctx_and_budget_parsers() {
 }
 
 void test_env_parsing() {
-    ScopedEnv e_model("SEPPIA_MODEL", "/tmp/inkling-test");
-    ScopedEnv e_vision_path("SEPPIA_VISION_PATH", "/tmp/mmproj.gguf");
-    ScopedEnv e_dev("SEPPIA_DEVICE", "1");
-    ScopedEnv e_profile("SEPPIA_PROFILE", "4090");
-    ScopedEnv e_dense("SEPPIA_DENSE", "int8");
-    ScopedEnv e_kv("SEPPIA_KV", "k8v4");
-    ScopedEnv e_ctx("SEPPIA_CTX", "auto:262144");
-    ScopedEnv e_chunk("SEPPIA_PREFILL_CHUNK", "1024");
-    ScopedEnv e_drafter("SEPPIA_DRAFTER", "dspark");
-    ScopedEnv e_conf("SEPPIA_MIN_CONFIDENCE", "0.75");
-    ScopedEnv e_embed("SEPPIA_EMBED_HOST", "true");
-    ScopedEnv e_vis("SEPPIA_VISION", "false");
-    ScopedEnv e_steer("SEPPIA_STEER_SCALE", "1.5");
-    ScopedEnv e_host("SEPPIA_KV_HOST_BUDGET", "8G");
-    ScopedEnv e_disk_dir("SEPPIA_KV_DISK_DIR", "/tmp/kv-disk");
-    ScopedEnv e_disk_b("SEPPIA_KV_DISK_BUDGET", "64G");
-    ScopedEnv e_park("SEPPIA_MIN_PARK_TOKENS", "512");
-    ScopedEnv e_graphs("SEPPIA_CUDA_GRAPHS", "0");
+    test::ScopedEnv e_model("SEPPIA_MODEL", "/tmp/inkling-test");
+    test::ScopedEnv e_vision_path("SEPPIA_VISION_PATH", "/tmp/mmproj.gguf");
+    test::ScopedEnv e_dev("SEPPIA_DEVICE", "1");
+    test::ScopedEnv e_profile("SEPPIA_PROFILE", "4090");
+    test::ScopedEnv e_dense("SEPPIA_DENSE", "int8");
+    test::ScopedEnv e_kv("SEPPIA_KV", "k8v4");
+    test::ScopedEnv e_ctx("SEPPIA_CTX", "auto:262144");
+    test::ScopedEnv e_chunk("SEPPIA_PREFILL_CHUNK", "1024");
+    test::ScopedEnv e_drafter("SEPPIA_DRAFTER", "dspark");
+    test::ScopedEnv e_conf("SEPPIA_MIN_CONFIDENCE", "0.75");
+    test::ScopedEnv e_embed("SEPPIA_EMBED_HOST", "true");
+    test::ScopedEnv e_vis("SEPPIA_VISION", "false");
+    test::ScopedEnv e_steer("SEPPIA_STEER_SCALE", "1.5");
+    test::ScopedEnv e_host("SEPPIA_KV_HOST_BUDGET", "8G");
+    test::ScopedEnv e_disk_dir("SEPPIA_KV_DISK_DIR", "/tmp/kv-disk");
+    test::ScopedEnv e_disk_b("SEPPIA_KV_DISK_BUDGET", "64G");
+    test::ScopedEnv e_park("SEPPIA_MIN_PARK_TOKENS", "512");
+    test::ScopedEnv e_graphs("SEPPIA_CUDA_GRAPHS", "0");
 
     const Options opt = options_from_env();
     SEPPIA_TEST_EQ(opt.model_path.string(), std::string("/tmp/inkling-test"));
@@ -168,7 +139,7 @@ void test_env_parsing() {
     SEPPIA_TEST_EQ(opt.tier.min_park_tokens, 512);
     SEPPIA_TEST_CHECK(!opt.use_cuda_graphs);
 
-    ScopedEnv e_bad("SEPPIA_PROFILE", "bogus");
+    test::ScopedEnv e_bad("SEPPIA_PROFILE", "bogus");
     SEPPIA_TEST_THROWS(options_from_env(), std::invalid_argument);
 }
 
@@ -268,13 +239,7 @@ void test_cli_quant_flags() {
         SEPPIA_TEST_CHECK(resolve_options(o_auto, f3090).profile.precision.vision == gpu::VisionFormat::int8);
 
         Options o_fp8 = parse_args({"seppia", "model", "--quant", "vision=fp8"});
-        bool threw = false;
-        try {
-            (void)resolve_options(o_fp8, f3090);
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        SEPPIA_TEST_CHECK(threw);
+        SEPPIA_TEST_THROWS((void)resolve_options(o_fp8, f3090), std::invalid_argument);
     }
     for (const auto bad : std::vector<std::initializer_list<const char*>>{
              {"seppia", "model", "--dense", "int8"},
@@ -283,13 +248,7 @@ void test_cli_quant_flags() {
              {"seppia", "model", "--quant", "vision=q4_0"},
              {"seppia", "model", "--quant", "dense"},
          }) {
-        bool threw = false;
-        try {
-            (void)parse_args(bad);
-        } catch (const std::exception&) {
-            threw = true;
-        }
-        SEPPIA_TEST_CHECK(threw);
+        SEPPIA_TEST_THROWS((void)parse_args(bad), std::exception);
     }
 }
 

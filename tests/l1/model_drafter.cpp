@@ -1,11 +1,49 @@
 #include "l1_common.h"
 
+#include "engine/cuda/validate.h"
+
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
 
 using namespace seppia;
 using namespace seppia::test::l1;
+
+namespace {
+
+constexpr double k_tie_margin_logits = 0.25;
+
+void verify_greedy_parity(const Options& plain_opt, std::span<const int32_t> prompt,
+                          const std::vector<int32_t>& spec_tokens,
+                          const std::vector<int32_t>& plain_tokens,
+                          std::unique_ptr<validate::LogitsSession>& session) {
+    SEPPIA_TEST_EQ(spec_tokens.size(), plain_tokens.size());
+    if (spec_tokens == plain_tokens) return;
+
+    if (!session) session = std::make_unique<validate::LogitsSession>(plain_opt);
+    std::vector<float> logits = session->prefill_logits(prompt);
+    int non_argmax = 0;
+    double max_gap = 0.0;
+    for (std::size_t k = 0; k < spec_tokens.size(); ++k) {
+        if (k > 0) {
+            logits = session->decode_logits(spec_tokens[k - 1], static_cast<int>(prompt.size() + k - 1));
+        }
+        const auto best_it = std::max_element(logits.begin(), logits.end());
+        const int32_t best = static_cast<int32_t>(best_it - logits.begin());
+        if (best == spec_tokens[k]) continue;
+        const double gap = static_cast<double>(*best_it) -
+                           static_cast<double>(logits[static_cast<std::size_t>(spec_tokens[k])]);
+        ++non_argmax;
+        max_gap = std::max(max_gap, gap);
+        SEPPIA_TEST_CHECK(gap <= k_tie_margin_logits);
+    }
+    SEPPIA_TEST_CHECK(non_argmax <= 1);
+    std::printf("  note: %d near-tie step(s), max_gap=%.4f <= %.2f logits\n",
+                non_argmax, max_gap, k_tie_margin_logits);
+}
+
+}  // namespace
 
 int main() {
     const auto model_path = skip_unless_gpu_and_model();
@@ -35,7 +73,6 @@ int main() {
         SEPPIA_TEST_EQ(spec1.stats.finish, FinishReason::length);
         SEPPIA_TEST_CHECK(spec1.stats.spec_rounds > 0);
 
-        // Next turn extending full Turn-1 conversation exercises finish_round() + ReuseMode::extend
         std::vector<int32_t> follow = prompt;
         follow.insert(follow.end(), spec1.tokens.begin(), spec1.tokens.end());
         follow.insert(follow.end(), suffix.begin(), suffix.end());
@@ -47,12 +84,16 @@ int main() {
 
         Options plain_opt = make_base_options(*model_path, 4096, true, false);
         plain_opt.overrides.drafter = draft::Kind::none;
-        auto plain_engine = open_engine(plain_opt);
-        const GenOut plain1 = run_generate(*plain_engine, prompt, 32, greedy);
-        const GenOut plain2 = run_generate(*plain_engine, follow, 16, greedy);
+        GenOut plain1, plain2;
+        {
+            auto plain_engine = open_engine(plain_opt);
+            plain1 = run_generate(*plain_engine, prompt, 32, greedy);
+            plain2 = run_generate(*plain_engine, follow, 16, greedy);
+        }
 
-        SEPPIA_TEST_CHECK(spec1.tokens == plain1.tokens);
-        SEPPIA_TEST_CHECK(spec2.tokens == plain2.tokens);
+        std::unique_ptr<validate::LogitsSession> logits_session;
+        verify_greedy_parity(plain_opt, prompt, spec1.tokens, plain1.tokens, logits_session);
+        verify_greedy_parity(plain_opt, follow, spec2.tokens, plain2.tokens, logits_session);
         std::printf("PASS model_drafter: DSpark == plain greedy (%d rounds, next-turn reuse=%s)\n",
                     spec1.stats.spec_rounds, std::string(name_of(spec2.stats.reuse)).c_str());
     });

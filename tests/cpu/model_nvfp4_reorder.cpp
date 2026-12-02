@@ -1,4 +1,5 @@
 #include "model/host/nvfp4_reorder.h"
+#include "test_support.h"
 
 #include <bit>
 #include <cmath>
@@ -12,25 +13,6 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::model;
-
-void fail(const char* expr, int line) {
-    std::fprintf(stderr, "model_nvfp4_reorder:%d: assertion failed: %s\n", line, expr);
-    std::exit(EXIT_FAILURE);
-}
-
-#define CHECK(expr)                \
-    do {                           \
-        if (!(expr)) {             \
-            fail(#expr, __LINE__); \
-        }                          \
-    } while (false)
-
-void check_near(float got, float want, float tol, int line) {
-    if (std::isnan(got) || std::fabs(got - want) > tol) {
-        std::fprintf(stderr, "model_nvfp4_reorder:%d: got=%.8g want=%.8g tol=%.3g\n", line, got, want, tol);
-        std::exit(EXIT_FAILURE);
-    }
-}
 
 void check_bits_eq(float a, float b, int line) {
     const uint32_t ua = std::bit_cast<uint32_t>(a);
@@ -147,7 +129,6 @@ void test_nvfp4_gate_up_interleave_and_down() {
         }
     }
 
-    // Down experts: straight row order.
     std::vector<uint8_t> down_codes(codes.size());
     std::vector<uint8_t> down_scales(scales.size());
     reorder_nvfp4_down_experts(src.data(), k_experts, k_rows_per_expert, k_hidden, down_codes.data(),
@@ -163,7 +144,6 @@ void test_nvfp4_gate_up_interleave_and_down() {
         }
     }
 
-    // Factor resolution: empty -> 1.0, scalar -> broadcast.
     resolve_nvfp4_factors({}, k_experts, resolved);
     for (float v : resolved) check_bits_eq(v, 1.0f, __LINE__);
     const float scalar[1] = {0.75f};
@@ -180,8 +160,8 @@ void test_dequant_q4_0() {
     float out[32]{};
     dequant_row_f32(weights::Storage::q4_0, blk, 32, out);
     for (int j = 0; j < 16; ++j) {
-        check_near(out[j], static_cast<float>(j - 8) * 0.5f, 0.0f, __LINE__);
-        check_near(out[j + 16], static_cast<float>((15 - j) - 8) * 0.5f, 0.0f, __LINE__);
+        SEPPIA_TEST_NEAR(out[j], static_cast<float>(j - 8) * 0.5f, 0.0f);
+        SEPPIA_TEST_NEAR(out[j + 16], static_cast<float>((15 - j) - 8) * 0.5f, 0.0f);
     }
 }
 
@@ -198,8 +178,8 @@ void test_dequant_q5_0() {
     for (int j = 0; j < 16; ++j) {
         const int h0 = static_cast<int>((qh >> j) & 1u) << 4;
         const int h1 = static_cast<int>((qh >> (j + 16)) & 1u) << 4;
-        check_near(out[j], static_cast<float>((j | h0) - 16) * 0.25f, 0.0f, __LINE__);
-        check_near(out[j + 16], static_cast<float>((((j + 3) & 0x0F) | h1) - 16) * 0.25f, 0.0f, __LINE__);
+        SEPPIA_TEST_NEAR(out[j], static_cast<float>((j | h0) - 16) * 0.25f, 0.0f);
+        SEPPIA_TEST_NEAR(out[j + 16], static_cast<float>((((j + 3) & 0x0F) | h1) - 16) * 0.25f, 0.0f);
     }
 }
 
@@ -212,7 +192,7 @@ void test_dequant_q8_0() {
     float out[32]{};
     dequant_row_f32(weights::Storage::q8_0, blk, 32, out);
     for (int j = 0; j < 32; ++j) {
-        check_near(out[j], static_cast<float>(j * 7 - 110) * 0.125f, 0.0f, __LINE__);
+        SEPPIA_TEST_NEAR(out[j], static_cast<float>(j * 7 - 110) * 0.125f, 0.0f);
     }
 }
 
@@ -242,8 +222,8 @@ void test_dequant_q4_k() {
             const uint8_t byte = blk[16 + g * 32 + l];
             const float want_lo = (0.5f * sc[2 * g]) * static_cast<float>(byte & 0x0Fu) - (0.25f * mn[2 * g]);
             const float want_hi = (0.5f * sc[2 * g + 1]) * static_cast<float>(byte >> 4) - (0.25f * mn[2 * g + 1]);
-            check_near(out[g * 64 + l], want_lo, 0.0f, __LINE__);
-            check_near(out[g * 64 + 32 + l], want_hi, 0.0f, __LINE__);
+            SEPPIA_TEST_NEAR(out[g * 64 + l], want_lo, 0.0f);
+            SEPPIA_TEST_NEAR(out[g * 64 + 32 + l], want_hi, 0.0f);
         }
     }
 }
@@ -267,8 +247,8 @@ void test_dequant_q5_k() {
             const int hi1 = ((blk[16 + l] >> (2 * g + 1)) & 1u) ? 16 : 0;
             const float want_lo = (0.5f * sc[2 * g]) * static_cast<float>((byte & 0x0Fu) + hi0) - (0.25f * mn[2 * g]);
             const float want_hi = (0.5f * sc[2 * g + 1]) * static_cast<float>((byte >> 4) + hi1) - (0.25f * mn[2 * g + 1]);
-            check_near(out[g * 64 + l], want_lo, 0.0f, __LINE__);
-            check_near(out[g * 64 + 32 + l], want_hi, 0.0f, __LINE__);
+            SEPPIA_TEST_NEAR(out[g * 64 + l], want_lo, 0.0f);
+            SEPPIA_TEST_NEAR(out[g * 64 + 32 + l], want_hi, 0.0f);
         }
     }
 }
@@ -292,10 +272,10 @@ void test_dequant_q6_k() {
             const int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
             const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
             const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
-            check_near(out[half * 128 + l + 0], 0.25f * sc[is + 0] * q1, 0.0f, __LINE__);
-            check_near(out[half * 128 + l + 32], 0.25f * sc[is + 2] * q2, 0.0f, __LINE__);
-            check_near(out[half * 128 + l + 64], 0.25f * sc[is + 4] * q3, 0.0f, __LINE__);
-            check_near(out[half * 128 + l + 96], 0.25f * sc[is + 6] * q4, 0.0f, __LINE__);
+            SEPPIA_TEST_NEAR(out[half * 128 + l + 0], 0.25f * sc[is + 0] * q1, 0.0f);
+            SEPPIA_TEST_NEAR(out[half * 128 + l + 32], 0.25f * sc[is + 2] * q2, 0.0f);
+            SEPPIA_TEST_NEAR(out[half * 128 + l + 64], 0.25f * sc[is + 4] * q3, 0.0f);
+            SEPPIA_TEST_NEAR(out[half * 128 + l + 96], 0.25f * sc[is + 6] * q4, 0.0f);
         }
     }
 }
@@ -309,8 +289,8 @@ void test_dequant_iq4_nl_and_xs() {
     float out_nl[32]{};
     dequant_row_f32(weights::Storage::iq4_nl, nl, 32, out_nl);
     for (int j = 0; j < 16; ++j) {
-        check_near(out_nl[j], 0.5f * k_iq4nl_values[static_cast<std::size_t>(j)], 0.0f, __LINE__);
-        check_near(out_nl[j + 16], 0.5f * k_iq4nl_values[static_cast<std::size_t>(15 - j)], 0.0f, __LINE__);
+        SEPPIA_TEST_NEAR(out_nl[j], 0.5f * k_iq4nl_values[static_cast<std::size_t>(j)], 0.0f);
+        SEPPIA_TEST_NEAR(out_nl[j + 16], 0.5f * k_iq4nl_values[static_cast<std::size_t>(15 - j)], 0.0f);
     }
 
     uint8_t xs[136]{};
@@ -333,17 +313,16 @@ void test_dequant_iq4_nl_and_xs() {
         const float dl = 0.25f * static_cast<float>(ls_vals[ib] - 32);
         for (int j = 0; j < 16; ++j) {
             const uint8_t q = xs[8 + ib * 16 + j];
-            check_near(out_xs[ib * 32 + j], dl * k_iq4nl_values[q & 0x0Fu], 0.0f, __LINE__);
-            check_near(out_xs[ib * 32 + j + 16], dl * k_iq4nl_values[q >> 4], 0.0f, __LINE__);
+            SEPPIA_TEST_NEAR(out_xs[ib * 32 + j], dl * k_iq4nl_values[q & 0x0Fu], 0.0f);
+            SEPPIA_TEST_NEAR(out_xs[ib * 32 + j + 16], dl * k_iq4nl_values[q >> 4], 0.0f);
         }
     }
 }
 
 void test_dequant_mxfp4() {
-    // 2 consecutive 17-byte blocks exercise odd-address unaligned block boundary.
     uint8_t raw[34]{};
-    raw[0] = 127;  // scale = 2^0 = 1.0 -> e8m0_half = 0.5
-    raw[17] = 128; // scale = 2^1 = 2.0 -> e8m0_half = 1.0
+    raw[0] = 127;
+    raw[17] = 128;
     for (int j = 0; j < 16; ++j) {
         raw[1 + j] = static_cast<uint8_t>(j | ((15 - j) << 4));
         raw[18 + j] = static_cast<uint8_t>(((j + 4) & 0x0F) | (((j + 9) & 0x0F) << 4));
@@ -351,42 +330,35 @@ void test_dequant_mxfp4() {
     float out[64]{};
     dequant_row_f32(weights::Storage::mxfp4, raw, 64, out);
     for (int j = 0; j < 16; ++j) {
-        check_near(out[j], k_mxfp4_values[static_cast<std::size_t>(j)] * 0.5f, 0.0f, __LINE__);
-        check_near(out[j + 16], k_mxfp4_values[static_cast<std::size_t>(15 - j)] * 0.5f, 0.0f, __LINE__);
-        check_near(out[32 + j], k_mxfp4_values[static_cast<std::size_t>((j + 4) & 0x0F)] * 1.0f, 0.0f, __LINE__);
-        check_near(out[32 + j + 16], k_mxfp4_values[static_cast<std::size_t>((j + 9) & 0x0F)] * 1.0f, 0.0f, __LINE__);
+        SEPPIA_TEST_NEAR(out[j], k_mxfp4_values[static_cast<std::size_t>(j)] * 0.5f, 0.0f);
+        SEPPIA_TEST_NEAR(out[j + 16], k_mxfp4_values[static_cast<std::size_t>(15 - j)] * 0.5f, 0.0f);
+        SEPPIA_TEST_NEAR(out[32 + j], k_mxfp4_values[static_cast<std::size_t>((j + 4) & 0x0F)] * 1.0f, 0.0f);
+        SEPPIA_TEST_NEAR(out[32 + j + 16], k_mxfp4_values[static_cast<std::size_t>((j + 9) & 0x0F)] * 1.0f, 0.0f);
     }
-    check_near(e8m0_to_f32_half(0), std::ldexp(1.0f, -128), 0.0f, __LINE__);
-    check_near(e8m0_to_f32_half(1), std::ldexp(1.0f, -127), 0.0f, __LINE__);
-    check_near(e8m0_to_f32_half(2), std::ldexp(1.0f, -126), 0.0f, __LINE__);
-    check_near(f16_to_f32(k_f16_1_0), 1.0f, 0.0f, __LINE__);
+    SEPPIA_TEST_NEAR(e8m0_to_f32_half(0), std::ldexp(1.0f, -128), 0.0f);
+    SEPPIA_TEST_NEAR(e8m0_to_f32_half(1), std::ldexp(1.0f, -127), 0.0f);
+    SEPPIA_TEST_NEAR(e8m0_to_f32_half(2), std::ldexp(1.0f, -126), 0.0f);
+    SEPPIA_TEST_NEAR(f16_to_f32(k_f16_1_0), 1.0f, 0.0f);
 }
 
 void test_error_paths() {
-    auto expect_invalid = [](auto&& fn, int line) {
-        try {
-            fn();
-        } catch (const std::invalid_argument&) {
-            return;
-        }
-        fail("expected std::invalid_argument", line);
-    };
     uint8_t buf[64]{};
     float out[64]{};
-    expect_invalid([&] { dequant_row_f32(weights::Storage::q4_0, nullptr, 32, out); }, __LINE__);
-    expect_invalid([&] { dequant_row_f32(weights::Storage::q4_0, buf, 30, out); }, __LINE__);
-    expect_invalid([&] { dequant_row_f32(weights::Storage::q4_k, buf, 128, out); }, __LINE__);
-    expect_invalid([&] { dequant_row_f32(weights::Storage::bf16, buf, 32, out); }, __LINE__);
-    expect_invalid([&] { reorder_nvfp4_row(buf, 32, buf, buf); }, __LINE__);
-    expect_invalid([&] { reorder_nvfp4_row(nullptr, 64, buf, buf); }, __LINE__);
+    SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_0, nullptr, 32, out);, std::invalid_argument);
+    SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_0, buf, 30, out);, std::invalid_argument);
+    SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_k, buf, 128, out);, std::invalid_argument);
+    SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::bf16, buf, 32, out);, std::invalid_argument);
+    SEPPIA_TEST_THROWS(reorder_nvfp4_row(buf, 32, buf, buf);, std::invalid_argument);
+    SEPPIA_TEST_THROWS(reorder_nvfp4_row(nullptr, 64, buf, buf);, std::invalid_argument);
     float bad_scales[2] = {1.0f, 2.0f};
     float dst_factors[3]{};
-    expect_invalid([&] { resolve_nvfp4_factors(bad_scales, 3, dst_factors); }, __LINE__);
+    SEPPIA_TEST_THROWS(resolve_nvfp4_factors(bad_scales, 3, dst_factors);, std::invalid_argument);
 }
 
 }  // namespace
 
 int main() {
+    return seppia::test::run("model_nvfp4_reorder", [] {
     test_nvfp4_row_bit_exact();
     test_nvfp4_gate_up_interleave_and_down();
     test_dequant_q4_0();
@@ -398,6 +370,5 @@ int main() {
     test_dequant_iq4_nl_and_xs();
     test_dequant_mxfp4();
     test_error_paths();
-    std::puts("model_nvfp4_reorder: PASS");
-    return EXIT_SUCCESS;
+        });
 }
