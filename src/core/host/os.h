@@ -49,7 +49,6 @@ std::size_t ram_available_bytes() noexcept;
 
 bool is_tty(int fd) noexcept;
 bool is_tty_stdout() noexcept;
-int terminal_cols(int fd = 1) noexcept;
 
 std::string env_var(const char* name);
 void set_env(const char* name, const char* value);

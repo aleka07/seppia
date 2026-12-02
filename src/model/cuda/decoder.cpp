@@ -12,20 +12,6 @@
 #include <cstring>
 #include <vector>
 
-namespace seppia::kernels::dense {
-void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
-                    float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
-                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
-}  // namespace seppia::kernels::dense
-
-namespace seppia::kernels::moe {
-void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-               const weights::Expert& expert, const float* conv_w, float* conv_state,
-               float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
-               const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
-               Stream stream);
-}  // namespace seppia::kernels::moe
-
 namespace seppia::model {
 namespace {
 

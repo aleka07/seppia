@@ -81,10 +81,6 @@ __device__ __forceinline__ void unpack_i8_sm_x16(const uint4& v, float (&out)[16
     }
 }
 
-__device__ __forceinline__ int32_t dp4a_s8(uint32_t a, uint32_t b, int32_t acc) {
-    return __dp4a(static_cast<int>(a), static_cast<int>(b), acc);
-}
-
 __device__ __forceinline__ uint32_t lop3_and_or(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t d;
     asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(d) : "r"(a), "r"(b), "r"(c));

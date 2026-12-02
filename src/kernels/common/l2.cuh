@@ -174,14 +174,6 @@ __device__ __forceinline__ void st16(void* ptr, uint4 v, uint64_t pol) {
 #endif
 }
 
-__device__ __forceinline__ void discard_line(const void* line) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && SEPPIA_L2_HINTS
-    asm volatile("discard.global.L2 [%0], 128;" :: "l"(line) : "memory");
-#else
-    (void)line;
-#endif
-}
-
 template <Evict E>
 __device__ __forceinline__ void prefetch(const void* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

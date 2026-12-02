@@ -218,6 +218,60 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
     }
 }
 
+template <class Fn>
+__device__ __forceinline__ void for_each_part_read(const float* __restrict__ row, int vocab,
+                                                   int parts, int b, Fn&& fn) {
+    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            fn(f.x);
+            fn(f.y);
+            fn(f.z);
+            fn(f.w);
+        }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) fn(row[tv]);
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) fn(row[v]);
+    }
+}
+
+template <class Fn>
+__device__ __forceinline__ void for_each_part_write(const float* __restrict__ row,
+                                                    float* __restrict__ pr, int vocab, int parts,
+                                                    int b, Fn&& fn) {
+    if (((reinterpret_cast<std::uintptr_t>(row) | reinterpret_cast<std::uintptr_t>(pr)) & 15u) ==
+        0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        auto* pr4 = reinterpret_cast<float4*>(pr);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            pr4[q] = make_float4(fn(f.x), fn(f.y), fn(f.z), fn(f.w));
+        }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) pr[tv] = fn(row[tv]);
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) pr[v] = fn(row[v]);
+    }
+}
+
 __global__ void __launch_bounds__(k_fast)
 softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
                      float softcap, float inv_softcap, float inv_t, bool use_div_temp,
@@ -227,36 +281,13 @@ softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     const int r = blockIdx.y;
     const int b = blockIdx.x;
     const float* row = in + static_cast<int64_t>(r) * stride;
-
     auto xform = [&](float x) -> float {
         return use_div_temp ? __fdiv_rn(x, temperature)
                             : transform_logit(x, softcap, inv_softcap, inv_t);
     };
-
     float m = -CUDART_INF_F;
     float s = 0.0f;
-    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            online_merge(xform(f.x), m, s);
-            online_merge(xform(f.y), m, s);
-            online_merge(xform(f.z), m, s);
-            online_merge(xform(f.w), m, s);
-        }
-        if (b == parts - 1) {
-            const int tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) online_merge(xform(row[tv]), m, s);
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) online_merge(xform(row[v]), m, s);
-    }
+    for_each_part_read(row, vocab, parts, b, [&](float x) { online_merge(xform(x), m, s); });
 
     float bm = -CUDART_INF_F;
     float bs = 0.0f;
@@ -293,33 +324,9 @@ softmax_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     float* pr = probs + static_cast<int64_t>(r) * vocab;
     const float zmax = part->zmax[r];
     const float sum = part->sum[r];
-    if (((reinterpret_cast<std::uintptr_t>(row) | reinterpret_cast<std::uintptr_t>(pr)) & 15u) ==
-        0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        auto* pr4 = reinterpret_cast<float4*>(pr);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            pr4[q] = make_float4(
-                expf(transform_logit(f.x, softcap, inv_softcap, inv_t) - zmax) / sum,
-                expf(transform_logit(f.y, softcap, inv_softcap, inv_t) - zmax) / sum,
-                expf(transform_logit(f.z, softcap, inv_softcap, inv_t) - zmax) / sum,
-                expf(transform_logit(f.w, softcap, inv_softcap, inv_t) - zmax) / sum);
-        }
-        if (b == parts - 1) {
-            const int tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) pr[tv] = expf(transform_logit(row[tv], softcap, inv_softcap, inv_t) - zmax) / sum;
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-            pr[v] = expf(transform_logit(row[v], softcap, inv_softcap, inv_t) - zmax) / sum;
-        }
-    }
+    for_each_part_write(row, pr, vocab, parts, b, [&](float x) {
+        return expf(transform_logit(x, softcap, inv_softcap, inv_t) - zmax) / sum;
+    });
 }
 
 __global__ void __launch_bounds__(256)
@@ -369,33 +376,9 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
     const uint32_t mask = pass_mask(shift);
     uint32_t run_bin = 256u;
     uint32_t run = 0u;
-    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            kth_accum(f.x, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
-            kth_accum(f.y, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
-            kth_accum(f.z, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
-            kth_accum(f.w, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
-        }
-        if (b == parts - 1) {
-            const int tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) {
-                kth_accum(row[tv], softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin,
-                          run);
-            }
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-            kth_accum(row[v], softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
-        }
-    }
+    for_each_part_read(row, vocab, parts, b, [&](float x) {
+        kth_accum(x, softcap, inv_softcap, inv_t, mask, prefix, shift, h, run_bin, run);
+    });
     if (run != 0u) atomicAdd(&h[run_bin], run);
     __syncthreads();
     if (h[threadIdx.x] != 0u) atomicAdd(&st->hist[r][threadIdx.x], h[threadIdx.x]);
@@ -446,30 +429,9 @@ trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
 
     float m = -CUDART_INF_F;
     float s = 0.0f;
-    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            trunc_stats_elem(f.x, softcap, inv_softcap, inv_t, kth, m, s);
-            trunc_stats_elem(f.y, softcap, inv_softcap, inv_t, kth, m, s);
-            trunc_stats_elem(f.z, softcap, inv_softcap, inv_t, kth, m, s);
-            trunc_stats_elem(f.w, softcap, inv_softcap, inv_t, kth, m, s);
-        }
-        if (b == parts - 1) {
-            const int tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) trunc_stats_elem(row[tv], softcap, inv_softcap, inv_t, kth, m, s);
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-            trunc_stats_elem(row[v], softcap, inv_softcap, inv_t, kth, m, s);
-        }
-    }
+    for_each_part_read(row, vocab, parts, b, [&](float x) {
+        trunc_stats_elem(x, softcap, inv_softcap, inv_t, kth, m, s);
+    });
 
     float bm = -CUDART_INF_F;
     float bs = 0.0f;
@@ -532,38 +494,10 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int pa
     uint32_t run_bin = 256u;
     unsigned long long run = 0ULL;
 
-    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            mass_accum(f.x, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
-                       run_bin, run);
-            mass_accum(f.y, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
-                       run_bin, run);
-            mass_accum(f.z, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
-                       run_bin, run);
-            mass_accum(f.w, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
-                       run_bin, run);
-        }
-        if (b == parts - 1) {
-            const int tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) {
-                mass_accum(row[tv], softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax,
-                           inv_sum, h, run_bin, run);
-            }
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-            mass_accum(row[v], softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum,
-                       h, run_bin, run);
-        }
-    }
+    for_each_part_read(row, vocab, parts, b, [&](float x) {
+        mass_accum(x, softcap, inv_softcap, inv_t, kth, mask, prefix, shift, zmax, inv_sum, h,
+                   run_bin, run);
+    });
     if (run != 0ULL) atomicAdd(&h[run_bin], run);
     __syncthreads();
     if (h[threadIdx.x] != 0ULL) atomicAdd(&st->mass[r][threadIdx.x], h[threadIdx.x]);
@@ -609,38 +543,10 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int p
     const float zmax = st->zmax[r];
     const float sum = st->sum[r];
     float k = 0.0f;
-    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            const float z0 = transform_logit(f.x, softcap, inv_softcap, inv_t);
-            const float z1 = transform_logit(f.y, softcap, inv_softcap, inv_t);
-            const float z2 = transform_logit(f.z, softcap, inv_softcap, inv_t);
-            const float z3 = transform_logit(f.w, softcap, inv_softcap, inv_t);
-            if (fkey(z0) >= thr) k += expf(z0 - zmax) / sum;
-            if (fkey(z1) >= thr) k += expf(z1 - zmax) / sum;
-            if (fkey(z2) >= thr) k += expf(z2 - zmax) / sum;
-            if (fkey(z3) >= thr) k += expf(z3 - zmax) / sum;
-        }
-        if (b == parts - 1) {
-            const int tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) {
-                const float z = transform_logit(row[tv], softcap, inv_softcap, inv_t);
-                if (fkey(z) >= thr) k += expf(z - zmax) / sum;
-            }
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-            const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-            if (fkey(z) >= thr) k += expf(z - zmax) / sum;
-        }
-    }
+    for_each_part_read(row, vocab, parts, b, [&](float x) {
+        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+        if (fkey(z) >= thr) k += expf(z - zmax) / sum;
+    });
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) k += __shfl_xor_sync(0xFFFFFFFFu, k, o);
     if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = k;
@@ -675,27 +581,7 @@ trunc_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
         const float z = transform_logit(x, softcap, inv_softcap, inv_t);
         return fkey(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.0f;
     };
-    if (((reinterpret_cast<std::uintptr_t>(row) | reinterpret_cast<std::uintptr_t>(pr)) & 15u) ==
-        0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        auto* pr4 = reinterpret_cast<float4*>(pr);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            pr4[q] = make_float4(eval(f.x), eval(f.y), eval(f.z), eval(f.w));
-        }
-        if (b == parts - 1) {
-            const int tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) pr[tv] = eval(row[tv]);
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) pr[v] = eval(row[v]);
-    }
+    for_each_part_write(row, pr, vocab, parts, b, eval);
 }
 
 bool top_k_active(const SamplingParams& p, int vocab) noexcept {

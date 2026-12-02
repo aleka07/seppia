@@ -15,6 +15,14 @@ namespace seppia::model {
 namespace {
 
 constexpr std::size_t k_ckpt_align = 256;
+constexpr std::size_t k_ring_bytes =
+    static_cast<std::size_t>(arch::k_sliding_visits) * k_window * k_kv_dim * sizeof(uint16_t);
+constexpr std::size_t k_pos_bytes =
+    static_cast<std::size_t>(arch::k_sliding_visits) * k_window * sizeof(int64_t);
+constexpr std::size_t k_conv_kv_bytes =
+    static_cast<std::size_t>(arch::k_visits) * (k_conv_k - 1) * k_kv_dim * sizeof(float);
+constexpr std::size_t k_conv_h_bytes =
+    static_cast<std::size_t>(arch::k_visits) * (k_conv_k - 1) * k_hidden * sizeof(float);
 
 struct CheckpointPart {
     void* ptr = nullptr;
@@ -22,14 +30,6 @@ struct CheckpointPart {
 };
 
 std::array<CheckpointPart, 7> checkpoint_parts(const State& st) noexcept {
-    constexpr std::size_t k_ring_bytes =
-        static_cast<std::size_t>(arch::k_sliding_visits) * k_window * k_kv_dim * sizeof(uint16_t);
-    constexpr std::size_t k_pos_bytes =
-        static_cast<std::size_t>(arch::k_sliding_visits) * k_window * sizeof(int64_t);
-    constexpr std::size_t k_conv_kv_bytes =
-        static_cast<std::size_t>(arch::k_visits) * (k_conv_k - 1) * k_kv_dim * sizeof(float);
-    constexpr std::size_t k_conv_h_bytes =
-        static_cast<std::size_t>(arch::k_visits) * (k_conv_k - 1) * k_hidden * sizeof(float);
     return {{
         {st.k_ring, k_ring_bytes},
         {st.v_ring, k_ring_bytes},
@@ -245,14 +245,6 @@ std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stre
     st->kv_format = kv_format;
     st->length = 0;
 
-    constexpr std::size_t k_ring_bytes =
-        static_cast<std::size_t>(arch::k_sliding_visits) * k_window * k_kv_dim * sizeof(uint16_t);
-    constexpr std::size_t k_pos_bytes =
-        static_cast<std::size_t>(arch::k_sliding_visits) * k_window * sizeof(int64_t);
-    constexpr std::size_t k_conv_kv_bytes =
-        static_cast<std::size_t>(arch::k_visits) * (k_conv_k - 1) * k_kv_dim * sizeof(float);
-    constexpr std::size_t k_conv_h_bytes =
-        static_cast<std::size_t>(arch::k_visits) * (k_conv_k - 1) * k_hidden * sizeof(float);
 
     const std::size_t fixed_total =
         math::align_up(k_ring_bytes, 256) * 2 + math::align_up(k_pos_bytes, 256) +

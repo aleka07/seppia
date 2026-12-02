@@ -24,7 +24,6 @@
 
 namespace seppia {
 
-// Portable lock-free cancellation handle checked between prefill chunks and decode steps.
 struct CancelToken {
     const std::atomic<bool>* flag = nullptr;
 
@@ -123,7 +122,7 @@ struct LiveStats {
 
 struct Options {
     std::filesystem::path model_path;
-    std::optional<std::filesystem::path> vision_path;  // optional mmproj-*.gguf sidecar
+    std::optional<std::filesystem::path> vision_path;
     int device_index = 0;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
@@ -135,13 +134,6 @@ struct Options {
     edit::Settings edit{};
 };
 
-// Public runtime boundary implemented by LiveEngine (CUDA) and FakeEngine (CPU tests).
-// - live_stats() is safe to call concurrently with generate() (e.g. from GET /v1/stats).
-// - generate() is single-caller / non-reentrant (serialized by Scheduler).
-// - on_tokens may be empty; returning false terminates early with FinishReason::cancelled.
-// - CancelToken::flag (if non-null) must outlive generate().
-// - generate() finishes all reads of caller-owned host spans (Prompt, Sampling::forced) before
-//   returning (including on cancellation or exception).
 class Engine {
   public:
     virtual ~Engine() = default;

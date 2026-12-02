@@ -25,10 +25,6 @@ inline void sync_setup(Stream stream) {
     check(cudaStreamSynchronize(stream), "cudaStreamSynchronize", __FILE__, __LINE__);
 }
 
-inline void sync_diagnostic(Stream stream) {
-    check(cudaStreamSynchronize(stream), "cudaStreamSynchronize", __FILE__, __LINE__);
-}
-
 inline void drain_teardown(Stream stream) noexcept {
     if (stream != nullptr) (void)cudaStreamSynchronize(stream);
 }

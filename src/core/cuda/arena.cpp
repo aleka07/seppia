@@ -39,24 +39,6 @@ void Arena::resize(std::size_t bytes) {
 
 void Arena::resize(const layout::Placement& placement) { resize(placement.total_bytes); }
 
-bool Arena::try_resize(std::size_t bytes) {
-    if (bytes == capacity_bytes_) return true;
-    release();
-    if (bytes == 0) return true;
-    void* ptr = nullptr;
-    const cudaError_t err = cudaMalloc(&ptr, bytes);
-    if (err != cudaSuccess) {
-        if (err == cudaErrorMemoryAllocation) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        CUDA_CHECK(err);
-    }
-    base_ = static_cast<std::byte*>(ptr);
-    capacity_bytes_ = bytes;
-    return true;
-}
-
 void Arena::release() noexcept {
     if (base_ != nullptr) {
         (void)cudaFree(base_);

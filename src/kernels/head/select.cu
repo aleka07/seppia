@@ -66,35 +66,39 @@ argmax_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t st
     if (threadIdx.x == 0) out[blockIdx.x] = best == INT_MAX ? 0 : best;
 }
 
-__global__ void __launch_bounds__(k_fast)
-argmax_fast_kernel(const float* __restrict__ logits, int vocab, int64_t stride, int parts,
-                   SelectPartials* __restrict__ part, uint32_t* __restrict__ done,
-                   int32_t* __restrict__ out) {
-    __shared__ FastReduce red;
-    const int r = blockIdx.y;
-    const int b = blockIdx.x;
-    const float* row = logits + static_cast<int64_t>(r) * stride;
-    const auto* row4 = reinterpret_cast<const float4*>(row);
-    const int v4 = vocab >> 2;
-    const int chunk4 = (v4 + parts - 1) / parts;
-    const int q0 = b * chunk4;
-    const int q1 = min(v4, (b + 1) * chunk4);
-
-    float bv = -CUDART_INF_F;
-    int bi = INT_MAX;
-    for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-        check_vec4(row4[q], q << 2, bv, bi);
-    }
-    if (b == parts - 1) {
-        const int tail_v = (v4 << 2) + threadIdx.x;
-        if (tail_v < vocab) {
-            const float x = row[tail_v];
-            if (better(x, tail_v, bv, bi)) {
-                bv = x;
-                bi = tail_v;
-            }
+template <class Fn>
+__device__ __forceinline__ void for_each_part_idx(const float* __restrict__ row, int vocab,
+                                                  int parts, int b, Fn&& fn) {
+    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
+        const auto* row4 = reinterpret_cast<const float4*>(row);
+        const int v4 = vocab >> 2;
+        const int chunk4 = (v4 + parts - 1) / parts;
+        const int q0 = b * chunk4;
+        const int q1 = min(v4, (b + 1) * chunk4);
+        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
+            const float4 f = row4[q];
+            const int base = q << 2;
+            fn(f.x, base + 0);
+            fn(f.y, base + 1);
+            fn(f.z, base + 2);
+            fn(f.w, base + 3);
         }
+        if (b == parts - 1) {
+            const int tv = (v4 << 2) + threadIdx.x;
+            if (tv < vocab) fn(row[tv], tv);
+        }
+    } else {
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v1 = min(vocab, (b + 1) * chunk);
+        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) fn(row[v], v);
     }
+}
+
+__device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, float bv, int bi,
+                                                     FastReduce& red,
+                                                     SelectPartials* __restrict__ part,
+                                                     uint32_t* __restrict__ done,
+                                                     int32_t* __restrict__ out) {
     fast_argmax(bv, bi, red);
     if (threadIdx.x == 0) {
         part->v[r][b] = bv;
@@ -112,6 +116,22 @@ argmax_fast_kernel(const float* __restrict__ logits, int vocab, int64_t stride, 
         out[r] = bi == INT_MAX ? 0 : bi;
         done[r] = 0u;
     }
+}
+
+__global__ void __launch_bounds__(k_fast)
+argmax_fast_kernel(const float* __restrict__ logits, int vocab, int64_t stride, int parts,
+                   SelectPartials* __restrict__ part, uint32_t* __restrict__ done,
+                   int32_t* __restrict__ out) {
+    __shared__ FastReduce red;
+    const int r = blockIdx.y;
+    const int b = blockIdx.x;
+    const float* row = logits + static_cast<int64_t>(r) * stride;
+    float bv = -CUDART_INF_F;
+    int bi = INT_MAX;
+    for_each_part_idx(row, vocab, parts, b, [&](float x, int idx) {
+        if (better(x, idx, bv, bi)) { bv = x; bi = idx; }
+    });
+    finalize_part_argmax(r, b, parts, bv, bi, red, part, done, out);
 }
 
 enum class SelectScore { gumbel_logit, gumbel_prob };
@@ -154,57 +174,11 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     float bv = -CUDART_INF_F;
     int bi = INT_MAX;
 
-    if ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0) {
-        const auto* row4 = reinterpret_cast<const float4*>(row);
-        const int v4 = vocab >> 2;
-        const int chunk4 = (v4 + parts - 1) / parts;
-        const int q0 = b * chunk4;
-        const int q1 = min(v4, (b + 1) * chunk4);
-        for (int q = q0 + threadIdx.x; q < q1; q += k_fast) {
-            const float4 f = row4[q];
-            const int base = q << 2;
-            eval_gumbel_elem<k_score>(f.x, base + 0, r, softcap, inv_softcap, inv_t, seed, counter,
-                                      has_thr, thr_r, bv, bi);
-            eval_gumbel_elem<k_score>(f.y, base + 1, r, softcap, inv_softcap, inv_t, seed, counter,
-                                      has_thr, thr_r, bv, bi);
-            eval_gumbel_elem<k_score>(f.z, base + 2, r, softcap, inv_softcap, inv_t, seed, counter,
-                                      has_thr, thr_r, bv, bi);
-            eval_gumbel_elem<k_score>(f.w, base + 3, r, softcap, inv_softcap, inv_t, seed, counter,
-                                      has_thr, thr_r, bv, bi);
-        }
-        if (b == parts - 1) {
-            const int tail_v = (v4 << 2) + threadIdx.x;
-            if (tail_v < vocab) {
-                eval_gumbel_elem<k_score>(row[tail_v], tail_v, r, softcap, inv_softcap, inv_t, seed,
-                                          counter, has_thr, thr_r, bv, bi);
-            }
-        }
-    } else {
-        const int chunk = (vocab + parts - 1) / parts;
-        const int v1 = min(vocab, (b + 1) * chunk);
-        for (int v = b * chunk + threadIdx.x; v < v1; v += k_fast) {
-            eval_gumbel_elem<k_score>(row[v], v, r, softcap, inv_softcap, inv_t, seed, counter,
-                                      has_thr, thr_r, bv, bi);
-        }
-    }
-
-    fast_argmax(bv, bi, red);
-    if (threadIdx.x == 0) {
-        part->v[r][b] = bv;
-        part->i[r][b] = bi;
-    }
-    if (!finish_nparts(&done[r], parts, red)) return;
-    bv = -CUDART_INF_F;
-    bi = INT_MAX;
-    if (threadIdx.x < parts) {
-        bv = const_cast<volatile float&>(part->v[r][threadIdx.x]);
-        bi = const_cast<volatile int32_t&>(part->i[r][threadIdx.x]);
-    }
-    fast_argmax(bv, bi, red);
-    if (threadIdx.x == 0) {
-        out[r] = bi == INT_MAX ? 0 : bi;
-        done[r] = 0u;
-    }
+    for_each_part_idx(row, vocab, parts, b, [&](float x, int idx) {
+        eval_gumbel_elem<k_score>(x, idx, r, softcap, inv_softcap, inv_t, seed, counter,
+                                  has_thr, thr_r, bv, bi);
+    });
+    finalize_part_argmax(r, b, parts, bv, bi, red, part, done, out);
 }
 
 __global__ void __launch_bounds__(k_block)

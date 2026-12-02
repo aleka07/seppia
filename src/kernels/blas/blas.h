@@ -62,8 +62,4 @@ bool int8_gemm(const void* x_i8, int ldx, const void* w_i8, int ldw, int32_t* y_
                int m, int n, int k, void* workspace, std::size_t workspace_bytes, Stream stream,
                gpu::PrefillGemmPath path = gpu::PrefillGemmPath::heuristic, int sms = 0);
 
-void f32_gemm(bool trans_x, bool trans_w, int m, int n, int k, float alpha, const float* x,
-              int ldx, const float* w, int ldw, float beta, float* y, int ldy, bool use_tf32,
-              void* workspace, std::size_t workspace_bytes, Stream stream);
-
 }  // namespace seppia::kernels::blas

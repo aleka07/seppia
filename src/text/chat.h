@@ -94,7 +94,6 @@ struct Completion {
 
 std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas);
 nlohmann::ordered_json normalize_effort(const nlohmann::ordered_json& effort);
-nlohmann::ordered_json normalize_messages(const nlohmann::ordered_json& messages);
 
 namespace detail {
 struct FormatData;
@@ -182,7 +181,6 @@ class ChatFormat {
 
   RenderedPrompt render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
                         const ChatOptions& options) const;
-  void clear_render_cache() const;
   StreamParser parser(std::span<const int32_t> prefill_ids, StreamOptions options) const;
   StreamParser parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop = {},
                       std::function<std::string()> id_factory = {}) const;

@@ -185,28 +185,6 @@ std::optional<weights::Storage> storage_from_ggml_type(uint32_t ggml_type) noexc
     }
 }
 
-std::optional<uint32_t> ggml_type_from_storage(weights::Storage storage) noexcept {
-    switch (storage) {
-        case weights::Storage::f32:        return 0u;
-        case weights::Storage::f16:        return 1u;
-        case weights::Storage::q4_0:       return 2u;
-        case weights::Storage::q5_0:       return 6u;
-        case weights::Storage::q8_0:       return 8u;
-        case weights::Storage::q4_k:       return 12u;
-        case weights::Storage::q5_k:       return 13u;
-        case weights::Storage::q6_k:       return 14u;
-        case weights::Storage::iq4_nl:     return 20u;
-        case weights::Storage::iq4_xs:     return 23u;
-        case weights::Storage::i8:         return 24u;
-        case weights::Storage::i32:        return 26u;
-        case weights::Storage::i64:        return 27u;
-        case weights::Storage::bf16:       return 30u;
-        case weights::Storage::mxfp4:      return 39u;
-        case weights::Storage::nvfp4_ggml: return 40u;
-        default: return std::nullopt;
-    }
-}
-
 std::size_t TensorInfo::numel() const {
     std::size_t n = 1;
     for (int64_t d : ne) {
@@ -385,11 +363,6 @@ const std::vector<std::string>* File::kv_string_array(std::string_view key) cons
 const std::vector<int32_t>* File::kv_i32_array(std::string_view key) const noexcept {
     const Array* a = kv_array(key);
     return a ? std::get_if<std::vector<int32_t>>(&a->data) : nullptr;
-}
-
-const std::vector<float>* File::kv_f32_array(std::string_view key) const noexcept {
-    const Array* a = kv_array(key);
-    return a ? std::get_if<std::vector<float>>(&a->data) : nullptr;
 }
 
 std::vector<std::string> File::names() const {

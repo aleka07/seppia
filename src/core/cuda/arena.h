@@ -20,7 +20,6 @@ class Arena {
 
     void resize(std::size_t bytes);
     void resize(const layout::Placement& placement);
-    bool try_resize(std::size_t bytes);
     void release() noexcept;
 
     std::byte* at(std::size_t offset_bytes) const noexcept { return base_ + offset_bytes; }

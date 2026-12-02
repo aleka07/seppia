@@ -141,17 +141,7 @@ void launch_router_sync(const Router& args, bool use_pdl, Stream stream) {
                      32 * k_experts / Cl, 0, cluster_dim, coop, use_pdl, stream, x, w, args.bias,
                      args.idx, args.wts, ws_logits, 0u);
     };
-    switch (args.m) {
-        case 1: go(std::integral_constant<int, 1>{}); break;
-        case 2: go(std::integral_constant<int, 2>{}); break;
-        case 3: go(std::integral_constant<int, 3>{}); break;
-        case 4: go(std::integral_constant<int, 4>{}); break;
-        case 5: go(std::integral_constant<int, 5>{}); break;
-        case 6: go(std::integral_constant<int, 6>{}); break;
-        case 7: go(std::integral_constant<int, 7>{}); break;
-        case 8: go(std::integral_constant<int, 8>{}); break;
-        default: SEPPIA_CHECK(false, "dense::router: m must be in 1..8");
-    }
+    dispatch_m(args.m, "dense::router: m must be in 1..8", go);
 }
 
 int pick_cluster_size_16_or_8() {

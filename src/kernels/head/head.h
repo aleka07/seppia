@@ -130,9 +130,6 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
             const SamplingParams& params, SamplerRng& rng, int32_t* out, const Workspace& ws,
             Stream stream);
 
-void sample_from_probs(const float* probs, int rows, int vocab, int64_t probs_stride_elems,
-                       SamplerRng& rng, int32_t* out, const Workspace& ws, Stream stream);
-
 void uniform(int n, SamplerRng& rng, float* out, Stream stream);
 
 void verify_accept(const float* target_logits, int m, int vocab, int64_t target_stride_elems,

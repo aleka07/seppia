@@ -23,10 +23,7 @@ class Graph {
     void launch(Stream stream) const;
     void reset() noexcept;
 
-    bool has_graph() const noexcept { return graph_ != nullptr; }
     bool is_ready() const noexcept { return exec_ != nullptr; }
-    cudaGraph_t raw_graph() const noexcept { return graph_; }
-    cudaGraphExec_t raw_exec() const noexcept { return exec_; }
 
 #if CUDART_VERSION >= 12080
     using ConditionalHandle = cudaGraphConditionalHandle;

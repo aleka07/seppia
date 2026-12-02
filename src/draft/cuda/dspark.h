@@ -64,7 +64,6 @@ class Dspark final : public Drafter {
     std::span<const int32_t> context_tokens() const noexcept override;
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
-    const float* qstats_dev() const noexcept { return qstats_; }
     static constexpr int k_tree_min_pos = 16384;
     const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept { return tree_prop_; }
     bool tree_enabled_at(int pos) const noexcept { return tree_opt_in_ || pos >= k_tree_min_pos; }

@@ -65,10 +65,6 @@ constexpr bool is_full_layer_idx(int layer) noexcept {
     return layer == 5 || layer == 11 || layer == 17 || layer == 23;
 }
 
-constexpr bool is_loop_layer_idx(int layer) noexcept {
-    return layer >= arch::k_loop_start && layer < arch::k_loop_end;
-}
-
 inline constexpr std::array<Visit, arch::k_visits> k_visits = [] {
     std::array<Visit, arch::k_visits> plan{};
     int v = 0;
@@ -378,22 +374,5 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
                           Workspace& ws, const gpu::Facts& facts, const gpu::Profile& profile,
                           VisionEncoder* vision, const PrefillRequest& req,
                           draft::Drafter* drafter, Stream stream);
-
-struct TreePlan {
-    int m = 0;
-    uint8_t mask[kernels::attn::k_max_decode_m]{};
-    int8_t pos_delta[kernels::attn::k_max_decode_m]{};
-    int8_t parent[kernels::attn::k_max_decode_m]{};
-    int32_t tokens[kernels::attn::k_max_decode_m]{};
-};
-
-TreePlan make_linear_tree(std::span<const int32_t> tokens) noexcept;
-
-TreePlan make_fork_tree(int32_t anchor, std::span<const int32_t> primary, int fork_depth,
-                        int32_t alt_token, std::span<const int32_t> alt_tail = {}) noexcept;
-
-int trace_tree_greedy_path(const TreePlan& plan, std::span<const int32_t> target_argmax,
-                           uint8_t (&out_path)[kernels::attn::k_max_decode_m],
-                           int32_t (&out_tokens)[kernels::attn::k_max_decode_m]) noexcept;
 
 }  // namespace seppia::model

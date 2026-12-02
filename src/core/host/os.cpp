@@ -230,13 +230,6 @@ bool is_tty(int fd) noexcept { return fd >= 0 && ::isatty(fd) != 0; }
 
 bool is_tty_stdout() noexcept { return is_tty(STDOUT_FILENO); }
 
-int terminal_cols(int fd) noexcept {
-    if (fd < 0) return 0;
-    struct winsize ws {};
-    if (::ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return static_cast<int>(ws.ws_col);
-    return 0;
-}
-
 std::string env_var(const char* name) {
     if (!name || !*name) return {};
     const char* val = std::getenv(name);

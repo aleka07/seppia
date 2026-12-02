@@ -54,7 +54,6 @@ class PinnedHost {
 
     std::byte* data() const noexcept { return data_; }
     std::size_t bytes() const noexcept { return bytes_; }
-    bool is_hugepage() const noexcept { return is_hugepage_; }
     explicit operator bool() const noexcept { return data_ != nullptr; }
     void reset() noexcept;
 

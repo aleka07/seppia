@@ -8,12 +8,10 @@ import hashlib
 import json
 import re
 import shlex
-import socket
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,7 +86,7 @@ PROMPT_SUITE: list[PromptCase] = [
         kind="code",
         code_entry="fib",
         code_tests="assert fib(0) == 0\nassert fib(1) == 1\nassert fib(2) == 1\nassert fib(10) == 55\n",
-        max_tokens=256,
+        max_tokens=384,
         in_quick=True,
         in_logits=True,
     ),
@@ -102,7 +100,7 @@ PROMPT_SUITE: list[PromptCase] = [
         kind="code",
         code_entry="is_palindrome",
         code_tests='assert is_palindrome("racecar") is True\nassert is_palindrome("hello") is False\nassert is_palindrome("") is True\n',
-        max_tokens=256,
+        max_tokens=384,
         in_quick=False,
         in_logits=False,
     ),
@@ -206,16 +204,6 @@ def detect_binary(explicit: str | None) -> Path:
     raise FileNotFoundError("no seppia binary found; pass --binary PATH")
 
 
-def binary_capabilities(binary: Path) -> dict[str, bool]:
-    res = subprocess.run([str(binary), "validate", "--help"], capture_output=True, text=True, check=False)
-    help_text = res.stdout + "\n" + res.stderr
-    return {
-        "record_logits": "--record-logits" in help_text and "--compare-logits" in help_text,
-        "gen_tokens": "--gen-tokens" in help_text,
-        "verify_path": "--verify-path" in help_text,
-    }
-
-
 def run_cmd(cmd: list[str], timeout_s: int = 900) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
 
@@ -283,106 +271,6 @@ def token_agreement_ratio(ref_ids: list[int], cand_ids: list[int]) -> tuple[floa
     return matches / total, matches, total
 
 
-def text_agreement_ratio(ref_text: str, cand_text: str) -> float:
-    ref_toks = re.findall(r"\S+", ref_text)
-    cand_toks = re.findall(r"\S+", cand_text)
-    if not ref_toks and not cand_toks:
-        return 1.0
-    total = max(len(ref_toks), len(cand_toks))
-    shared = min(len(ref_toks), len(cand_toks))
-    return sum(1 for i in range(shared) if ref_toks[i] == cand_toks[i]) / total
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def run_via_serve(
-    binary: Path,
-    model: Path,
-    engine_args: list[str],
-    prompt_items: list[dict[str, Any]],
-    effort: str,
-    timeout_s: int = 300,
-) -> tuple[list[dict[str, Any]], PerfSummary]:
-    port = free_port()
-    cmd = [
-        str(binary),
-        "serve",
-        str(model),
-        *engine_args,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--no-banner",
-        "--log-level",
-        "ERROR",
-        "--temperature",
-        "0",
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    health_url = f"http://127.0.0.1:{port}/health"
-    chat_url = f"http://127.0.0.1:{port}/v1/chat/completions"
-    results: list[dict[str, Any]] = []
-    try:
-        deadline = time.monotonic() + 180.0
-        ready = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            try:
-                with urllib.request.urlopen(health_url, timeout=2.0) as resp:
-                    if resp.status == 200:
-                        ready = True
-                        break
-            except Exception:
-                time.sleep(0.25)
-        if not ready:
-            proc.terminate()
-            _, err = proc.communicate(timeout=15)
-            raise RuntimeError(f"seppia serve failed to start (rc={proc.returncode}): {err[-600:]}")
-
-        for item in prompt_items:
-            body = json.dumps({
-                "model": "seppia",
-                "messages": item["messages"],
-                "temperature": 0.0,
-                "seed": 0,
-                "max_tokens": int(item["max_tokens"]),
-                "reasoning_effort": item.get("effort", effort),
-            }).encode("utf-8")
-            req = urllib.request.Request(chat_url, data=body, headers={"Content-Type": "application/json"})
-            t0 = time.monotonic()
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            elapsed_s = time.monotonic() - t0
-            msg = data["choices"][0]["message"]
-            usage = data.get("usage", {})
-            content = msg.get("content") or ""
-            reasoning = msg.get("reasoning_content") or ""
-            results.append({
-                "name": item["name"],
-                "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-                "generated_tokens": int(usage.get("completion_tokens", 0)),
-                "token_ids": [],
-                "content": content,
-                "reasoning": reasoning,
-                "raw_text": f"{reasoning}\n{content}".strip(),
-                "elapsed_s": elapsed_s,
-            })
-    finally:
-        proc.terminate()
-        try:
-            _, stderr_text = proc.communicate(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            _, stderr_text = proc.communicate(timeout=15)
-    return results, parse_perf_stderr(stderr_text)
-
-
 def run_gen_batch(
     binary: Path,
     model: Path,
@@ -391,12 +279,7 @@ def run_gen_batch(
     effort: str,
     work_dir: Path,
     tag: str,
-    use_validate_gen: bool,
-) -> tuple[list[dict[str, Any]], PerfSummary, dict[str, Any], Path | None]:
-    if not use_validate_gen:
-        items, perf = run_via_serve(binary, model, engine_args, prompt_items, effort)
-        return items, perf, {"mode": "serve_http"}, None
-
+) -> tuple[list[dict[str, Any]], PerfSummary, dict[str, Any], Path]:
     prompts_file = work_dir / f"{tag}_prompts.json"
     out_file = work_dir / f"{tag}_gen.json"
     prompts_file.write_text(json.dumps(prompt_items, indent=2), encoding="utf-8")
@@ -478,8 +361,7 @@ def evaluate_candidate(
     extra_args: list[str],
     effort: str,
     work_dir: Path,
-    caps: dict[str, bool],
-    bf16_logits_path: Path | None,
+    bf16_logits_path: Path,
     bf16_gen_items: list[dict[str, Any]],
     cases: list[PromptCase],
     thresholds: dict[str, float],
@@ -499,33 +381,31 @@ def evaluate_candidate(
         "--no-vision",
         *extra_args,
     ]
-    logit_report: dict[str, Any] | None = None
-    if caps["record_logits"] and bf16_logits_path is not None:
-        out_json = work_dir / f"logits_{label}.json"
-        cmd = [
-            str(binary),
-            "validate",
-            str(model),
-            *base_args,
-            "--compare-logits",
-            str(bf16_logits_path),
-            "--max-kl",
-            str(thresholds["max_stage_kl"]),
-            "--max-mean-kl",
-            str(thresholds["max_mean_kl"]),
-            "--min-top1",
-            str(thresholds["min_top1"]),
-            "--json",
-            str(out_json),
-        ]
-        res = run_cmd(cmd)
-        if not out_json.is_file():
-            raise RuntimeError(f"validate --compare-logits failed ({label}, rc={res.returncode}):\n{res.stderr[-800:]}")
-        logit_report = json.loads(out_json.read_text(encoding="utf-8"))
+    out_json = work_dir / f"logits_{label}.json"
+    cmd = [
+        str(binary),
+        "validate",
+        str(model),
+        *base_args,
+        "--compare-logits",
+        str(bf16_logits_path),
+        "--max-kl",
+        str(thresholds["max_stage_kl"]),
+        "--max-mean-kl",
+        str(thresholds["max_mean_kl"]),
+        "--min-top1",
+        str(thresholds["min_top1"]),
+        "--json",
+        str(out_json),
+    ]
+    res = run_cmd(cmd)
+    if not out_json.is_file():
+        raise RuntimeError(f"validate --compare-logits failed ({label}, rc={res.returncode}):\n{res.stderr[-800:]}")
+    logit_report = json.loads(out_json.read_text(encoding="utf-8"))
 
     prompt_items = [{"name": c.name, "messages": c.messages, "max_tokens": c.max_tokens} for c in cases]
     cand_items, cand_perf, meta, _ = run_gen_batch(
-        binary, model, base_args, prompt_items, effort, work_dir, f"cand_{label}", caps["gen_tokens"]
+        binary, model, base_args, prompt_items, effort, work_dir, f"cand_{label}"
     )
 
     bf16_by_name = {it["name"]: it for it in bf16_gen_items}
@@ -541,10 +421,7 @@ def evaluate_candidate(
         x_ok, x_why = grade_answer(c, x["content"], x["raw_text"])
         bf16_correct += int(b_ok)
         cand_correct += int(x_ok)
-        if b["token_ids"] and x["token_ids"]:
-            agree, _, _ = token_agreement_ratio(b["token_ids"], x["token_ids"])
-        else:
-            agree = text_agreement_ratio(b["raw_text"], x["raw_text"])
+        agree, _, _ = token_agreement_ratio(b["token_ids"], x["token_ids"])
         agree_sum += agree
         answer_rows.append({
             "name": c.name,
@@ -643,7 +520,7 @@ def format_markdown(report: dict[str, Any]) -> str:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Seppia quality gate against pure unquantized BF16.")
     p.add_argument("--binary", help="Path to seppia executable (auto-detected if omitted).")
-    p.add_argument("--model", "--model-dir", dest="model", required=True, help="Path to model checkpoint directory or GGUF.")
+    p.add_argument("--model", required=True, help="Path to model checkpoint directory or GGUF.")
     p.add_argument("--profile", default="auto", choices=["auto", "3090", "4090", "5090", "none"])
     p.add_argument("--dense", default="int8", help="Primary candidate dense weight format (default: int8).")
     p.add_argument("--kv", default="k8v4", help="Candidate KV cache format (default: k8v4).")
@@ -684,7 +561,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"quality_gate: model path not found: {model}", file=sys.stderr)
         return 2
 
-    caps = binary_capabilities(binary)
     cases = [c for c in PROMPT_SUITE if (not args.quick or c.in_quick)]
     if args.max_tokens > 0:
         cases = [PromptCase(**{**c.__dict__, "max_tokens": args.max_tokens}) for c in cases]
@@ -737,33 +613,30 @@ def main(argv: list[str] | None = None) -> int:
         if cache_dir:
             cache_dir.mkdir(parents=True, exist_ok=True)
 
-        bf16_logits_path: Path | None = None
-        if caps["record_logits"]:
-            target_logits = (cache_dir / f"bf16_logits_{ref_sig}.bin") if cache_dir else (work_dir / "bf16_logits.bin")
-            if not target_logits.is_file():
-                logit_prompts_file = work_dir / "logit_prompts.json"
-                logit_prompts_file.write_text(
-                    json.dumps([{"name": c.name, "messages": c.messages} for c in logit_cases], indent=2),
-                    encoding="utf-8",
-                )
-                rec_cmd = [
-                    str(binary),
-                    "validate",
-                    str(model),
-                    *bf16_args,
-                    "--prompts",
-                    str(logit_prompts_file),
-                    "--decode-steps",
-                    str(decode_steps),
-                    "--effort",
-                    args.effort,
-                    "--record-logits",
-                    str(target_logits),
-                ]
-                res = run_cmd(rec_cmd)
-                if res.returncode != 0:
-                    raise RuntimeError(f"BF16 --record-logits failed (rc={res.returncode}):\n{res.stderr[-800:]}")
-            bf16_logits_path = target_logits
+        bf16_logits_path = (cache_dir / f"bf16_logits_{ref_sig}.bin") if cache_dir else (work_dir / "bf16_logits.bin")
+        if not bf16_logits_path.is_file():
+            logit_prompts_file = work_dir / "logit_prompts.json"
+            logit_prompts_file.write_text(
+                json.dumps([{"name": c.name, "messages": c.messages} for c in logit_cases], indent=2),
+                encoding="utf-8",
+            )
+            rec_cmd = [
+                str(binary),
+                "validate",
+                str(model),
+                *bf16_args,
+                "--prompts",
+                str(logit_prompts_file),
+                "--decode-steps",
+                str(decode_steps),
+                "--effort",
+                args.effort,
+                "--record-logits",
+                str(bf16_logits_path),
+            ]
+            res = run_cmd(rec_cmd)
+            if res.returncode != 0:
+                raise RuntimeError(f"BF16 --record-logits failed (rc={res.returncode}):\n{res.stderr[-800:]}")
 
         bf16_gen_cache = (cache_dir / f"bf16_gen_{ref_sig}.json") if cache_dir else None
         prompt_items = [{"name": c.name, "messages": c.messages, "max_tokens": c.max_tokens} for c in cases]
@@ -774,7 +647,7 @@ def main(argv: list[str] | None = None) -> int:
             gpu_name = cached.get("gpu_name", "")
         else:
             bf16_gen_items, _, bf16_meta, _ = run_gen_batch(
-                binary, model, bf16_args, prompt_items, args.effort, work_dir, "bf16", caps["gen_tokens"]
+                binary, model, bf16_args, prompt_items, args.effort, work_dir, "bf16"
             )
             gpu_name = bf16_meta.get("gpu_name", "")
             if bf16_gen_cache:
@@ -800,7 +673,6 @@ def main(argv: list[str] | None = None) -> int:
                 cand_extra,
                 args.effort,
                 work_dir,
-                caps,
                 bf16_logits_path,
                 bf16_gen_items,
                 cases,
@@ -830,41 +702,39 @@ def main(argv: list[str] | None = None) -> int:
             *spec_extra,
         ]
         spec_items, spec_perf, _, spec_gen_file = run_gen_batch(
-            binary, model, spec_args, prompt_items, args.effort, work_dir, "spec", caps["gen_tokens"]
+            binary, model, spec_args, prompt_items, args.effort, work_dir, "spec"
         )
         all_perf_warnings.extend(spec_perf.warnings)
 
-        path_verify_report: dict[str, Any] | None = None
-        if caps["verify_path"] and spec_gen_file is not None:
-            vp_json = work_dir / "spec_path_verify.json"
-            vp_cmd = [
-                str(binary),
-                "validate",
-                str(model),
-                "--profile",
-                args.profile,
-                "--dense",
-                args.dense,
-                "--kv",
-                args.kv,
-                "--drafter",
-                "none",
-                "--ctx",
-                str(args.ctx),
-                "--embed-host",
-                "--no-vision",
-                *cand_extra,
-                "--verify-path",
-                str(spec_gen_file),
-                "--tie-margin",
-                str(args.tie_margin),
-                "--json",
-                str(vp_json),
-            ]
-            vp_res = run_cmd(vp_cmd)
-            if not vp_json.is_file():
-                raise RuntimeError(f"validate --verify-path failed (rc={vp_res.returncode}):\n{vp_res.stderr[-800:]}")
-            path_verify_report = json.loads(vp_json.read_text(encoding="utf-8"))
+        vp_json = work_dir / "spec_path_verify.json"
+        vp_cmd = [
+            str(binary),
+            "validate",
+            str(model),
+            "--profile",
+            args.profile,
+            "--dense",
+            args.dense,
+            "--kv",
+            args.kv,
+            "--drafter",
+            "none",
+            "--ctx",
+            str(args.ctx),
+            "--embed-host",
+            "--no-vision",
+            *cand_extra,
+            "--verify-path",
+            str(spec_gen_file),
+            "--tie-margin",
+            str(args.tie_margin),
+            "--json",
+            str(vp_json),
+        ]
+        vp_res = run_cmd(vp_cmd)
+        if not vp_json.is_file():
+            raise RuntimeError(f"validate --verify-path failed (rc={vp_res.returncode}):\n{vp_res.stderr[-800:]}")
+        path_verify_report = json.loads(vp_json.read_text(encoding="utf-8"))
 
         none_by_name = {it["name"]: it for it in primary_none_items}
         spec_by_name = {it["name"]: it for it in spec_items}
@@ -878,14 +748,9 @@ def main(argv: list[str] | None = None) -> int:
         for c in cases:
             a = none_by_name[c.name]
             b = spec_by_name[c.name]
-            if a["token_ids"] and b["token_ids"]:
-                _, matches, tot = token_agreement_ratio(a["token_ids"], b["token_ids"])
-                diffs = tot - matches
-                exact = a["token_ids"] == b["token_ids"]
-            else:
-                tot = max(a["generated_tokens"], b["generated_tokens"], 1)
-                exact = a["raw_text"] == b["raw_text"]
-                diffs = 0 if exact else tot
+            _, matches, tot = token_agreement_ratio(a["token_ids"], b["token_ids"])
+            diffs = tot - matches
+            exact = a["token_ids"] == b["token_ids"]
             ans_ok, ans_note = grade_answer(c, b["content"], b["raw_text"])
             content_same = a["content"].strip() == b["content"].strip()
             spec_answers_ok += int(ans_ok)
@@ -914,7 +779,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         spec_report = {
             "drafter": args.spec_drafter,
-            "mode": "token_ids" if caps["gen_tokens"] else "text_fallback",
+            "mode": "token_ids",
             "total_tokens": total_spec_tokens,
             "token_diffs": total_spec_diffs,
             "exact_rate": spec_match_rate,
@@ -971,7 +836,7 @@ def main(argv: list[str] | None = None) -> int:
                 *spec_extra,
             ]
             long_out, long_perf, _, _ = run_gen_batch(
-                binary, model, long_args, needle_items, args.effort, work_dir, "long", caps["gen_tokens"]
+                binary, model, long_args, needle_items, args.effort, work_dir, "long"
             )
             all_perf_warnings.extend(long_perf.warnings)
             windows_out: list[dict[str, Any]] = []
@@ -1030,15 +895,6 @@ def main(argv: list[str] | None = None) -> int:
                     "measured": f"RMSE {lr['mean_rmse']:.4f} / cos {lr['mean_cosine']:.6f}",
                     "threshold": f"cos >= {args.min_cosine:.4f}",
                     "pass": lr["mean_cosine"] >= args.min_cosine,
-                })
-            else:
-                checks.append({
-                    "group": f"1. Quant Fidelity ({tag} vs BF16)",
-                    "metric": "Full-Vocab Logit KL",
-                    "meaning": "Requires seppia validate --record-logits binary hook (not present in this binary)",
-                    "measured": "N/A (legacy binary)",
-                    "threshold": "hook required",
-                    "pass": True,
                 })
 
             checks.append({
@@ -1125,7 +981,6 @@ def main(argv: list[str] | None = None) -> int:
             "model": str(model),
             "gpu_name": gpu_name,
             "profile": args.profile,
-            "capabilities": caps,
             "thresholds": thresholds,
             "checks": checks,
             "candidates": candidates,

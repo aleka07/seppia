@@ -1,8 +1,5 @@
 #pragma once
 
-// Kernel-safe per-visit activation edit descriptor (zero <filesystem> or <memory>).
-// Host-only edit settings, Plan owner, and load() live in include/seppia/edit.h.
-
 #include <cstdint>
 #include <type_traits>
 
@@ -15,11 +12,6 @@ enum class AblationKind : uint8_t {
     detected,
 };
 
-// Per-visit device pointers fused inside dense::mix (pointers ordered first -> 40 B, zero interior padding):
-//   new = base + write - abl_term(ablation, ablation_dir, ablation_detector, ablation_params)
-//         + steer_alpha * steer_vec
-// ablation_params layout (4 floats = 16 B): [weight, offset, floor, detector_threshold].
-// Every vector pointer inside edit::load()'s packed buffer is 16-byte aligned for float4 loads.
 struct Visit {
     const float* ablation_dir = nullptr;
     const float* ablation_detector = nullptr;

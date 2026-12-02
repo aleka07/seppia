@@ -378,50 +378,31 @@ build_index_kernel(const uint8_t* __restrict__ w_data, const float* __restrict__
         float rhs0_f = 0.0f, rhs1_f = 0.0f, rhs2_f = 0.0f;
         uint2* p2_row = plane2 + static_cast<std::size_t>(r) * (k_k_tiles * 4);
 
+        auto quant_u = [&](float v) {
+            int q = static_cast<int>(fabsf(v) * inv_step);
+            if (q > 3) q = 3;
+            return (v < 0.0f) ? (3 - q) : (4 + q);
+        };
+        auto emit_p012 = [&](int kw, uint32_t& m0, uint32_t& m1, uint32_t& m2) {
+            const float v = rw[kw * 32 + lane];
+            const int u = quant_u(v);
+            const bool b0 = (u & 4) != 0, b1 = (u & 2) != 0, b2 = (u & 1) != 0;
+            const float s0 = b0 ? 1.0f : -1.0f, s1 = b1 ? 1.0f : -1.0f, s2 = b2 ? 1.0f : -1.0f;
+            g01_f = fmaf(s0, s1, g01_f);
+            g02_f = fmaf(s0, s2, g02_f);
+            g12_f = fmaf(s1, s2, g12_f);
+            rhs0_f = fmaf(v, s0, rhs0_f);
+            rhs1_f = fmaf(v, s1, rhs1_f);
+            rhs2_f = fmaf(v, s2, rhs2_f);
+            m0 = __ballot_sync(0xFFFFFFFFu, b0);
+            m1 = __ballot_sync(0xFFFFFFFFu, b1);
+            m2 = __ballot_sync(0xFFFFFFFFu, b2);
+        };
         for (int kt = 0; kt < k_k_tiles; ++kt) {
             for (int t = 0; t < 4; ++t) {
-                const int k_lo = kt * 8 + t;
-                const float v_lo = rw[k_lo * 32 + lane];
-                int q_lo = static_cast<int>(fabsf(v_lo) * inv_step);
-                if (q_lo > 3) q_lo = 3;
-                const int u_lo = (v_lo < 0.0f) ? (3 - q_lo) : (4 + q_lo);
-                const bool b0_lo = (u_lo & 4) != 0;
-                const bool b1_lo = (u_lo & 2) != 0;
-                const bool b2_lo = (u_lo & 1) != 0;
-                const float s0_lo = b0_lo ? 1.0f : -1.0f;
-                const float s1_lo = b1_lo ? 1.0f : -1.0f;
-                const float s2_lo = b2_lo ? 1.0f : -1.0f;
-                g01_f = fmaf(s0_lo, s1_lo, g01_f);
-                g02_f = fmaf(s0_lo, s2_lo, g02_f);
-                g12_f = fmaf(s1_lo, s2_lo, g12_f);
-                rhs0_f = fmaf(v_lo, s0_lo, rhs0_f);
-                rhs1_f = fmaf(v_lo, s1_lo, rhs1_f);
-                rhs2_f = fmaf(v_lo, s2_lo, rhs2_f);
-                const uint32_t m0_lo = __ballot_sync(0xFFFFFFFFu, b0_lo);
-                const uint32_t m1_lo = __ballot_sync(0xFFFFFFFFu, b1_lo);
-                const uint32_t m2_lo = __ballot_sync(0xFFFFFFFFu, b2_lo);
-
-                const int k_hi = kt * 8 + 4 + t;
-                const float v_hi = rw[k_hi * 32 + lane];
-                int q_hi = static_cast<int>(fabsf(v_hi) * inv_step);
-                if (q_hi > 3) q_hi = 3;
-                const int u_hi = (v_hi < 0.0f) ? (3 - q_hi) : (4 + q_hi);
-                const bool b0_hi = (u_hi & 4) != 0;
-                const bool b1_hi = (u_hi & 2) != 0;
-                const bool b2_hi = (u_hi & 1) != 0;
-                const float s0_hi = b0_hi ? 1.0f : -1.0f;
-                const float s1_hi = b1_hi ? 1.0f : -1.0f;
-                const float s2_hi = b2_hi ? 1.0f : -1.0f;
-                g01_f = fmaf(s0_hi, s1_hi, g01_f);
-                g02_f = fmaf(s0_hi, s2_hi, g02_f);
-                g12_f = fmaf(s1_hi, s2_hi, g12_f);
-                rhs0_f = fmaf(v_hi, s0_hi, rhs0_f);
-                rhs1_f = fmaf(v_hi, s1_hi, rhs1_f);
-                rhs2_f = fmaf(v_hi, s2_hi, rhs2_f);
-                const uint32_t m0_hi = __ballot_sync(0xFFFFFFFFu, b0_hi);
-                const uint32_t m1_hi = __ballot_sync(0xFFFFFFFFu, b1_hi);
-                const uint32_t m2_hi = __ballot_sync(0xFFFFFFFFu, b2_hi);
-
+                uint32_t m0_lo, m1_lo, m2_lo, m0_hi, m1_hi, m2_hi;
+                emit_p012(kt * 8 + t, m0_lo, m1_lo, m2_lo);
+                emit_p012(kt * 8 + 4 + t, m0_hi, m1_hi, m2_hi);
                 if (lane == 0) {
                     const int m_lane = g * 4 + t;
                     tile_p01[kt * 256 + 0 * 128 + m_lane * 4 + is_rb] = m0_lo;
@@ -451,40 +432,22 @@ build_index_kernel(const uint8_t* __restrict__ w_data, const float* __restrict__
         float r3_sq = 0.0f;
         float abs_r3 = 0.0f;
         uint2* p3_row = plane3 + static_cast<std::size_t>(r) * (k_k_tiles * 4);
+        auto emit_p3 = [&](int kw) {
+            const float v = rw[kw * 32 + lane];
+            const int u = quant_u(v);
+            const float res2 = v - (((u & 4) ? a2_0 : -a2_0) + ((u & 2) ? a2_1 : -a2_1));
+            r2_sq = fmaf(res2, res2, r2_sq);
+            const float res = v - (((u & 4) ? a0 : -a0) + ((u & 2) ? a1 : -a1) +
+                                   ((u & 1) ? a2 : -a2));
+            rw[kw * 32 + lane] = res;
+            r3_sq = fmaf(res, res, r3_sq);
+            abs_r3 += fabsf(res);
+            return __ballot_sync(0xFFFFFFFFu, res >= 0.0f);
+        };
         for (int kt = 0; kt < k_k_tiles; ++kt) {
             for (int t = 0; t < 4; ++t) {
-                const int k_lo = kt * 8 + t;
-                const float v_lo = rw[k_lo * 32 + lane];
-                int q_lo = static_cast<int>(fabsf(v_lo) * inv_step);
-                if (q_lo > 3) q_lo = 3;
-                const int u_lo = (v_lo < 0.0f) ? (3 - q_lo) : (4 + q_lo);
-                const float res2_lo = v_lo - (((u_lo & 4) ? a2_0 : -a2_0) +
-                                              ((u_lo & 2) ? a2_1 : -a2_1));
-                r2_sq = fmaf(res2_lo, res2_lo, r2_sq);
-                const float w3_lo = ((u_lo & 4) ? a0 : -a0) + ((u_lo & 2) ? a1 : -a1) +
-                                    ((u_lo & 1) ? a2 : -a2);
-                const float res_lo = v_lo - w3_lo;
-                rw[k_lo * 32 + lane] = res_lo;
-                r3_sq = fmaf(res_lo, res_lo, r3_sq);
-                abs_r3 += fabsf(res_lo);
-                const uint32_t m3_lo = __ballot_sync(0xFFFFFFFFu, res_lo >= 0.0f);
-
-                const int k_hi = kt * 8 + 4 + t;
-                const float v_hi = rw[k_hi * 32 + lane];
-                int q_hi = static_cast<int>(fabsf(v_hi) * inv_step);
-                if (q_hi > 3) q_hi = 3;
-                const int u_hi = (v_hi < 0.0f) ? (3 - q_hi) : (4 + q_hi);
-                const float res2_hi = v_hi - (((u_hi & 4) ? a2_0 : -a2_0) +
-                                              ((u_hi & 2) ? a2_1 : -a2_1));
-                r2_sq = fmaf(res2_hi, res2_hi, r2_sq);
-                const float w3_hi = ((u_hi & 4) ? a0 : -a0) + ((u_hi & 2) ? a1 : -a1) +
-                                    ((u_hi & 1) ? a2 : -a2);
-                const float res_hi = v_hi - w3_hi;
-                rw[k_hi * 32 + lane] = res_hi;
-                r3_sq = fmaf(res_hi, res_hi, r3_sq);
-                abs_r3 += fabsf(res_hi);
-                const uint32_t m3_hi = __ballot_sync(0xFFFFFFFFu, res_hi >= 0.0f);
-
+                const uint32_t m3_lo = emit_p3(kt * 8 + t);
+                const uint32_t m3_hi = emit_p3(kt * 8 + 4 + t);
                 if (lane == 0) p3_row[kt * 4 + t] = make_uint2(m3_lo, m3_hi);
             }
         }
@@ -638,6 +601,57 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, const float* __restr
     }
 }
 
+__device__ __forceinline__ void load_b_smem(const ScratchHeader* hdr, int m_count, uint4* dst) {
+    const auto* src = reinterpret_cast<const uint4*>(&hdr->b_planes[0][0][0]);
+    const int n = m_count * k_k_tiles * 32;
+    for (int i = threadIdx.x; i < n; i += 256) dst[i] = src[i];
+    __syncthreads();
+}
+
+__device__ __forceinline__ void warp_reduce_best(float& be, int32_t& br) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, be, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, br, off);
+        if (ov > be || (ov == be && oi >= 0 && (br < 0 || oi < br))) {
+            be = ov;
+            br = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ void store_cta_best(const float* we, const int32_t* wr,
+                                               ScratchHeader* hdr, int m) {
+    float be = -CUDART_INF_F;
+    int32_t br = -1;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const float v = we[w];
+        const int32_t r = wr[w];
+        if (v > be || (v == be && r >= 0 && (br < 0 || r < br))) {
+            be = v;
+            br = r;
+        }
+    }
+    hdr->cta_cand_est[m][blockIdx.x] = be;
+    hdr->cta_cand_row[m][blockIdx.x] = br;
+}
+
+__device__ __forceinline__ void emit_warp_survivors(bool keep, int32_t row, uint8_t mask, int lane,
+                                                    uint32_t* cnt_ptr, int32_t* out_rows,
+                                                    uint8_t* out_masks) {
+    const uint32_t active = __ballot_sync(0xFFFFFFFFu, keep);
+    if (active == 0u) return;
+    uint32_t warp_off = 0u;
+    if (lane == 0) warp_off = atomicAdd(cnt_ptr, static_cast<uint32_t>(__popc(active)));
+    warp_off = __shfl_sync(0xFFFFFFFFu, warp_off, 0);
+    if (keep) {
+        const uint32_t pos = warp_off + static_cast<uint32_t>(__popc(active & ((1u << lane) - 1u)));
+        out_rows[pos] = row;
+        out_masks[pos] = mask;
+    }
+}
+
 __global__ void __launch_bounds__(256)
 pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float4* __restrict__ meta012,
                            const float2* __restrict__ meta2b, int rows,
@@ -646,10 +660,7 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float4* __re
     __shared__ float warp_e[8];
     __shared__ int32_t warp_r[8];
 
-    const auto* b_src = reinterpret_cast<const uint4*>(&hdr->b_planes[0][0][0]);
-    auto* b_dst = reinterpret_cast<uint4*>(&b_smem[0][0]);
-    for (int i = threadIdx.x; i < k_k_tiles * 32; i += 256) b_dst[i] = b_src[i];
-    __syncthreads();
+    load_b_smem(hdr, 1, &b_smem[0][0]);
 
     const float dlt = hdr->h_delta[0];
     const int warp = threadIdx.x >> 5;
@@ -727,36 +738,14 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float4* __re
         }
     }
 
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
-        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_r, off);
-        if (ov > best_e || (ov == best_e && oi >= 0 && (best_r < 0 || oi < best_r))) {
-            best_e = ov;
-            best_r = oi;
-        }
-    }
+    warp_reduce_best(best_e, best_r);
     if (lane == 0) {
         warp_e[warp] = best_e;
         warp_r[warp] = best_r;
     }
     __syncthreads();
 
-    if (warp == 0 && lane == 0) {
-        float be = -CUDART_INF_F;
-        int32_t br = -1;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            const float v = warp_e[w];
-            const int32_t r = warp_r[w];
-            if (v > be || (v == be && r >= 0 && (br < 0 || r < br))) {
-                be = v;
-                br = r;
-            }
-        }
-        hdr->cta_cand_est[0][blockIdx.x] = be;
-        hdr->cta_cand_row[0][blockIdx.x] = br;
-    }
+    if (warp == 0 && lane == 0) store_cta_best(warp_e, warp_r, hdr, 0);
 }
 
 template <int k_m_cap>
@@ -893,15 +882,7 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
         if (m < m_count) {
             float be = best_e[m];
             int32_t br = best_r[m];
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_xor_sync(0xFFFFFFFFu, be, off);
-                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, br, off);
-                if (ov > be || (ov == be && oi >= 0 && (br < 0 || oi < br))) {
-                    be = ov;
-                    br = oi;
-                }
-            }
+            warp_reduce_best(be, br);
             if (lane == 0) {
                 warp_e[m][warp] = be;
                 warp_r[m][warp] = br;
@@ -910,22 +891,7 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
     }
     __syncthreads();
 
-    if (warp == 0 && lane < m_count) {
-        const int m = lane;
-        float be = -CUDART_INF_F;
-        int32_t br = -1;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            const float v = warp_e[m][w];
-            const int32_t r = warp_r[m][w];
-            if (v > be || (v == be && r >= 0 && (br < 0 || r < br))) {
-                be = v;
-                br = r;
-            }
-        }
-        hdr->cta_cand_est[m][blockIdx.x] = be;
-        hdr->cta_cand_row[m][blockIdx.x] = br;
-    }
+    if (warp == 0 && lane < m_count) store_cta_best(warp_e[lane], warp_r[lane], hdr, lane);
 }
 
 template <weights::DenseFormat Fmt>
@@ -1062,18 +1028,8 @@ filter_kernel(const uint32_t* __restrict__ rad_w, const float* __restrict__ est_
                 if (ep[m] + fmaf(rw.x, hhn[m], rw.y * heps[m]) >= thr[m]) mask |= (1u << m);
             }
         }
-        const uint32_t active = __ballot_sync(0xFFFFFFFFu, mask != 0u);
-        if (active == 0u) continue;
-        const int count = __popc(active);
-        uint32_t warp_off = 0u;
-        if (lane == 0) warp_off = atomicAdd(cnt_ptr, static_cast<uint32_t>(count));
-        warp_off = __shfl_sync(0xFFFFFFFFu, warp_off, 0);
-        if (mask != 0u) {
-            const uint32_t pos =
-                warp_off + static_cast<uint32_t>(__popc(active & ((1u << lane) - 1u)));
-            out_rows[pos] = r;
-            out_masks[pos] = static_cast<uint8_t>(mask);
-        }
+        emit_warp_survivors(mask != 0u, r, static_cast<uint8_t>(mask), lane, cnt_ptr, out_rows,
+                            out_masks);
     }
 }
 
@@ -1087,10 +1043,7 @@ refine_plane2_b1_m1_kernel(const uint2* __restrict__ plane2, const float4* __res
     if (n_in == 0u) return;
 
     __shared__ uint4 b_smem[k_k_tiles][32];
-    const auto* b_src = reinterpret_cast<const uint4*>(&hdr->b_planes[0][0][0]);
-    auto* b_dst = reinterpret_cast<uint4*>(&b_smem[0][0]);
-    for (int i = threadIdx.x; i < k_k_tiles * 32; i += 256) b_dst[i] = b_src[i];
-    __syncthreads();
+    load_b_smem(hdr, 1, &b_smem[0][0]);
 
     const float dlt = hdr->h_delta[0];
     const float hhn = hdr->h_hat_norm[0];
@@ -1151,17 +1104,7 @@ refine_plane2_b1_m1_kernel(const uint2* __restrict__ plane2, const float4* __res
             if (e3 + fmaf(rw.x, hhn, rw.y * heps) >= thr) keep = true;
         }
 
-        const uint32_t active = __ballot_sync(0xFFFFFFFFu, keep);
-        if (active == 0u) continue;
-        uint32_t warp_off = 0u;
-        if (lane == 0) warp_off = atomicAdd(&hdr->surv3_count, static_cast<uint32_t>(__popc(active)));
-        warp_off = __shfl_sync(0xFFFFFFFFu, warp_off, 0);
-        if (keep) {
-            const uint32_t pos =
-                warp_off + static_cast<uint32_t>(__popc(active & ((1u << lane) - 1u)));
-            out_rows[pos] = my_r;
-            out_masks[pos] = 1u;
-        }
+        emit_warp_survivors(keep, my_r, 1u, lane, &hdr->surv3_count, out_rows, out_masks);
     }
 }
 
@@ -1275,17 +1218,8 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
             }
         }
 
-        const uint32_t active = __ballot_sync(0xFFFFFFFFu, out_mask != 0u);
-        if (active == 0u) continue;
-        uint32_t warp_off = 0u;
-        if (lane == 0) warp_off = atomicAdd(&hdr->surv4_count, static_cast<uint32_t>(__popc(active)));
-        warp_off = __shfl_sync(0xFFFFFFFFu, warp_off, 0);
-        if (out_mask != 0u) {
-            const uint32_t pos =
-                warp_off + static_cast<uint32_t>(__popc(active & ((1u << lane) - 1u)));
-            out_rows[pos] = my_r;
-            out_masks[pos] = static_cast<uint8_t>(out_mask);
-        }
+        emit_warp_survivors(out_mask != 0u, my_r, static_cast<uint8_t>(out_mask), lane,
+                            &hdr->surv4_count, out_rows, out_masks);
     }
 }
 

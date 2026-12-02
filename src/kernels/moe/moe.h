@@ -142,6 +142,12 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream);
 
+void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+               const weights::Expert& expert, const float* conv_w, float* conv_state,
+               float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+               const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
+               Stream stream);
+
 void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols,
                      weights::ExpertFormat format, uint16_t* out_bf16, Stream stream);

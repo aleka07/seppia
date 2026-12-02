@@ -54,10 +54,6 @@ unsigned blocks_for(int64_t items) noexcept {
     return static_cast<unsigned>((items + k_threads - 1) / k_threads);
 }
 
-bool is_aligned(const void* ptr, std::size_t align_bytes) noexcept {
-    return (reinterpret_cast<std::uintptr_t>(ptr) & (align_bytes - 1u)) == 0u;
-}
-
 struct StepInputs {
     int64_t tokens[k_max_decode_rows];
     int64_t pos;
@@ -67,46 +63,6 @@ struct StepInputs {
 struct HistPtrs {
     const float* p[4];
 };
-
-__global__ void __launch_bounds__(k_threads)
-f32_to_bf16_rows_kernel(const float* __restrict__ src, int rows, int cols,
-                        uint16_t* __restrict__ dst, int64_t dst_stride) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= static_cast<int64_t>(rows) * cols) return;
-    const int64_t r = i / cols;
-    const int64_t c = i % cols;
-    dst[r * dst_stride + c] = f32_to_bf16_bits(src[i]);
-}
-
-__global__ void __launch_bounds__(k_threads)
-f32_to_bf16_rows_vec4_kernel(const float4* __restrict__ src, int cols4,
-                             uint2* __restrict__ dst, int64_t dst_stride4) {
-    const int c4 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
-    if (c4 >= cols4) return;
-    const int64_t r = static_cast<int64_t>(blockIdx.y);
-    const float4 v = __ldg(src + r * cols4 + c4);
-    dst[r * dst_stride4 + c4] = make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
-}
-
-__global__ void __launch_bounds__(k_threads)
-copy_taps_bf16_kernel(const uint16_t* __restrict__ src, int rows, int cols,
-                      int64_t src_stride, uint16_t* __restrict__ dst,
-                      int64_t dst_stride) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= static_cast<int64_t>(rows) * cols) return;
-    const int64_t r = i / cols;
-    const int64_t c = i % cols;
-    dst[r * dst_stride + c] = src[r * src_stride + c];
-}
-
-__global__ void __launch_bounds__(k_threads)
-copy_taps_bf16_vec8_kernel(const uint4* __restrict__ src, int cols8, int64_t src_stride8,
-                           uint4* __restrict__ dst, int64_t dst_stride8) {
-    const int c8 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
-    if (c8 >= cols8) return;
-    const int64_t r = static_cast<int64_t>(blockIdx.y);
-    dst[r * dst_stride8 + c8] = __ldg(src + r * src_stride8 + c8);
-}
 
 __global__ void set_step_inputs_kernel(StepInputs in, int64_t* __restrict__ token,
                                        int64_t* __restrict__ pos) {
@@ -120,11 +76,6 @@ __global__ void set_step_inputs_kernel(StepInputs in, int64_t* __restrict__ toke
         token[i] = v;
     }
     if (i == 0) *pos = in.pos;
-}
-
-__global__ void update_token_slot_kernel(const int32_t* __restrict__ token_src, int slot_index,
-                                         int64_t* __restrict__ token) {
-    token[slot_index] = static_cast<int64_t>(*token_src);
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -328,10 +279,6 @@ __global__ void width_select_kernel(const int32_t* __restrict__ m, Widths widths
     cudaGraphSetConditional(handle, width_index(widths, *m));
 }
 
-__global__ void set_conditional_kernel(const int32_t* __restrict__ value,
-                                       cudaGraphConditionalHandle handle) {
-    cudaGraphSetConditional(handle, static_cast<unsigned>(*value));
-}
 #endif
 
 __global__ void verify_publish_kernel(const int32_t* __restrict__ m,
@@ -357,49 +304,6 @@ const StatePtrs& checked_state(const StatePtrs& st) {
 
 }  // namespace
 
-void f32_to_bf16_rows(const float* src, int rows, int cols, uint16_t* dst_bf16,
-                      int64_t dst_stride_elems, Stream stream) {
-    SEPPIA_CHECK(rows >= 0 && cols >= 0 && dst_stride_elems >= cols,
-                 "control::f32_to_bf16_rows: invalid dimensions");
-    const int64_t n = static_cast<int64_t>(rows) * cols;
-    if (n == 0) return;
-    SEPPIA_CHECK(src != nullptr && dst_bf16 != nullptr, "control::f32_to_bf16_rows: null pointer");
-    if ((cols & 3) == 0 && (dst_stride_elems & 3) == 0 &&
-        is_aligned(src, 16) && is_aligned(dst_bf16, 8)) {
-        const int cols4 = cols >> 2;
-        const dim3 grid(blocks_for(cols4), static_cast<unsigned>(rows));
-        f32_to_bf16_rows_vec4_kernel<<<grid, k_threads, 0, stream>>>(
-            reinterpret_cast<const float4*>(src), cols4, reinterpret_cast<uint2*>(dst_bf16),
-            dst_stride_elems >> 2);
-    } else {
-        f32_to_bf16_rows_kernel<<<blocks_for(n), k_threads, 0, stream>>>(src, rows, cols, dst_bf16,
-                                                                         dst_stride_elems);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void copy_taps_bf16(const uint16_t* src_bf16, int rows, int cols, int64_t src_stride_elems,
-                    uint16_t* dst_bf16, int64_t dst_stride_elems, Stream stream) {
-    SEPPIA_CHECK(rows >= 0 && cols >= 0 && src_stride_elems >= cols && dst_stride_elems >= cols,
-                 "control::copy_taps_bf16: invalid dimensions");
-    const int64_t n = static_cast<int64_t>(rows) * cols;
-    if (n == 0) return;
-    SEPPIA_CHECK(src_bf16 != nullptr && dst_bf16 != nullptr,
-                 "control::copy_taps_bf16: null pointer");
-    if ((cols & 7) == 0 && (src_stride_elems & 7) == 0 && (dst_stride_elems & 7) == 0 &&
-        is_aligned(src_bf16, 16) && is_aligned(dst_bf16, 16)) {
-        const int cols8 = cols >> 3;
-        const dim3 grid(blocks_for(cols8), static_cast<unsigned>(rows));
-        copy_taps_bf16_vec8_kernel<<<grid, k_threads, 0, stream>>>(
-            reinterpret_cast<const uint4*>(src_bf16), cols8, src_stride_elems >> 3,
-            reinterpret_cast<uint4*>(dst_bf16), dst_stride_elems >> 3);
-    } else {
-        copy_taps_bf16_kernel<<<blocks_for(n), k_threads, 0, stream>>>(
-            src_bf16, rows, cols, src_stride_elems, dst_bf16, dst_stride_elems);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
 void set_step_inputs(const int32_t* tokens_host, int m, int position, int64_t* token_dev,
                      int64_t* pos_dev, Stream stream) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_rows, "control::set_step_inputs: m out of range");
@@ -410,16 +314,6 @@ void set_step_inputs(const int32_t* tokens_host, int m, int position, int64_t* t
     in.pos = static_cast<int64_t>(position);
     in.m = m;
     set_step_inputs_kernel<<<1, 32, 0, stream>>>(in, token_dev, pos_dev);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void update_token_slot(const int32_t* token_src_dev, int slot_index, int64_t* token_dev,
-                       Stream stream) {
-    SEPPIA_CHECK(slot_index >= 0 && slot_index < k_max_decode_rows,
-                 "control::update_token_slot: slot_index out of range");
-    SEPPIA_CHECK(token_src_dev != nullptr && token_dev != nullptr,
-                 "control::update_token_slot: null pointer");
-    update_token_slot_kernel<<<1, 1, 0, stream>>>(token_src_dev, slot_index, token_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -508,18 +402,6 @@ void width_select(const int32_t* m_dev, const Widths& widths, ConditionalHandle 
 #else
     (void)stream;
     throw std::runtime_error("control::width_select: CUDA 12.8+ required for conditional handle");
-#endif
-}
-
-void set_conditional(const int32_t* value_dev, ConditionalHandle handle, Stream stream) {
-    SEPPIA_CHECK(value_dev != nullptr && handle != 0, "control::set_conditional: null argument");
-#if CUDART_VERSION >= 12080
-    set_conditional_kernel<<<1, 1, 0, stream>>>(value_dev,
-                                                static_cast<cudaGraphConditionalHandle>(handle));
-    CUDA_CHECK(cudaGetLastError());
-#else
-    (void)stream;
-    throw std::runtime_error("control::set_conditional: CUDA 12.8+ required for conditional handle");
 #endif
 }
 

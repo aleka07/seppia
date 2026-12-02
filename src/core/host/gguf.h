@@ -88,8 +88,6 @@ struct Value {
 };
 
 std::optional<weights::Storage> storage_from_ggml_type(uint32_t ggml_type) noexcept;
-std::optional<uint32_t> ggml_type_from_storage(weights::Storage storage) noexcept;
-
 struct TensorInfo {
     std::string name;
     weights::Storage storage = weights::Storage::f32;
@@ -127,7 +125,6 @@ class File {
     const Array* kv_array(std::string_view key) const noexcept;
     const std::vector<std::string>* kv_string_array(std::string_view key) const noexcept;
     const std::vector<int32_t>* kv_i32_array(std::string_view key) const noexcept;
-    const std::vector<float>* kv_f32_array(std::string_view key) const noexcept;
 
     const std::vector<TensorInfo>& tensors() const noexcept { return tensors_; }
     std::vector<std::string> names() const;

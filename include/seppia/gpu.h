@@ -62,8 +62,6 @@ struct PathOverrides {
     std::optional<PdlMode> pdl;
 };
 
-// open_engine() updates w13_expert/w2_expert from actual checkpoint formats (e.g. mxfp8, GGUF K-quants)
-// before calling describe() or publishing LiveStats::precision_name.
 struct Precision {
     weights::DenseFormat dense = weights::DenseFormat::bf16;
     weights::ExpertFormat w13_expert = weights::ExpertFormat::nvfp4;
@@ -95,7 +93,6 @@ struct Profile {
     bool has_vision = true;
 };
 
-// Implemented in src/gpu/cuda/device.cpp (CUDA build only).
 Facts read(int device_index = 0);
 
 bool is_supported(kv::Format fmt, const Facts& facts) noexcept;
@@ -103,7 +100,6 @@ bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept;
 bool is_supported(weights::ExpertFormat fmt, const Facts& facts) noexcept;
 bool is_supported(const Paths& paths, const Facts& facts) noexcept;
 
-// Throws std::invalid_argument if an explicit override is unsupported on `facts`.
 Profile pick(const Facts& facts, Preset preset, const Overrides& overrides = {});
 std::string describe(const Precision& p);
 int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes,

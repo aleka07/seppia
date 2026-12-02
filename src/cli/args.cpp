@@ -318,7 +318,6 @@ std::string ArgParser::help() const {
 
 void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.positional("MODEL", "model checkpoint directory (Safetensors) or .gguf file", &f.model, false);
-    ap.option("--model-dir", "PATH", "model checkpoint path (alias for positional MODEL)", &f.model_dir);
     ap.option("--profile", "{auto,3090,4090,5090,none}",
               "GPU serving profile (default: auto)", &f.profile,
               enum_choices(gpu::k_preset_names));
@@ -360,7 +359,6 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     Options opt = options_from_env();
 
     if (!f.model.empty()) opt.model_path = f.model;
-    if (ap.given("--model-dir")) opt.model_path = f.model_dir;
 
     if (ap.given("--profile")) {
         const auto p = gpu::parse(f.profile);

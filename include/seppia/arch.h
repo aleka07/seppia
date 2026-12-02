@@ -2,8 +2,6 @@
 
 namespace seppia::arch {
 
-// Inkling-2-Mini (inkling2_loop) compile-time architecture geometry.
-// Physical layers [k_loop_start, k_loop_end) (half-open [6, 18)) execute k_loop_passes times.
 inline constexpr int k_layers = 24;
 inline constexpr int k_loop_start = 6;
 inline constexpr int k_loop_end = 18;

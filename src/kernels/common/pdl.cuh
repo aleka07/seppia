@@ -34,19 +34,6 @@ __device__ __forceinline__ void pdl_wait_fenced(uint32_t zero_opaque) {
     }
 }
 
-// Strips kernel-parameter __restrict__ provenance so loads are not lowered to read-only ld.global.nc.
-template <class T>
-__device__ __forceinline__ T* pdl_coherent(T* ptr) {
-    asm("" : "+l"(ptr));
-    return ptr;
-}
-
-__device__ __forceinline__ int pdl_load_settled(const int* ptr) {
-    int v;
-    asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(ptr));
-    return v;
-}
-
 // Volatile memory-clobber loads prevent ptxas from hoisting dependent activation/state reads above pdl_wait.
 __device__ __forceinline__ uint4 pdl_load_dep_u4(const void* ptr) {
     uint4 v;

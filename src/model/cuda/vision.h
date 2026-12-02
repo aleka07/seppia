@@ -62,7 +62,6 @@ class VisionEncoder {
 
     std::size_t workspace_bytes(int height_px, int width_px) const noexcept;
     std::size_t weight_bytes() const noexcept { return weights_.weight_bytes; }
-    void set_score_bytes(std::size_t bytes) noexcept { score_bytes_ = bytes; }
 
     std::function<void(int stage, const float* h_dev, int tokens)> observer;
 

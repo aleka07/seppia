@@ -146,16 +146,6 @@ std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt,
     };
 }
 
-std::optional<uint64_t> Slab::find_exact(std::span<const int32_t> tokens) const {
-    for (const Slot& s : slots_) {
-        const auto& toks = s.meta->entry.tokens;
-        if (toks.size() == tokens.size() && std::equal(toks.begin(), toks.end(), tokens.begin())) {
-            return s.id;
-        }
-    }
-    return std::nullopt;
-}
-
 std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {
     for (const Slot& s : slots_) {
         if (s.id == id) {

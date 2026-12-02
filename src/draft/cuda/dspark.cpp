@@ -494,6 +494,11 @@ void Dspark::init_scratch_and_shortlist(Stream stream) {
     auto alloc_i32 = [&](std::size_t n) {
         return static_cast<int32_t*>(heap_.alloc(n * sizeof(int32_t)));
     };
+    auto alloc_zero = [&](std::size_t bytes) {
+        void* ptr = heap_.alloc(bytes);
+        CUDA_CHECK(cudaMemsetAsync(ptr, 0, bytes, stream));
+        return ptr;
+    };
 
     note_done_ = cuda::Event::create(cudaEventDisableTiming);
     note_stage_pinned_ = cuda::try_pin(k_note_stage_bytes);
@@ -510,8 +515,7 @@ void Dspark::init_scratch_and_shortlist(Stream stream) {
     suffix_tab3_.resize(static_cast<std::size_t>(k_suffix_buckets));
     suffix_tab2_.resize(static_cast<std::size_t>(k_suffix_buckets));
 
-    params_ = static_cast<kd::Params*>(heap_.alloc(sizeof(kd::Params)));
-    CUDA_CHECK(cudaMemsetAsync(params_, 0, sizeof(kd::Params), stream));
+    params_ = static_cast<kd::Params*>(alloc_zero(sizeof(kd::Params)));
 
     res_ = alloc_bf16(std::size_t(k_block) * k_hidden);
     xn_ = alloc_bf16(std::size_t(k_block) * k_hidden);
@@ -525,13 +529,9 @@ void Dspark::init_scratch_and_shortlist(Stream stream) {
     qkv_out_ = alloc_f32(std::size_t(k_block) * kd::k_qkv_rows);
     if (!use_int4_) gu_out_ = alloc_f32(std::size_t(k_block) * 2 * inter_);
 
-    const std::size_t topk_bytes = kd::topk_workspace_bytes(k_gamma);
-    topk_ws_ = heap_.alloc(topk_bytes);
-    CUDA_CHECK(cudaMemsetAsync(topk_ws_, 0, topk_bytes, stream));
+    topk_ws_ = alloc_zero(kd::topk_workspace_bytes(k_gamma));
 
-    markov_bar_ =
-        static_cast<uint32_t*>(heap_.alloc(kd::k_markov_barrier_u32s * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemsetAsync(markov_bar_, 0, kd::k_markov_barrier_u32s * sizeof(uint32_t), stream));
+    markov_bar_ = static_cast<uint32_t*>(alloc_zero(kd::k_markov_barrier_u32s * sizeof(uint32_t)));
     tree_prop_ = static_cast<kd::TreeProposal*>(heap_.alloc(sizeof(kd::TreeProposal)));
     tree_ws_ = heap_.alloc(kd::k_tree_ws_bytes);
     kd::TreeProposal init_tp{};
@@ -560,19 +560,11 @@ void Dspark::init_scratch_and_shortlist(Stream stream) {
     tokens_ = alloc_i32(k_gamma);
 
     gpu_suffix_.hist = alloc_i32(kd::k_gpu_suffix_cap);
-    gpu_suffix_.tab4 = static_cast<kd::GpuSuffixSlot*>(
-        heap_.alloc(std::size_t(kd::k_gpu_suffix_buckets) * sizeof(kd::GpuSuffixSlot)));
-    gpu_suffix_.tab3 = static_cast<kd::GpuSuffixSlot*>(
-        heap_.alloc(std::size_t(kd::k_gpu_suffix_buckets) * sizeof(kd::GpuSuffixSlot)));
-    gpu_suffix_.meta = alloc_i32(4);
+    const std::size_t tab_bytes = std::size_t(kd::k_gpu_suffix_buckets) * sizeof(kd::GpuSuffixSlot);
+    gpu_suffix_.tab4 = static_cast<kd::GpuSuffixSlot*>(alloc_zero(tab_bytes));
+    gpu_suffix_.tab3 = static_cast<kd::GpuSuffixSlot*>(alloc_zero(tab_bytes));
+    gpu_suffix_.meta = static_cast<int32_t*>(alloc_zero(4 * sizeof(int32_t)));
     suffix_stage_dev_ = alloc_i32(k_note_stage_tokens);
-    CUDA_CHECK(cudaMemsetAsync(gpu_suffix_.tab4, 0,
-                               std::size_t(kd::k_gpu_suffix_buckets) * sizeof(kd::GpuSuffixSlot),
-                               stream));
-    CUDA_CHECK(cudaMemsetAsync(gpu_suffix_.tab3, 0,
-                               std::size_t(kd::k_gpu_suffix_buckets) * sizeof(kd::GpuSuffixSlot),
-                               stream));
-    CUDA_CHECK(cudaMemsetAsync(gpu_suffix_.meta, 0, 4 * sizeof(int32_t), stream));
 
     warm_taps_ = alloc_bf16(std::size_t(k_block) * 4 * k_hidden);
     commit_xin_ = alloc_bf16(std::size_t(kd::k_layers) * k_block * k_hidden);

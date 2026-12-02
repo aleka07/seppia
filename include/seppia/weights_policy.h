@@ -36,12 +36,9 @@ struct Policy {
 
 LayerOverrides parse_overrides(std::string_view spec);
 
-// Populates wproj/wo/head/embed and Safetensors default experts. Checkpoint loaders (GGUF and
-// Safetensors MXFP8) overwrite actual per-tensor formats before calling hash().
 Policy resolve(DenseFormat base_dense, bool is_embed_host,
                const LayerOverrides& overrides);
 std::string summarize(const Policy& policy);
-// Hashes output-affecting weight formats and quant_override_dir->native() (excludes is_embed_host placement).
 uint64_t hash(const Policy& policy) noexcept;
 
 }  // namespace seppia::weights

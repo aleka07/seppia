@@ -662,7 +662,7 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
     Layer layer{};
     layer.idx = l;
     layer.full = is_full_layer_idx(l);
-    layer.loop = is_loop_layer_idx(l);
+    layer.loop = is_loop_layer(l);
 
     std::vector<float> norm3(static_cast<std::size_t>(3) * k_hidden);
     if (layer.full) {

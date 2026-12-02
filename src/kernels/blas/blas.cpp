@@ -547,28 +547,4 @@ bool int8_gemm(const void* x_i8, int ldx, const void* w_i8, int ldw, int32_t* y_
                     stream);
 }
 
-void f32_gemm(bool trans_x, bool trans_w, int m, int n, int k, float alpha, const float* x,
-              int ldx, const float* w, int ldw, float beta, float* y, int ldy, bool use_tf32,
-              void* workspace, std::size_t workspace_bytes, Stream stream) {
-    gemm(Gemm{.w = w,
-              .x = x,
-              .y = y,
-              .m = m,
-              .n = n,
-              .k = k,
-              .ab_type = CUDA_R_32F,
-              .cd_type = CUDA_R_32F,
-              .compute = use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
-              .ldw = ldw,
-              .ldx = ldx,
-              .ldy = ldy,
-              .alpha = alpha,
-              .beta = beta,
-              .workspace = workspace,
-              .workspace_bytes = workspace_bytes,
-              .trans_w = trans_w,
-              .trans_x = trans_x},
-         stream);
-}
-
 }  // namespace seppia::kernels::blas

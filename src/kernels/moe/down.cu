@@ -335,7 +335,7 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
                                   w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
             return;
         }
-        CUDA_CHECK(pdl_launch(moe_down_fused_compact_kernel<k_fmt, false, k_evict, Tree>,
+        CUDA_CHECK(pdl_launch(moe_down_fused_compact_kernel<k_fmt, k_evict, Tree>,
                               dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream, enable_pdl,
                               act, idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist,
                               tree_mask));
@@ -433,43 +433,30 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         return;
     }
 #endif
-    switch (fmt) {
-        case weights::ExpertFormat::nvfp4:
-            if (use_tree) {
-                launch_down_fast<0, true>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
+    auto run_fast = [&](auto fmt_idx) {
+        constexpr int k_idx = decltype(fmt_idx)::value;
+        if (use_tree) {
+            launch_down_fast<k_idx, true>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
                                           out_f32, conv_hist_f32, tree_mask, ws, facts,
                                           evict_first, enable_pdl, stream);
-            } else {
-                launch_down_fast<0, false>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
+        } else {
+            launch_down_fast<k_idx, false>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
                                            out_f32, conv_hist_f32, nullptr, ws, facts,
                                            evict_first, enable_pdl, stream);
-            }
-            return;
-        case weights::ExpertFormat::mxfp8:
-            if (use_tree) {
-                launch_down_fast<1, true>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
-                                          out_f32, conv_hist_f32, tree_mask, ws, facts,
-                                          evict_first, enable_pdl, stream);
-            } else {
-                launch_down_fast<1, false>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
-                                           out_f32, conv_hist_f32, nullptr, ws, facts,
-                                           evict_first, enable_pdl, stream);
-            }
-            return;
-        case weights::ExpertFormat::bf16:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::bf16>{}); return;
-        case weights::ExpertFormat::fp8:    run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::fp8>{}); return;
-        case weights::ExpertFormat::int8:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::int8>{}); return;
-        case weights::ExpertFormat::q4_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q4_0>{}); return;
-        case weights::ExpertFormat::q5_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q5_0>{}); return;
-        case weights::ExpertFormat::q8_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q8_0>{}); return;
-        case weights::ExpertFormat::iq4_nl: run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_nl>{}); return;
-        case weights::ExpertFormat::mxfp4:  run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::mxfp4>{}); return;
-        case weights::ExpertFormat::q4_k:
-        case weights::ExpertFormat::q5_k:
-        case weights::ExpertFormat::q6_k:
-        case weights::ExpertFormat::iq4_xs:
+        }
+    };
+    dispatch_expert_format(fmt, [&](auto fmt_tag) {
+        constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
+        if constexpr (k_f == weights::ExpertFormat::nvfp4) {
+            run_fast(std::integral_constant<int, 0>{});
+        } else if constexpr (k_f == weights::ExpertFormat::mxfp8) {
+            run_fast(std::integral_constant<int, 1>{});
+        } else if constexpr (k_i % expert_block_qk(k_f) == 0) {
+            run_generic(fmt_tag);
+        } else {
             SEPPIA_UNREACHABLE();
-    }
+        }
+    });
 }
 
 }  // namespace

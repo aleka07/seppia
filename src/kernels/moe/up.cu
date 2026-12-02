@@ -295,22 +295,12 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
         launch_up_generic<decltype(fmt_tag)::value>(x_bf16, m, idx, expert, out_bf16, grid, split,
                                                     loop, enable_pdl, stream);
     };
-    switch (fmt) {
-        case weights::ExpertFormat::bf16:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::bf16>{}); break;
-        case weights::ExpertFormat::fp8:    run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::fp8>{}); break;
-        case weights::ExpertFormat::int8:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::int8>{}); break;
-        case weights::ExpertFormat::q4_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q4_0>{}); break;
-        case weights::ExpertFormat::q5_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q5_0>{}); break;
-        case weights::ExpertFormat::q8_0:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q8_0>{}); break;
-        case weights::ExpertFormat::q4_k:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q4_k>{}); break;
-        case weights::ExpertFormat::q5_k:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q5_k>{}); break;
-        case weights::ExpertFormat::q6_k:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q6_k>{}); break;
-        case weights::ExpertFormat::iq4_nl: run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_nl>{}); break;
-        case weights::ExpertFormat::iq4_xs: run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_xs>{}); break;
-        case weights::ExpertFormat::mxfp4:  run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::mxfp4>{}); break;
-        case weights::ExpertFormat::nvfp4:
-        case weights::ExpertFormat::mxfp8:  SEPPIA_UNREACHABLE();
-    }
+    dispatch_expert_format(fmt, [&](auto fmt_tag) {
+        constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
+        if constexpr (k_f != weights::ExpertFormat::nvfp4 && k_f != weights::ExpertFormat::mxfp8)
+            run_generic(fmt_tag);
+        else SEPPIA_UNREACHABLE();
+    });
 }
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,
@@ -356,22 +346,12 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         dequant_chunk32_kernel<decltype(fmt_tag)::value><<<grid, k_threads, 0, stream>>>(
             c, scales, factor, experts, rows, cols, out_bf16, total_chunks);
     };
-    switch (format) {
-        case weights::ExpertFormat::bf16:   run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::bf16>{}); break;
-        case weights::ExpertFormat::fp8:    run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::fp8>{}); break;
-        case weights::ExpertFormat::int8:   run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::int8>{}); break;
-        case weights::ExpertFormat::q4_0:   run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q4_0>{}); break;
-        case weights::ExpertFormat::q5_0:   run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q5_0>{}); break;
-        case weights::ExpertFormat::q8_0:   run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q8_0>{}); break;
-        case weights::ExpertFormat::q4_k:   run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q4_k>{}); break;
-        case weights::ExpertFormat::q5_k:   run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q5_k>{}); break;
-        case weights::ExpertFormat::q6_k:   run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q6_k>{}); break;
-        case weights::ExpertFormat::iq4_nl: run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_nl>{}); break;
-        case weights::ExpertFormat::iq4_xs: run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_xs>{}); break;
-        case weights::ExpertFormat::mxfp4:  run_dequant(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::mxfp4>{}); break;
-        case weights::ExpertFormat::nvfp4:
-        case weights::ExpertFormat::mxfp8:  SEPPIA_UNREACHABLE();
-    }
+    dispatch_expert_format(format, [&](auto fmt_tag) {
+        constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
+        if constexpr (k_f != weights::ExpertFormat::nvfp4 && k_f != weights::ExpertFormat::mxfp8)
+            run_dequant(fmt_tag);
+        else SEPPIA_UNREACHABLE();
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -260,6 +260,43 @@ void run_generate(const Options& opt, const std::vector<nlohmann::json>& cases, 
     }
 }
 
+struct PathGapResult {
+    std::size_t non_argmax = 0;
+    std::size_t over_margin = 0;
+    int first_diff = -1;
+    double max_gap = 0.0;
+};
+
+PathGapResult check_token_gaps(validate::LogitsSession& session, std::span<const int32_t> prompt,
+                               std::span<const int32_t> out, double tie_margin, Gaps& gaps) {
+    std::vector<float> logits = session.prefill_logits(prompt);
+    PathGapResult r{};
+    for (std::size_t k = 0; k < out.size(); ++k) {
+        if (k > 0) {
+            logits = session.decode_logits(out[k - 1], static_cast<int>(prompt.size() + k - 1));
+        }
+        const int32_t best = static_cast<int32_t>(
+            std::max_element(logits.begin(), logits.end()) - logits.begin());
+        if (best == out[k]) continue;
+        ++r.non_argmax;
+        if (r.first_diff < 0) r.first_diff = static_cast<int>(k);
+        const double gap = static_cast<double>(logits[static_cast<std::size_t>(best)]) -
+                           static_cast<double>(logits[static_cast<std::size_t>(out[k])]);
+        r.max_gap = std::max(r.max_gap, gap);
+        for (int e = 0; e < 5; ++e) {
+            if (gap > k_gap_edges[e]) ++gaps.over[e];
+        }
+        if (gap > tie_margin) {
+            ++r.over_margin;
+            ++gaps.over_margin;
+        }
+    }
+    gaps.tokens += out.size();
+    gaps.other += r.non_argmax;
+    gaps.max = std::max(gaps.max, r.max_gap);
+    return r;
+}
+
 void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_tokens, bool with_spec,
               double tie_margin, double max_gap_rate, Totals& tot, Gaps& gaps) {
     std::size_t longest = 0;
@@ -294,30 +331,10 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
         const std::string name = cases[i].at("name").get<std::string>();
         const std::vector<int32_t> ids = cases[i].at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<int32_t>& out = emitted[i];
-        std::vector<float> logits = session.prefill_logits(ids);
-
-        int other = 0;
-        int first = -1;
-        double worst = 0.0;
-        for (std::size_t k = 0; k < out.size(); ++k) {
-            if (k > 0) {
-                logits = session.decode_logits(out[k - 1], static_cast<int>(ids.size() + k - 1));
-            }
-            const int best = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-            if (best == out[k]) continue;
-            ++other;
-            if (first < 0) first = static_cast<int>(k);
-            const double gap = static_cast<double>(logits[static_cast<std::size_t>(best)]) -
-                               static_cast<double>(logits[static_cast<std::size_t>(out[k])]);
-            worst = std::max(worst, gap);
-            for (int e = 0; e < 5; ++e) {
-                if (gap > k_gap_edges[e]) ++gaps.over[e];
-            }
-            if (gap > tie_margin) ++gaps.over_margin;
-        }
-        gaps.tokens += out.size();
-        gaps.other += static_cast<std::size_t>(other);
-        gaps.max = std::max(gaps.max, worst);
+        const PathGapResult r = check_token_gaps(session, ids, out, tie_margin, gaps);
+        const int other = static_cast<int>(r.non_argmax);
+        const int first = r.first_diff;
+        const double worst = r.max_gap;
 
         StageMetrics s;
         const bool margin_ok = max_gap_rate >= 0.0 || worst <= (with_spec ? tie_margin : 0.0);
@@ -558,34 +575,11 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
         const std::vector<int32_t> ids = item.at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<int32_t> out = item.at("token_ids").get<std::vector<int32_t>>();
 
-        std::vector<float> logits = session.prefill_logits(ids);
-        std::size_t non_argmax = 0;
-        std::size_t over_margin = 0;
-        int first_diff = -1;
-        double worst_gap = 0.0;
-
-        for (std::size_t k = 0; k < out.size(); ++k) {
-            if (k > 0) {
-                logits = session.decode_logits(out[k - 1], static_cast<int>(ids.size() + k - 1));
-            }
-            const int32_t best = argmax_token(logits);
-            if (best == out[k]) continue;
-            ++non_argmax;
-            if (first_diff < 0) first_diff = static_cast<int>(k);
-            const double gap = static_cast<double>(logits[static_cast<std::size_t>(best)]) -
-                               static_cast<double>(logits[static_cast<std::size_t>(out[k])]);
-            worst_gap = std::max(worst_gap, gap);
-            for (int e = 0; e < 5; ++e) {
-                if (gap > k_gap_edges[e]) ++gaps.over[e];
-            }
-            if (gap > tie_margin) {
-                ++over_margin;
-                ++gaps.over_margin;
-            }
-        }
-        gaps.tokens += out.size();
-        gaps.other += non_argmax;
-        gaps.max = std::max(gaps.max, worst_gap);
+        const PathGapResult r = check_token_gaps(session, ids, out, tie_margin, gaps);
+        const std::size_t non_argmax = r.non_argmax;
+        const std::size_t over_margin = r.over_margin;
+        const int first_diff = r.first_diff;
+        const double worst_gap = r.max_gap;
 
         std::printf("%-22s verify: %zu tok, %zu non-argmax (%zu > %.2f), max_gap %.4f\n",
                     name.c_str(), out.size(), non_argmax, over_margin, tie_margin, worst_gap);

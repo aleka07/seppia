@@ -460,60 +460,33 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         }
     } else {
         float vals[32];
-        if constexpr (k_fmt == weights::ExpertFormat::q4_0) {
-            const BlockQ4_0 blk = load_block_unaligned<BlockQ4_0>(row_data, static_cast<std::size_t>(chunk32));
-            dequant_block(blk, vals);
-        } else if constexpr (k_fmt == weights::ExpertFormat::q5_0) {
-            const BlockQ5_0 blk = load_block_unaligned<BlockQ5_0>(row_data, static_cast<std::size_t>(chunk32));
-            dequant_block(blk, vals);
-        } else if constexpr (k_fmt == weights::ExpertFormat::q8_0) {
-            const BlockQ8_0 blk = load_block_unaligned<BlockQ8_0>(row_data, static_cast<std::size_t>(chunk32));
-            dequant_block(blk, vals);
-        } else if constexpr (k_fmt == weights::ExpertFormat::iq4_nl) {
-            const BlockIQ4_NL blk = load_block_unaligned<BlockIQ4_NL>(row_data, static_cast<std::size_t>(chunk32));
-            dequant_block(blk, vals);
-        } else if constexpr (k_fmt == weights::ExpertFormat::mxfp4) {
-            const BlockMXFP4 blk = load_block_unaligned<BlockMXFP4>(row_data, static_cast<std::size_t>(chunk32));
-            dequant_block(blk, vals);
-        } else if constexpr (k_fmt == weights::ExpertFormat::q4_k) {
-            const int sb = chunk32 >> 3;
-            const int sub = chunk32 & 7;
-            const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ4_K);
-            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
-            const float dmin = quant_f16_to_f32(load_u16_unaligned(blk + 2));
-            uint8_t sc = 0;
-            uint8_t m = 0;
+        auto dq32 = [&](auto tag) {
+            using B = decltype(tag);
+            dequant_block(load_block_unaligned<B>(row_data, static_cast<std::size_t>(chunk32)), vals);
+        };
+        if constexpr (k_fmt == weights::ExpertFormat::q4_0) dq32(BlockQ4_0{});
+        else if constexpr (k_fmt == weights::ExpertFormat::q5_0) dq32(BlockQ5_0{});
+        else if constexpr (k_fmt == weights::ExpertFormat::q8_0) dq32(BlockQ8_0{});
+        else if constexpr (k_fmt == weights::ExpertFormat::iq4_nl) dq32(BlockIQ4_NL{});
+        else if constexpr (k_fmt == weights::ExpertFormat::mxfp4) dq32(BlockMXFP4{});
+        else if constexpr (k_fmt == weights::ExpertFormat::q4_k ||
+                           k_fmt == weights::ExpertFormat::q5_k) {
+            constexpr bool k_q5 = (k_fmt == weights::ExpertFormat::q5_k);
+            const int sb = chunk32 >> 3, sub = chunk32 & 7;
+            const uint8_t* blk = row_data + static_cast<std::size_t>(sb) *
+                                                (k_q5 ? sizeof(BlockQ5_K) : sizeof(BlockQ4_K));
+            uint8_t sc = 0, m = 0;
             decode_k4_scale_min(sub, blk + 4, sc, m);
-            const float d_sub = d * static_cast<float>(sc);
-            const float m_sub = dmin * static_cast<float>(m);
-            const uint8_t* q = blk + 16 + (sub >> 1) * 32;
-            const bool hi_nib = (sub & 1) != 0;
-#pragma unroll
-            for (int l = 0; l < 32; ++l) {
-                const uint8_t qv = hi_nib ? static_cast<uint8_t>(q[l] >> 4)
-                                          : static_cast<uint8_t>(q[l] & 0x0Fu);
-                vals[l] = d_sub * static_cast<float>(qv) - m_sub;
-            }
-        } else if constexpr (k_fmt == weights::ExpertFormat::q5_k) {
-            const int sb = chunk32 >> 3;
-            const int sub = chunk32 & 7;
-            const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ5_K);
-            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
-            const float dmin = quant_f16_to_f32(load_u16_unaligned(blk + 2));
-            uint8_t sc = 0;
-            uint8_t m = 0;
-            decode_k4_scale_min(sub, blk + 4, sc, m);
-            const float d_sub = d * static_cast<float>(sc);
-            const float m_sub = dmin * static_cast<float>(m);
+            const float d_sub = quant_f16_to_f32(load_u16_unaligned(blk)) * static_cast<float>(sc);
+            const float m_sub = quant_f16_to_f32(load_u16_unaligned(blk + 2)) * static_cast<float>(m);
             const uint8_t* qh = blk + 16;
-            const uint8_t* ql = blk + 48 + (sub >> 1) * 32;
+            const uint8_t* ql = blk + (k_q5 ? 48 : 16) + (sub >> 1) * 32;
             const bool hi_nib = (sub & 1) != 0;
             const uint8_t u_mask = static_cast<uint8_t>(1u << sub);
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
-                const int lo = hi_nib ? static_cast<int>(ql[l] >> 4)
-                                      : static_cast<int>(ql[l] & 0x0Fu);
-                const int hi = (qh[l] & u_mask) ? 16 : 0;
+                const int lo = hi_nib ? static_cast<int>(ql[l] >> 4) : static_cast<int>(ql[l] & 0x0Fu);
+                const int hi = (k_q5 && (qh[l] & u_mask)) ? 16 : 0;
                 vals[l] = d_sub * static_cast<float>(lo + hi) - m_sub;
             }
         } else if constexpr (k_fmt == weights::ExpertFormat::q6_k) {
@@ -560,7 +533,6 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         }
     }
 }
-
 
 template <int k_fmt, bool k_split, bool k_loop, l2::Evict E, bool k_sm120a>
 __global__ void __launch_bounds__(k_up_warps * 32)
@@ -1225,7 +1197,58 @@ moe_up_compact_w9_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
     }
 }
 
-template <int k_fmt, bool k_m1, l2::Evict E, bool Tree = false>
+__device__ __forceinline__ const uint16_t* xrow_for_mask(
+    const uint16_t* act, uint64_t mask, int g, int m) {
+    const uint32_t kmask = g < m ? static_cast<uint32_t>((mask >> (8 * g)) & 0xFFu) : 0u;
+    return kmask != 0u
+               ? (act + (static_cast<std::size_t>(g) * k_topk + (__ffs(kmask) - 1)) * k_i)
+               : nullptr;
+}
+
+__device__ __forceinline__ void accum_weighted_mask1(
+    uint64_t mask, int n, int m, float s0, const float* swts, float& acc0) {
+    if (n >= m) return;
+    uint32_t km = static_cast<uint32_t>((mask >> (8 * n)) & 0xFFu);
+    if (km == 0u) return;
+    const float b0 = round_bf16(s0);
+    while (km != 0u) {
+        const int k = __ffs(km) - 1;
+        km &= km - 1u;
+        acc0 = __fadd_rn(acc0, __fmul_rn(swts[n * k_topk + k], b0));
+    }
+}
+
+__device__ __forceinline__ void accum_weighted_mask2(
+    uint64_t mask, int n, int m, float s0, float s2, const float* swts, float& acc0, float& acc2) {
+    if (n >= m) return;
+    uint32_t km = static_cast<uint32_t>((mask >> (8 * n)) & 0xFFu);
+    if (km == 0u) return;
+    const float b0 = round_bf16(s0);
+    const float b2 = round_bf16(s2);
+    while (km != 0u) {
+        const int k = __ffs(km) - 1;
+        km &= km - 1u;
+        const float wt = swts[n * k_topk + k];
+        acc0 = __fadd_rn(acc0, __fmul_rn(wt, b0));
+        acc2 = __fadd_rn(acc2, __fmul_rn(wt, b2));
+    }
+}
+
+template <int k_fmt, l2::Evict E>
+__device__ __forceinline__ void load_down_weights_16(
+    int e, int tile, int g, int c, uint64_t wpol, const uint8_t* w, const uint8_t* ws,
+    const float* wfactor, FastWeights<k_fmt>& fw) {
+    constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_i);
+    constexpr int k_sb = FastLayout<k_fmt>::scale_bytes(k_i);
+    const std::size_t row0 =
+        static_cast<std::size_t>(e) * k_h + static_cast<std::size_t>(tile) * k_tile + g;
+    const std::size_t row1 = row0 + 8;
+    fw.r0 = load_fast_chunk<k_fmt, E>(w + row0 * k_cb, ws + row0 * k_sb, c, wpol);
+    fw.r1 = load_fast_chunk<k_fmt, E>(w + row1 * k_cb, ws + row1 * k_sb, c, wpol);
+    fw.factor = (k_fmt == 0) ? wfactor[e] : 1.0f;
+}
+
+template <int k_fmt, l2::Evict E, bool Tree = false>
 __global__ void __launch_bounds__(k_split_warps * 32, 3)
 moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                               const float* __restrict__ wts, const uint8_t* __restrict__ w,
@@ -1234,13 +1257,9 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
                               float* __restrict__ conv_state, float* __restrict__ out,
                               float* __restrict__ conv_hist,
                               const uint8_t* __restrict__ tree_mask = nullptr) {
-    constexpr int k_k = k_i;
-    constexpr int k_r = k_h;
-    constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
-    constexpr int k_sb = FastLayout<k_fmt>::scale_bytes(k_k);
 
     __shared__ float part[2][k_split_warps][32][4];
-    __shared__ uint16_t yslot[k_m1 ? 1 : k_max_m][k_topk][k_tile];
+    __shared__ uint16_t yslot[k_max_m][k_topk][k_tile];
     __shared__ float sbuf[k_max_m][k_tile];
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
@@ -1255,32 +1274,19 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
     const int t = lane & 3;
     const int tile = blockIdx.x;
     const int c = 4 * warp + t;
-    const int nslots = k_m1 ? k_topk : m * k_topk;
+    const int nslots = m * k_topk;
     const uint64_t wpol = l2::policy<E>();
 
     if (warp == 0) {
         if (lane < nslots) swts[lane] = pdl_load_dep_f32(wts + lane);
-        if (!k_m1 && lane + 32 < nslots) swts[lane + 32] = pdl_load_dep_f32(wts + lane + 32);
-        if constexpr (k_m1) {
-            if (lane < k_topk) {
-                uexp[lane] = pdl_load_dep_i32(idx + lane);
-                umask[lane] = 1ULL << lane;
-            }
-            if (lane == 0) nuniq = k_topk;
-        } else {
-            compact_unique_warp0(idx, nslots, uexp, umask, &nuniq, first_lo_slot, hi_for_lo);
-        }
+        if (lane + 32 < nslots) swts[lane + 32] = pdl_load_dep_f32(wts + lane + 32);
+        compact_unique_warp0(idx, nslots, uexp, umask, &nuniq, first_lo_slot, hi_for_lo);
     }
     __syncthreads();
-    const int u_count = k_m1 ? k_topk : nuniq;
+    const int u_count = nuniq;
 
     auto load_w = [&](int u, FastWeights<k_fmt>& fw) {
-        const int e = uexp[u];
-        const std::size_t row0 = static_cast<std::size_t>(e) * k_r + tile * k_tile + g;
-        const std::size_t row1 = row0 + 8;
-        fw.r0 = load_fast_chunk<k_fmt, E>(w + row0 * k_cb, ws + row0 * k_sb, c, wpol);
-        fw.r1 = load_fast_chunk<k_fmt, E>(w + row1 * k_cb, ws + row1 * k_sb, c, wpol);
-        fw.factor = (k_fmt == 0) ? wfactor[e] : 1.0f;
+        load_down_weights_16<k_fmt, E>(uexp[u], tile, g, c, wpol, w, ws, wfactor, fw);
     };
 
     FastWeights<k_fmt> nxt;
@@ -1292,92 +1298,67 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
         const FastWeights<k_fmt> cur = nxt;
         if (u + 1 < u_count) load_w(u + 1, nxt);
         const uint64_t mask = umask[u];
-        const uint16_t* xrow;
-        if constexpr (k_m1) {
-            xrow = g == 0 ? (act + static_cast<std::size_t>(u) * k_k) : nullptr;
-        } else {
-            const uint32_t kmask = g < m ? static_cast<uint32_t>((mask >> (8 * g)) & 0xFFu) : 0u;
-            xrow = kmask != 0u
-                       ? (act + (static_cast<std::size_t>(g) * k_topk + (__ffs(kmask) - 1)) * k_k)
-                       : nullptr;
-        }
+        const uint16_t* xrow = xrow_for_mask(act, mask, g, m);
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_weights<k_fmt>(cur, xrow, c, d);
         const int buf = u & 1;
-        if constexpr (k_m1) {
-            if (t == 0) {
-                part[buf][warp][g][0] = d[0];
-                part[buf][warp][g][2] = d[2];
-            }
-        } else {
 #pragma unroll
-            for (int v = 0; v < 4; ++v) part[buf][warp][lane][v] = d[v];
-        }
+        for (int v = 0; v < 4; ++v) part[buf][warp][lane][v] = d[v];
         __syncthreads();
-        if (warp == 0) {
-            if constexpr (k_m1) {
-                if (lane < k_tile) {
-                    const int r = lane & 7;
-                    const int hi = lane >> 3;
-                    float s = 0.0f;
+        if (warp < 2) {
+            const int r = (warp << 5) | lane;
+            const int hi = r >> 5;
+            const int rr = r & 31;
+            const int p = rr >> 2;
+            const int t2 = rr & 3;
+            float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
-                    for (int j = 0; j < k_split_warps; ++j) s += part[buf][j][r][hi ? 2 : 0];
-                    yslot[0][u][lane] = f32_to_bf16_bits(s);
-                }
-            } else {
-                float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-                for (int j = 0; j < k_split_warps; ++j) {
-#pragma unroll
-                    for (int v = 0; v < 4; ++v) s[v] += part[buf][j][lane][v];
-                }
-                const int n0 = 2 * t;
-                const int n1 = 2 * t + 1;
-                if (n0 < m) {
-                    uint32_t km = static_cast<uint32_t>((mask >> (8 * n0)) & 0xFFu);
-                    if (km != 0u) {
-                        const uint16_t b0 = f32_to_bf16_bits(s[0]);
-                        const uint16_t b2 = f32_to_bf16_bits(s[2]);
-                        while (km != 0u) {
-                            const int k = __ffs(km) - 1;
-                            km &= km - 1u;
-                            yslot[n0][k][g] = b0;
-                            yslot[n0][k][g + 8] = b2;
-                        }
+            for (int j = 0; j < k_split_warps; ++j) {
+                s0 += part[buf][j][rr][hi ? 2 : 0];
+                s1 += part[buf][j][rr][hi ? 3 : 1];
+            }
+            const int n0 = 2 * t2;
+            const int n1 = 2 * t2 + 1;
+            const int row_out = p + (hi ? 8 : 0);
+            if (n0 < m) {
+                uint32_t km = static_cast<uint32_t>((mask >> (8 * n0)) & 0xFFu);
+                if (km != 0u) {
+                    const uint16_t vb = f32_to_bf16_bits(s0);
+                    while (km != 0u) {
+                        const int kk = __ffs(km) - 1;
+                        km &= km - 1;
+                        yslot[n0][kk][row_out] = vb;
                     }
                 }
-                if (n1 < m) {
-                    uint32_t km = static_cast<uint32_t>((mask >> (8 * n1)) & 0xFFu);
-                    if (km != 0u) {
-                        const uint16_t b1 = f32_to_bf16_bits(s[1]);
-                        const uint16_t b3 = f32_to_bf16_bits(s[3]);
-                        while (km != 0u) {
-                            const int k = __ffs(km) - 1;
-                            km &= km - 1u;
-                            yslot[n1][k][g] = b1;
-                            yslot[n1][k][g + 8] = b3;
-                        }
+            }
+            if (n1 < m) {
+                uint32_t km = static_cast<uint32_t>((mask >> (8 * n1)) & 0xFFu);
+                if (km != 0u) {
+                    const uint16_t vb = f32_to_bf16_bits(s1);
+                    while (km != 0u) {
+                        const int kk = __ffs(km) - 1;
+                        km &= km - 1;
+                        yslot[n1][kk][row_out] = vb;
                     }
                 }
             }
         }
     }
-    pdl_trigger();
-    if (warp != 0) return;
-    __syncwarp();
-    const int total_out = (k_m1 ? 1 : m) * k_tile;
-    for (int i = lane; i < total_out; i += 32) {
-        const int r = i & (k_tile - 1);
-        const int n = i >> 4;
+    __syncthreads();
+
+    const int total_out = m * k_tile;
+    if (threadIdx.x < total_out) {
+        const int mm = threadIdx.x >> 4;
+        const int col = threadIdx.x & 15;
         float s = 0.0f;
 #pragma unroll
-        for (int k = 0; k < k_topk; ++k) {
-            s = __fadd_rn(s, __fmul_rn(swts[n * k_topk + k], bf16_bits_to_f32(yslot[n][k][r])));
+        for (int kk = 0; kk < k_topk; ++kk) {
+            s = fmaf(swts[mm * k_topk + kk], bf16_bits_to_f32(yslot[mm][kk][col]), s);
         }
-        sbuf[n][r] = round_bf16(s);
+        sbuf[mm][col] = round_bf16(s);
     }
-    __syncwarp();
-    apply_down_epilogue<k_tile, Tree>(tile, k_m1 ? 1 : m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
+    __syncthreads();
+    apply_down_epilogue<k_tile, Tree>(tile, m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
 }
 
 __device__ __forceinline__ void apply_down_epilogue_m1(int ch, float s0,
@@ -1763,11 +1744,7 @@ moe_down_fused8_compact_kernel(const uint16_t* __restrict__ act, const int32_t* 
         const float cur_fac = nxt_fac;
         if (u + 1 < u_count) load_w(u + 1, nxt_ch, nxt_fac);
         const uint64_t mask = umask[u];
-        const uint32_t kmask = g < m ? static_cast<uint32_t>((mask >> (8 * g)) & 0xFFu) : 0u;
-        const uint16_t* xrow =
-            kmask != 0u
-                ? (act + (static_cast<std::size_t>(g) * k_topk + (__ffs(kmask) - 1)) * k_k)
-                : nullptr;
+        const uint16_t* xrow = xrow_for_mask(act, mask, g, m);
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_row0<k_fmt>(cur_ch, cur_fac, xrow, c, d);
         const int buf = u & 1;
@@ -1782,28 +1759,8 @@ moe_down_fused8_compact_kernel(const uint16_t* __restrict__ act, const int32_t* 
                 s0 += part[buf][j][lane][0];
                 s1 += part[buf][j][lane][1];
             }
-            if (n0 < m) {
-                uint32_t km = static_cast<uint32_t>((mask >> (8 * n0)) & 0xFFu);
-                if (km != 0u) {
-                    const float b0 = round_bf16(s0);
-                    while (km != 0u) {
-                        const int k = __ffs(km) - 1;
-                        km &= km - 1u;
-                        acc0 = __fadd_rn(acc0, __fmul_rn(swts[n0 * k_topk + k], b0));
-                    }
-                }
-            }
-            if (n1 < m) {
-                uint32_t km = static_cast<uint32_t>((mask >> (8 * n1)) & 0xFFu);
-                if (km != 0u) {
-                    const float b1 = round_bf16(s1);
-                    while (km != 0u) {
-                        const int k = __ffs(km) - 1;
-                        km &= km - 1u;
-                        acc1 = __fadd_rn(acc1, __fmul_rn(swts[n1 * k_topk + k], b1));
-                    }
-                }
-            }
+            accum_weighted_mask1(mask, n0, m, s0, swts, acc0);
+            accum_weighted_mask1(mask, n1, m, s1, swts, acc1);
         }
     }
     pdl_trigger();
@@ -1926,10 +1883,6 @@ moe_down_fused16_direct_kernel(const uint16_t* __restrict__ act, const int32_t* 
                                float* __restrict__ conv_state, float* __restrict__ out,
                                float* __restrict__ conv_hist,
                                const uint8_t* __restrict__ tree_mask = nullptr) {
-    constexpr int k_k = k_i;
-    constexpr int k_r = k_h;
-    constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
-    constexpr int k_sb = FastLayout<k_fmt>::scale_bytes(k_k);
 
     __shared__ float part[2][k_split_warps][32][4];
     __shared__ float sbuf[k_max_m][k_tile];
@@ -1958,13 +1911,7 @@ moe_down_fused16_direct_kernel(const uint16_t* __restrict__ act, const int32_t* 
     const int u_count = nuniq;
 
     auto load_w = [&](int u, FastWeights<k_fmt>& fw) {
-        const int e = uexp[u];
-        const std::size_t row0 =
-            static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * k_tile + g;
-        const std::size_t row1 = row0 + 8;
-        fw.r0 = load_fast_chunk<k_fmt, E>(w + row0 * k_cb, ws + row0 * k_sb, c, wpol);
-        fw.r1 = load_fast_chunk<k_fmt, E>(w + row1 * k_cb, ws + row1 * k_sb, c, wpol);
-        fw.factor = (k_fmt == 0) ? wfactor[e] : 1.0f;
+        load_down_weights_16<k_fmt, E>(uexp[u], tile, g, c, wpol, w, ws, wfactor, fw);
     };
 
     FastWeights<k_fmt> nxt{};
@@ -1983,11 +1930,7 @@ moe_down_fused16_direct_kernel(const uint16_t* __restrict__ act, const int32_t* 
         const FastWeights<k_fmt> cur = nxt;
         if (u + 1 < u_count) load_w(u + 1, nxt);
         const uint64_t mask = umask[u];
-        const uint32_t kmask = g < m ? static_cast<uint32_t>((mask >> (8 * g)) & 0xFFu) : 0u;
-        const uint16_t* xrow =
-            kmask != 0u
-                ? (act + (static_cast<std::size_t>(g) * k_topk + (__ffs(kmask) - 1)) * k_k)
-                : nullptr;
+        const uint16_t* xrow = xrow_for_mask(act, mask, g, m);
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_weights<k_fmt>(cur, xrow, c, d);
         const int buf = u & 1;
@@ -2001,34 +1944,8 @@ moe_down_fused16_direct_kernel(const uint16_t* __restrict__ act, const int32_t* 
 #pragma unroll
                 for (int v = 0; v < 4; ++v) s[v] += part[buf][j][lane][v];
             }
-            if (n0 < m) {
-                uint32_t km = static_cast<uint32_t>((mask >> (8 * n0)) & 0xFFu);
-                if (km != 0u) {
-                    const float b0 = round_bf16(s[0]);
-                    const float b2 = round_bf16(s[2]);
-                    while (km != 0u) {
-                        const int k = __ffs(km) - 1;
-                        km &= km - 1u;
-                        const float wt = swts[n0 * k_topk + k];
-                        acc0 = __fadd_rn(acc0, __fmul_rn(wt, b0));
-                        acc2 = __fadd_rn(acc2, __fmul_rn(wt, b2));
-                    }
-                }
-            }
-            if (n1 < m) {
-                uint32_t km = static_cast<uint32_t>((mask >> (8 * n1)) & 0xFFu);
-                if (km != 0u) {
-                    const float b1 = round_bf16(s[1]);
-                    const float b3 = round_bf16(s[3]);
-                    while (km != 0u) {
-                        const int k = __ffs(km) - 1;
-                        km &= km - 1u;
-                        const float wt = swts[n1 * k_topk + k];
-                        acc1 = __fadd_rn(acc1, __fmul_rn(wt, b1));
-                        acc3 = __fadd_rn(acc3, __fmul_rn(wt, b3));
-                    }
-                }
-            }
+            accum_weighted_mask2(mask, n0, m, s[0], s[2], swts, acc0, acc2);
+            accum_weighted_mask2(mask, n1, m, s[1], s[3], swts, acc1, acc3);
         }
     }
     pdl_trigger();
@@ -2243,7 +2160,29 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     }
 }
 
+template <class Fn>
+inline void dispatch_expert_format(weights::ExpertFormat fmt, Fn&& fn) {
+    switch (fmt) {
+        case weights::ExpertFormat::nvfp4:  fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::nvfp4>{}); return;
+        case weights::ExpertFormat::mxfp8:  fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::mxfp8>{}); return;
+        case weights::ExpertFormat::bf16:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::bf16>{}); return;
+        case weights::ExpertFormat::fp8:    fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::fp8>{}); return;
+        case weights::ExpertFormat::int8:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::int8>{}); return;
+        case weights::ExpertFormat::q4_0:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q4_0>{}); return;
+        case weights::ExpertFormat::q5_0:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q5_0>{}); return;
+        case weights::ExpertFormat::q8_0:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q8_0>{}); return;
+        case weights::ExpertFormat::q4_k:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q4_k>{}); return;
+        case weights::ExpertFormat::q5_k:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q5_k>{}); return;
+        case weights::ExpertFormat::q6_k:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q6_k>{}); return;
+        case weights::ExpertFormat::iq4_nl: fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_nl>{}); return;
+        case weights::ExpertFormat::iq4_xs: fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_xs>{}); return;
+        case weights::ExpertFormat::mxfp4:  fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::mxfp4>{}); return;
+    }
+    SEPPIA_UNREACHABLE();
+}
+
 #ifdef SEPPIA_HAS_SM120A
+
 void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
              uint16_t* out_bf16, dim3 grid, bool split, bool loop, bool evict_first,
              bool enable_pdl, Stream stream);

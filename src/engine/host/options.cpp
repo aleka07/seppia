@@ -37,10 +37,9 @@ bool parse_env_bool(const char* name) {
     return *parsed;
 }
 
-std::string first_non_empty_env(const char* a, const char* b, const char* c) {
+std::string first_non_empty_env(const char* a, const char* b) {
     if (std::string v = env::str(a); !v.empty()) return v;
-    if (std::string v = env::str(b); !v.empty()) return v;
-    return env::str(c);
+    return env::str(b);
 }
 
 }  // namespace
@@ -87,7 +86,7 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
 
 Options options_from_env(Options base) {
     if (base.model_path.empty()) {
-        const std::string model = first_non_empty_env("SEPPIA_MODEL", "SEPPIA_MODEL_PATH", "SEPPIA_MODEL_DIR");
+        const std::string model = first_non_empty_env("SEPPIA_MODEL", "SEPPIA_MODEL_PATH");
         if (!model.empty()) base.model_path = model;
     }
     if (!base.vision_path.has_value()) {

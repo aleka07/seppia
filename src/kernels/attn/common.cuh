@@ -371,6 +371,53 @@ inline cudaLaunchConfig_t make_attn_launch_config(std::size_t smem, cudaStream_t
     return cfg;
 }
 
+struct DecodeBaseParams {
+    const float* proj;
+    int64_t cap;
+    int log_scaling;
+    const float* q_scale;
+    const float* r_scale;
+    const float* rel_proj;
+    const float* k_conv;
+    const float* v_conv;
+    float* conv_k;
+    float* conv_v;
+    void* k_cache;
+    void* v_cache;
+    int64_t* kpos;
+    const int64_t* pos;
+    uint32_t* counters;
+    float* part;
+    __nv_bfloat16* out;
+    uint32_t zero_opaque;
+    int cs;
+    int use_cluster;
+};
+
+inline void fill_decode_base(DecodeBaseParams& p, const Decode& args, bool full, int cs,
+                             bool use_cluster) noexcept {
+    p.proj = args.proj;
+    p.cap = args.cache_rows;
+    p.log_scaling = args.log_scaling ? 1 : 0;
+    p.q_scale = args.q_scale;
+    p.r_scale = args.r_scale;
+    p.rel_proj = args.rel_proj;
+    p.k_conv = args.k_conv;
+    p.v_conv = args.v_conv;
+    p.conv_k = args.conv_k_state;
+    p.conv_v = args.conv_v_state;
+    p.k_cache = args.k_cache;
+    p.v_cache = args.v_cache;
+    p.kpos = full ? nullptr : args.kpos;
+    p.pos = args.pos;
+    p.counters = args.workspace.counters;
+    p.part = static_cast<float*>(args.workspace.scratch);
+    p.out = static_cast<__nv_bfloat16*>(args.out);
+    p.zero_opaque = 0u;
+    p.cs = cs;
+    p.use_cluster = use_cluster ? 1 : 0;
+}
+
 void decode_m1(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 void decode_lb(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);

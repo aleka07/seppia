@@ -13,9 +13,6 @@ namespace seppia {
 
 using Stream = CUstream_st*;
 
-// Contiguous or 2D-strided device memory span.
-// stride_bytes == 0 means tightly packed (equivalent to stride_bytes == row_bytes).
-// packed_bytes() returns payload bytes copied across `rows`, ignoring inter-row stride padding.
 template <class Ptr>
 struct BasicDeviceSpan {
     Ptr ptr = nullptr;

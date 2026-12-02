@@ -22,6 +22,21 @@ inline constexpr int k_h = arch::k_hidden;
 inline constexpr float k_eps = 1e-6f;
 inline constexpr int k_cl = 16;
 
+template <class Fn>
+void dispatch_m(int m, const char* err, Fn&& fn) {
+    switch (m) {
+        case 1: fn(std::integral_constant<int, 1>{}); break;
+        case 2: fn(std::integral_constant<int, 2>{}); break;
+        case 3: fn(std::integral_constant<int, 3>{}); break;
+        case 4: fn(std::integral_constant<int, 4>{}); break;
+        case 5: fn(std::integral_constant<int, 5>{}); break;
+        case 6: fn(std::integral_constant<int, 6>{}); break;
+        case 7: fn(std::integral_constant<int, 7>{}); break;
+        case 8: fn(std::integral_constant<int, 8>{}); break;
+        default: SEPPIA_CHECK(false, err);
+    }
+}
+
 inline gpu::GatesRouterPath resolve_gates_router_mode(const gpu::Facts& facts,
                                                       const gpu::Paths& paths) noexcept {
     gpu::GatesRouterPath mode = paths.gates_router;

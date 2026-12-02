@@ -79,7 +79,6 @@ class ArgParser {
 
 struct EngineFlags {
     std::string model;
-    std::string model_dir;
     std::string profile = "auto";
     std::string dense;
     std::string kv;

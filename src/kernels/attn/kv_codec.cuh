@@ -673,59 +673,6 @@ struct KvCodec<kv::Format::int8> {
         }
     }
 
-    __device__ __forceinline__ static void load_k_scales(const void* k_blk, int n_half, int lane,
-                                                         float& scale0, float& scale1) {
-        (void)n_half;
-        const auto* kb = static_cast<const char*>(k_blk);
-        const uint32_t ks = *reinterpret_cast<const uint32_t*>(kb + kvf::i8::k_scale_off(lane >> 2));
-        const float2 s = __half22float2(h2_of(ks));
-        scale0 = s.x;
-        scale1 = s.y;
-    }
-
-    __device__ __forceinline__ static void load_k_frag(const void* k_blk, int n_half, int k_slice,
-                                                       int lane, uint32_t (&b_frag)[2]) {
-        const auto* kb = static_cast<const char*>(k_blk);
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(
-            kb + (lane * 16 + k_slice * 2 + (n_half & 1)) * 4);
-        b_frag[0] = i8_lo_f16x2(w);
-        b_frag[1] = i8_hi_f16x2(w);
-    }
-
-    __device__ __forceinline__ static void project_q_row(const float (&q_reg)[4], int lane,
-                                                         float (&q_proj_out)[4]) {
-        (void)lane;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) q_proj_out[e] = q_reg[e];
-    }
-
-    __device__ __forceinline__ static void load_aux_scales(const void* aux_blk, int n_half,
-                                                           int lane, float& r0, float& r1) {
-        (void)aux_blk; (void)n_half; (void)lane;
-        r0 = 0.0f;
-        r1 = 0.0f;
-    }
-
-    __device__ __forceinline__ static void load_aux_frag(const void* aux_blk, int n_half,
-                                                         int k_slice, int lane,
-                                                         uint32_t (&b_frag)[2]) {
-        (void)aux_blk; (void)n_half; (void)k_slice; (void)lane;
-        b_frag[0] = 0u;
-        b_frag[1] = 0u;
-    }
-
-    __device__ __forceinline__ static void load_v_frag(const void* v_blk, int d_slice, int k_slice,
-                                                       int lane, uint32_t (&b_frag)[2]) {
-        (void)k_slice;
-        const auto* vb = static_cast<const char*>(v_blk);
-        const int dt = d_slice >> 1;
-        const int dh = d_slice & 1;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(vb + (lane * 16 + 2 * dt + dh) * 4);
-        const uint2 s = *reinterpret_cast<const uint2*>(vb + kvf::i8::v_scale_off(2 * (lane & 3)));
-        constexpr uint32_t k_cap = static_cast<uint32_t>(kvf::i8::k_v_scale_cap) * 0x10001u;
-        b_frag[0] = hmul2_u(i8_lo_f16x2(w), vclamp_u(s.x, k_cap));
-        b_frag[1] = hmul2_u(i8_hi_f16x2(w), vclamp_u(s.y, k_cap));
-    }
 };
 
 template <>
@@ -743,7 +690,6 @@ struct KvCodec<kv::Format::k8v4> {
                                                        int pos_in_blk, void* k_blk, void* aux_blk) {
         KvCodec<kv::Format::int8>::pack_k_warp(k_reg, lane, pos_in_blk, k_blk, aux_blk);
     }
-
     __device__ __forceinline__ static void pack_v_warp(const float (&v_reg)[4], int lane,
                                                        int pos_in_blk, void* v_blk) {
         float y[4] = {v_reg[0], v_reg[1], v_reg[2], v_reg[3]};
@@ -755,60 +701,13 @@ struct KvCodec<kv::Format::k8v4> {
         }
         pack_v4_shfl(nibs4, lane, pos_in_blk, static_cast<char*>(v_blk));
     }
-
     __device__ __forceinline__ static void copy_k_slot(const void* src_blk, int js, void* dst_blk,
                                                        int jd, int lane) {
         KvCodec<kv::Format::int8>::copy_k_slot(src_blk, js, dst_blk, jd, lane);
     }
-
     __device__ __forceinline__ static void copy_v_slot(const void* src_blk, int js, void* dst_blk,
                                                        int jd, int lane) {
         copy_v4_slot(static_cast<const char*>(src_blk), js, static_cast<char*>(dst_blk), jd, lane);
-    }
-
-    __device__ __forceinline__ static void load_k_scales(const void* k_blk, int n_half, int lane,
-                                                         float& scale0, float& scale1) {
-        KvCodec<kv::Format::int8>::load_k_scales(k_blk, n_half, lane, scale0, scale1);
-    }
-
-    __device__ __forceinline__ static void load_k_frag(const void* k_blk, int n_half, int k_slice,
-                                                       int lane, uint32_t (&b_frag)[2]) {
-        KvCodec<kv::Format::int8>::load_k_frag(k_blk, n_half, k_slice, lane, b_frag);
-    }
-
-    __device__ __forceinline__ static void project_q_row(const float (&q_reg)[4], int lane,
-                                                         float (&q_proj_out)[4]) {
-        (void)lane;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) q_proj_out[e] = q_reg[e];
-    }
-
-    __device__ __forceinline__ static void load_aux_scales(const void* aux_blk, int n_half,
-                                                           int lane, float& r0, float& r1) {
-        (void)aux_blk; (void)n_half; (void)lane;
-        r0 = 0.0f;
-        r1 = 0.0f;
-    }
-
-    __device__ __forceinline__ static void load_aux_frag(const void* aux_blk, int n_half,
-                                                         int k_slice, int lane,
-                                                         uint32_t (&b_frag)[2]) {
-        (void)aux_blk; (void)n_half; (void)k_slice; (void)lane;
-        b_frag[0] = 0u;
-        b_frag[1] = 0u;
-    }
-
-    __device__ __forceinline__ static void load_v_frag(const void* v_blk, int d_slice, int k_slice,
-                                                       int lane, uint32_t (&b_frag)[2]) {
-        (void)k_slice;
-        const auto* vb = static_cast<const char*>(v_blk);
-        const int dt = d_slice >> 1;
-        const int dh = d_slice & 1;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(vb + (lane * 8 + dt) * 4);
-        uint32_t h[4];
-        dq4(w, h);
-        b_frag[0] = h[dh];
-        b_frag[1] = h[2 + dh];
     }
 };
 
@@ -871,55 +770,6 @@ struct KvCodec<kv::Format::int4> {
         copy_v4_slot(static_cast<const char*>(src_blk), js, static_cast<char*>(dst_blk), jd, lane);
     }
 
-    __device__ __forceinline__ static void load_k_scales(const void* k_blk, int n_half, int lane,
-                                                         float& scale0, float& scale1) {
-        (void)n_half;
-        const auto* kb = static_cast<const char*>(k_blk);
-        const uint32_t ks = *reinterpret_cast<const uint32_t*>(kb + k_lb_blk * k_d / 2 + 4 * (lane >> 2));
-        const float2 s = __half22float2(h2_of(ks));
-        scale0 = s.x;
-        scale1 = s.y;
-    }
-
-    __device__ __forceinline__ static void load_k_frag(const void* k_blk, int n_half, int k_slice,
-                                                       int lane, uint32_t (&b_frag)[2]) {
-        const auto* kb = static_cast<const char*>(k_blk);
-        const int kk = k_slice >> 1;
-        const int half_k = k_slice & 1;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(
-            kb + (lane * 8 + 2 * kk + (n_half & 1)) * 4);
-        uint32_t h[4];
-        dq4(w, h);
-        b_frag[0] = h[2 * half_k + 0];
-        b_frag[1] = h[2 * half_k + 1];
-    }
-
-    __device__ __forceinline__ static void project_q_row(const float (&q_reg)[4], int lane,
-                                                         float (&q_proj_out)[4]) {
-        (void)lane;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) q_proj_out[e] = q_reg[e];
-    }
-
-    __device__ __forceinline__ static void load_aux_scales(const void* aux_blk, int n_half,
-                                                           int lane, float& r0, float& r1) {
-        (void)aux_blk; (void)n_half; (void)lane;
-        r0 = 0.0f;
-        r1 = 0.0f;
-    }
-
-    __device__ __forceinline__ static void load_aux_frag(const void* aux_blk, int n_half,
-                                                         int k_slice, int lane,
-                                                         uint32_t (&b_frag)[2]) {
-        (void)aux_blk; (void)n_half; (void)k_slice; (void)lane;
-        b_frag[0] = 0u;
-        b_frag[1] = 0u;
-    }
-
-    __device__ __forceinline__ static void load_v_frag(const void* v_blk, int d_slice, int k_slice,
-                                                       int lane, uint32_t (&b_frag)[2]) {
-        KvCodec<kv::Format::k8v4>::load_v_frag(v_blk, d_slice, k_slice, lane, b_frag);
-    }
 };
 
 template <>
@@ -929,7 +779,6 @@ struct KvCodec<kv::Format::fp4> {
     static constexpr std::size_t k_aux_block_bytes = kv::spec(kv::Format::fp4).aux_block_bytes;
     static constexpr float k_key_offset = 0.0f;
     static constexpr float k_val_offset = 0.0f;
-    // Folding the power-of-two factor 16 into score_scale keeps load_k_scales() == 1.0f bit-exact.
     static constexpr float k_score_scale = kvf::f4::k_unit * (k_q_scale / 128.0f);
     static constexpr float k_out_scale = kvf::f4::k_unit / 128.0f;
     using BlockRegs = BlockPair<KFRegs, VFRegs>;
@@ -972,68 +821,6 @@ struct KvCodec<kv::Format::fp4> {
         if (lane < 8) db[kvf::f4::v_scale_off(jd, lane)] = sb[kvf::f4::v_scale_off(js, lane)];
     }
 
-    __device__ __forceinline__ static void load_k_scales(const void* k_blk, int n_half, int lane,
-                                                         float& scale0, float& scale1) {
-        (void)k_blk; (void)n_half; (void)lane;
-        scale0 = 1.0f;
-        scale1 = 1.0f;
-    }
-
-    __device__ __forceinline__ static void load_k_frag(const void* k_blk, int n_half, int k_slice,
-                                                       int lane, uint32_t (&b_frag)[2]) {
-        const auto* kb = static_cast<const char*>(k_blk);
-        const int kk = k_slice >> 1;
-        const int half_k = k_slice & 1;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(
-            kb + (lane * 8 + 2 * kk + (n_half & 1)) * 4);
-        uint32_t h[4];
-        e2m1x8(w, h);
-        const uint8_t sb = static_cast<uint8_t>(
-            kb[kvf::f4::k_scale_off((lane >> 2) + (n_half & 1) * 8, k_slice)]);
-        const uint32_t sc = sbcast_fp4(static_cast<uint32_t>(sb), 0);
-        b_frag[0] = hmul2_u(h[2 * half_k + 0], sc);
-        b_frag[1] = hmul2_u(h[2 * half_k + 1], sc);
-    }
-
-    __device__ __forceinline__ static void project_q_row(const float (&q_reg)[4], int lane,
-                                                         float (&q_proj_out)[4]) {
-        (void)lane;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) q_proj_out[e] = q_reg[e];
-    }
-
-    __device__ __forceinline__ static void load_aux_scales(const void* aux_blk, int n_half,
-                                                           int lane, float& r0, float& r1) {
-        (void)aux_blk; (void)n_half; (void)lane;
-        r0 = 0.0f;
-        r1 = 0.0f;
-    }
-
-    __device__ __forceinline__ static void load_aux_frag(const void* aux_blk, int n_half,
-                                                         int k_slice, int lane,
-                                                         uint32_t (&b_frag)[2]) {
-        (void)aux_blk; (void)n_half; (void)k_slice; (void)lane;
-        b_frag[0] = 0u;
-        b_frag[1] = 0u;
-    }
-
-    __device__ __forceinline__ static void load_v_frag(const void* v_blk, int d_slice, int k_slice,
-                                                       int lane, uint32_t (&b_frag)[2]) {
-        (void)k_slice;
-        const auto* vb = static_cast<const char*>(v_blk);
-        const int dt = d_slice >> 1;
-        const int dh = d_slice & 1;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(vb + (lane * 8 + dt) * 4);
-        const uint32_t sv = *reinterpret_cast<const uint32_t*>(
-            vb + kvf::f4::v_scale_off(2 * (lane & 3), dt));
-        constexpr uint32_t k_cap = static_cast<uint32_t>(kvf::f4::k_v_scale_cap) * 0x10001u;
-        uint32_t h[4];
-        e2m1x8(w, h);
-        const uint32_t s0 = vclamp_u(__byte_perm(sv, 0u, 0x1404u) >> 1, k_cap);
-        const uint32_t s1 = vclamp_u(__byte_perm(sv, 0u, 0x3424u) >> 1, k_cap);
-        b_frag[0] = hmul2_u(h[dh], s0);
-        b_frag[1] = hmul2_u(h[2 + dh], s1);
-    }
 };
 
 template <class Codec>

@@ -19,7 +19,6 @@ enum class Kind : uint8_t {
     host_and_disk,
 };
 
-// Concrete resident location of one stored entry (never host_and_disk).
 enum class Location : uint8_t {
     host_ram,
     disk,
@@ -31,8 +30,6 @@ enum class HostMode : uint8_t {
     disabled,
 };
 
-// Persisted field-by-field (never raw memcpy — struct contains padding) so restarts never restore KV
-// across incompatible model/policy/edit/drafter/KV layouts.
 struct Fingerprint {
     uint64_t model_hash = 0;
     uint64_t policy_hash = 0;
@@ -81,17 +78,6 @@ struct Settings {
     int min_park_tokens = 256;
 };
 
-// Stream, DMA fence, span validation, and prefix contract:
-// - park() (D2H) validates each span has effective_stride_bytes() >= row_bytes, enqueues GPU DMA
-//   asynchronously on `stream`, and records a per-entry completion event on `stream`.
-// - restore() (H2D) validates dst total packed_bytes() == meta->payload_bytes and stride >= row_bytes,
-//   waits on the entry's prior event via cudaStreamWaitEvent(stream, event, 0) (closes cross-stream
-//   D2H->H2D races), enqueues H2D on `stream`, and re-records the per-entry event on `stream`.
-// - restore_bytes(), remove(), clear(), eviction, spill-to-disk, and ~Store() synchronize that event
-//   before reading on CPU, reusing, or freeing any pinned slab.
-// - find_prefix() matches ONLY when the entire stored entry.tokens is a strict prefix of `prompt`
-//   (min_tokens <= entry.tokens.size() < prompt.size()) so sliding rings & conv states stay exact.
-// - stats() is safe to call concurrently from the HTTP /v1/stats thread.
 class Store {
   public:
     virtual ~Store() = default;
@@ -113,7 +99,6 @@ class Store {
     virtual Stats stats() const = 0;
 };
 
-// Returns nullptr when both host_ram (HostMode::disabled) and disk (disk_dir == nullopt) are disabled.
 std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerprint,
                             std::size_t full_snapshot_bytes);
 
