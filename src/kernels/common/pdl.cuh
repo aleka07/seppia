@@ -26,12 +26,14 @@ __device__ __forceinline__ void pdl_wait() {
 
 // Opaque zero trip bound prevents ptxas from sinking independent weight LDGs past griddepcontrol.wait.
 __device__ __forceinline__ void pdl_wait_fenced(uint32_t zero_opaque) {
+#if __CUDA_ARCH__ >= 900
 #pragma unroll 1
     for (uint32_t i = 0; i <= zero_opaque; ++i) {
-#if __CUDA_ARCH__ >= 900
         asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
     }
+#else
+    (void)zero_opaque;
+#endif
 }
 
 // Volatile memory-clobber loads prevent ptxas from hoisting dependent activation/state reads above pdl_wait.

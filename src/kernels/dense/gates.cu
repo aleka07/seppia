@@ -30,7 +30,6 @@ struct GateKernelArgs {
     float* out_f32;
     float* ws_down;
     float* ws_ss;
-    float* ws_gated;
     uint32_t zero_opaque;
 };
 
@@ -362,11 +361,7 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
             ? pick_l2_blocks(args.num_gates, args.m, args.workspace, facts)
             : 0;
 
-    const std::size_t need_scratch =
-        gates_down_bytes(args.m) + gates_ss_bytes(args.m) +
-        (mode == gpu::GatesRouterPath::non_coop && l2_b == 0 && args.out_f32 == nullptr
-             ? gates_gated_bytes(args.m)
-             : std::size_t{0});
+    const std::size_t need_scratch = gates_down_bytes(args.m) + gates_ss_bytes(args.m);
     if (mode != gpu::GatesRouterPath::cluster_reduce) {
         SEPPIA_CHECK(args.workspace.scratch != nullptr && args.workspace.scratch_bytes >= need_scratch,
                      "dense::gates: workspace.scratch too small");
@@ -385,7 +380,6 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
     a.out_f32 = args.out_f32;
     a.ws_down = reinterpret_cast<float*>(base);
     a.ws_ss = reinterpret_cast<float*>(base + gates_down_bytes(args.m));
-    a.ws_gated = reinterpret_cast<float*>(base + gates_down_bytes(args.m) + gates_ss_bytes(args.m));
     a.zero_opaque = 0u;
 
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;

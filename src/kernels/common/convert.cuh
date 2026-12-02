@@ -110,11 +110,7 @@ __device__ __forceinline__ float group_reduce_sum(float v) {
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
-    }
-    return v;
+    return group_reduce_sum<32>(v);
 }
 
 __device__ __forceinline__ float warp_reduce_max(float v) {

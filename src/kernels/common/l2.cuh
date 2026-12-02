@@ -174,19 +174,4 @@ __device__ __forceinline__ void st16(void* ptr, uint4 v, uint64_t pol) {
 #endif
 }
 
-template <Evict E>
-__device__ __forceinline__ void prefetch(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if constexpr (k_hinted<E> && E == Evict::last) {
-        asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(ptr));
-    } else if constexpr (k_hinted<E> && E == Evict::normal) {
-        asm volatile("prefetch.global.L2::evict_normal [%0];" :: "l"(ptr));
-    } else {
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(ptr));
-    }
-#else
-    (void)ptr;
-#endif
-}
-
 }  // namespace seppia::kernels::l2

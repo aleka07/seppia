@@ -65,14 +65,6 @@ struct RouterL2Args {
     uint32_t zero_opaque;
 };
 
-__device__ __forceinline__ void mix_pdl_wait(uint32_t zero_opaque) {
-#if __CUDA_ARCH__ >= 900
-    pdl_wait_fenced(zero_opaque);
-#else
-    (void)zero_opaque;
-#endif
-}
-
 __device__ __forceinline__ float4 u4_to_f4(uint4 u) {
     return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
                        __uint_as_float(u.z), __uint_as_float(u.w));
@@ -214,7 +206,7 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
         }
     }
 
-    mix_pdl_wait(a.zero_opaque);
+    pdl_wait_fenced(a.zero_opaque);
     if constexpr (LaunchDep) pdl_launch_dependents();
 
     constexpr int k_cpt = (Threads == 192) ? 2 : 1;
@@ -537,47 +529,30 @@ __device__ __forceinline__ void mix_prefill_one(const MixKernelArgs& a, int m,
             rinv[i] = rsqrtf(v[i] / k_h + k_eps);
             s[i] = scale4(s[i], rinv[i]);
         }
-        if constexpr (!HasOutBf16) {
+        float4 mixed[HasOutBf16 ? Q : 1];
 #pragma unroll
-            for (int j = 0; j < Q; ++j) {
-                float pr[Ns];
-                softmax_weights<Ns>(v + Ns + j * Ns, rinv, pr);
-                float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int j = 0; j < Q; ++j) {
+            float pr[Ns];
+            softmax_weights<Ns>(v + Ns + j * Ns, rinv, pr);
+            float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    o = make_float4(o.x + pr[i] * s[i].x, o.y + pr[i] * s[i].y,
-                                    o.z + pr[i] * s[i].z, o.w + pr[i] * s[i].w);
-                }
-                if constexpr (HasOutF32) {
-                    float* dst = a.out_f32 + static_cast<std::size_t>(j) * a.m * k_h + row + ch;
-                    if constexpr (k_evict_out_f32) {
-                        const uint4 u = make_uint4(__float_as_uint(o.x), __float_as_uint(o.y),
-                                                   __float_as_uint(o.z), __float_as_uint(o.w));
-                        l2::st16<l2::Evict::first>(dst, u, pol_first);
-                    } else {
-                        *reinterpret_cast<float4*>(dst) = o;
-                    }
+            for (int i = 0; i < Ns; ++i) {
+                o = make_float4(o.x + pr[i] * s[i].x, o.y + pr[i] * s[i].y,
+                                o.z + pr[i] * s[i].z, o.w + pr[i] * s[i].w);
+            }
+            if constexpr (HasOutBf16) mixed[j] = o;
+            if constexpr (HasOutF32) {
+                float* dst = a.out_f32 + static_cast<std::size_t>(j) * a.m * k_h + row + ch;
+                if constexpr (!HasOutBf16 && k_evict_out_f32) {
+                    const uint4 u = make_uint4(__float_as_uint(o.x), __float_as_uint(o.y),
+                                               __float_as_uint(o.z), __float_as_uint(o.w));
+                    l2::st16<l2::Evict::first>(dst, u, pol_first);
+                } else {
+                    *reinterpret_cast<float4*>(dst) = o;
                 }
             }
-        } else {
-            float4 mixed[Q];
-#pragma unroll
-            for (int j = 0; j < Q; ++j) {
-                float pr[Ns];
-                softmax_weights<Ns>(v + Ns + j * Ns, rinv, pr);
-                float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
-                for (int i = 0; i < Ns; ++i) {
-                    o = make_float4(o.x + pr[i] * s[i].x, o.y + pr[i] * s[i].y,
-                                    o.z + pr[i] * s[i].z, o.w + pr[i] * s[i].w);
-                }
-                mixed[j] = o;
-                if constexpr (HasOutF32) {
-                    *reinterpret_cast<float4*>(a.out_f32 +
-                                               static_cast<std::size_t>(j) * a.m * k_h + row +
-                                               ch) = o;
-                }
-            }
+        }
+        if constexpr (HasOutBf16) {
             float ps[Q];
 #pragma unroll
             for (int j = 0; j < Q; ++j) ps[j] = sumsq4(mixed[j]);
@@ -629,25 +604,6 @@ __global__ void __launch_bounds__(k_mix_t_pf) mix_pair_prefill_kernel(MixKernelA
     } else if (idx < 2 * a.m) {
         mix_prefill_one<2, 4, false, true>(b, idx - a.m, bpb, pol_first, red2, red3);
     }
-}
-
-template <int N>
-__device__ __forceinline__ void reduce_to_smem(const float (&in)[N], float* red, int warp, int lane) {
-    if constexpr (N < 6) {
-        float vals[N];
-#pragma unroll
-        for (int i = 0; i < N; ++i) vals[i] = group_reduce_sum<32>(in[i]);
-        if (lane < N) {
-            float mine = vals[0];
-#pragma unroll
-            for (int i = 1; i < N; ++i) mine = (lane == i) ? vals[i] : mine;
-            red[warp * 32 + lane] = mine;
-        }
-    } else {
-        const float part = reduce_scatter<32, N>(in);
-        if (lane < pow2_ceil(N)) red[warp * 32 + lane] = part;
-    }
-    __syncthreads();
 }
 
 template <int M>
@@ -735,6 +691,25 @@ __device__ __forceinline__ void barrier_wait(uint32_t* cnt, uint32_t target) {
         } while (static_cast<int32_t>(cur - target) < 0);
     }
     __syncthreads();
+}
+
+__device__ __forceinline__ void release_prod_counter(uint32_t* cnt_prod) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        // Release atomic flushes producer stores to L2 for downstream L2 consumer CTAs.
+        asm volatile("atom.add.release.gpu.global.u32 _, [%0], 1;" :: "l"(cnt_prod) : "memory");
+    }
+}
+
+__device__ __forceinline__ void round_bf16x8(float4 a, float4 b, float s, float (&out)[8]) {
+    out[0] = round_bf16(a.x * s);
+    out[1] = round_bf16(a.y * s);
+    out[2] = round_bf16(a.z * s);
+    out[3] = round_bf16(a.w * s);
+    out[4] = round_bf16(b.x * s);
+    out[5] = round_bf16(b.y * s);
+    out[6] = round_bf16(b.z * s);
+    out[7] = round_bf16(b.w * s);
 }
 
 __device__ __forceinline__ void wait_producers(uint32_t* cnt_prod, uint32_t expected) {
@@ -923,7 +898,7 @@ __device__ __forceinline__ void gates_l2_body(const GateL2Args& a, int g, int ra
                    round_bf16(s));
         }
     } else {
-        mix_pdl_wait(a.zero_opaque);
+        pdl_wait_fenced(a.zero_opaque);
         pdl_launch_dependents();
 #pragma unroll
         for (int m = 0; m < M; ++m) {
@@ -943,18 +918,9 @@ __device__ __forceinline__ void gates_l2_body(const GateL2Args& a, int g, int ra
             }
             const float rh = rsqrtf(sh / k_h + k_eps);
             const float rm = rsqrtf(sm / k_h + k_eps);
-            const float xh[8] = {
-                round_bf16(h0.x * rh), round_bf16(h0.y * rh),
-                round_bf16(h0.z * rh), round_bf16(h0.w * rh),
-                round_bf16(h1.x * rh), round_bf16(h1.y * rh),
-                round_bf16(h1.z * rh), round_bf16(h1.w * rh),
-            };
-            const float xm[8] = {
-                round_bf16(m0.x * rm), round_bf16(m0.y * rm),
-                round_bf16(m0.z * rm), round_bf16(m0.w * rm),
-                round_bf16(m1.x * rm), round_bf16(m1.y * rm),
-                round_bf16(m1.z * rm), round_bf16(m1.w * rm),
-            };
+            float xh[8], xm[8];
+            round_bf16x8(h0, h1, rh, xh);
+            round_bf16x8(m0, m1, rm, xm);
             float acc[k_rpc];
 #pragma unroll
             for (int r = 0; r < k_rpc; ++r) acc[r] = dot_wd(r, xh, xm);
@@ -1159,7 +1125,7 @@ router_fast_kernel(RouterL2Args rt, uint32_t* __restrict__ cnt_rt) {
         wv[r] = l2::ld_stream<l2::Evict::none>(rt.w + static_cast<std::size_t>(e0 + r) * k_h + col, 0);
     }
 
-    mix_pdl_wait(rt.zero_opaque);
+    pdl_wait_fenced(rt.zero_opaque);
 
     float wf[k_rpc][8];
 #pragma unroll
@@ -1186,21 +1152,34 @@ gates_l2_fused_kernel(GateL2Args a, uint32_t* __restrict__ counters) {
                                       s_rinv, s_last);
 }
 
+template <int Red2Slots, int Red3Slots>
+struct MixSmem {
+    float red1[1];
+    float red2[k_ref_w * Red2Slots];
+    float red3[k_ref_w * Red3Slots];
+};
+
+struct RouterSmem {
+    float red[k_l2_nw * 32];
+    uint32_t s_last;
+};
+
+template <int M>
+struct GateSmem {
+    __align__(16) float gall[M][k_gate_rank];
+    float red[k_l2_nw * 32];
+    float s_rinv[M];
+    uint32_t s_last;
+};
+
 template <int Ns, int Cl, int M>
 __global__ void __launch_bounds__(k_l2_nt)
 mix_router_local_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict__ counters) {
     constexpr int k_rpc = k_experts / Cl;
     __shared__ __align__(16) __nv_bfloat16 sx[M][k_h];
     __shared__ union {
-        struct {
-            float red1[1];
-            float red2[k_ref_w * block_sum_slots<Ns + Ns>()];
-            float red3[k_ref_w * block_sum_slots<1>()];
-        } mix;
-        struct {
-            float red[k_l2_nw * 32];
-            uint32_t s_last;
-        } rt;
+        MixSmem<block_sum_slots<Ns + Ns>(), block_sum_slots<1>()> mix;
+        RouterSmem rt;
     } smem;
 
     const int rank = static_cast<int>(blockIdx.x);
@@ -1237,15 +1216,8 @@ __global__ void __launch_bounds__(k_l2_nt)
 mix_router_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict__ counters) {
     constexpr int k_rpc = k_experts / Cl;
     __shared__ union {
-        struct {
-            float red1[1];
-            float red2[k_ref_w * block_sum_slots<Ns + Ns>()];
-            float red3[k_ref_w * block_sum_slots<1>()];
-        } mix;
-        struct {
-            float red[k_l2_nw * 32];
-            uint32_t s_last;
-        } rt;
+        MixSmem<block_sum_slots<Ns + Ns>(), block_sum_slots<1>()> mix;
+        RouterSmem rt;
     } smem;
 
     const int bid = static_cast<int>(blockIdx.x);
@@ -1256,11 +1228,7 @@ mix_router_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict__ coun
     if (bid < M) {
         mix_token<k_l2_nt, Ns, 1, HasCopies, false, true, false, false>(
             ma, bid, smem.mix.red1, smem.mix.red2, smem.mix.red3);
-        __syncthreads();
-        if (t == 0) {
-            // Release atomic flushes producer b.xm stores to L2 for router consumers.
-            asm volatile("atom.add.release.gpu.global.u32 _, [%0], 1;" :: "l"(cnt_prod) : "memory");
-        }
+        release_prod_counter(cnt_prod);
         return;
     }
 
@@ -1286,21 +1254,11 @@ __global__ void __launch_bounds__(k_l2_nt)
 mix_pair_gates_kernel(MixKernelArgs ma, MixKernelArgs mb, GateL2Args ga,
                       __nv_bfloat16* __restrict__ ws_norm, uint32_t* __restrict__ counters) {
     __shared__ union {
-        struct {
-            float red1[1];
-            float red2[k_ref_w * 32];
-            float red3[k_ref_w * k_max_mix_queries];
-        } mix;
-        struct {
-            __align__(16) float gall[M][k_gate_rank];
-            float red[k_l2_nw * 32];
-            float s_rinv[M];
-            uint32_t s_last;
-        } gate;
+        MixSmem<32, k_max_mix_queries> mix;
+        GateSmem<M> gate;
     } smem;
 
     const int bid = static_cast<int>(blockIdx.x);
-    const int t = static_cast<int>(threadIdx.x);
     const std::size_t slab = static_cast<std::size_t>(M) * k_h;
     uint32_t* cnt_prod = counters + 34;
     uint32_t* cnt_gate_done = counters + 35;
@@ -1316,11 +1274,7 @@ mix_pair_gates_kernel(MixKernelArgs ma, MixKernelArgs mb, GateL2Args ga,
             mix_token<k_l2_nt, 2, 4, false, false, false, true, false>(
                 mb, bid - M, smem.mix.red1, smem.mix.red2, smem.mix.red3, m_dst, m_stride, 3);
         }
-        __syncthreads();
-        if (t == 0) {
-            // Release atomic flushes mixf/msgs/ws_norm stores to L2 for gate consumers.
-            asm volatile("atom.add.release.gpu.global.u32 _, [%0], 1;" :: "l"(cnt_prod) : "memory");
-        }
+        release_prod_counter(cnt_prod);
         return;
     }
 
@@ -1349,17 +1303,8 @@ __global__ void __launch_bounds__(k_l2_nt)
 mix_gate_router_kernel(MixKernelArgs ma, GateL2Args ga, RouterL2Args rt,
                        __nv_bfloat16* __restrict__ ws_norm, uint32_t* __restrict__ counters) {
     __shared__ union {
-        struct {
-            float red1[1];
-            float red2[k_ref_w * block_sum_slots<Ns + Ns>()];
-            float red3[k_ref_w * block_sum_slots<1>()];
-        } mix;
-        struct {
-            __align__(16) float gall[M][k_gate_rank];
-            float red[k_l2_nw * 32];
-            float s_rinv[M];
-            uint32_t s_last;
-        } gate;
+        MixSmem<block_sum_slots<Ns + Ns>(), block_sum_slots<1>()> mix;
+        GateSmem<M> gate;
     } smem;
 
     const int bid = static_cast<int>(blockIdx.x);
@@ -1370,10 +1315,7 @@ mix_gate_router_kernel(MixKernelArgs ma, GateL2Args ga, RouterL2Args rt,
     if (bid < M) {
         mix_token<k_l2_nt, Ns, 1, HasCopies, false, false, true, false>(
             ma, bid, smem.mix.red1, smem.mix.red2, smem.mix.red3, ws_norm, slab, 1);
-        __syncthreads();
-        if (t == 0) {
-            asm volatile("atom.add.release.gpu.global.u32 _, [%0], 1;" :: "l"(cnt_prod) : "memory");
-        }
+        release_prod_counter(cnt_prod);
         return;
     }
 
@@ -1382,7 +1324,7 @@ mix_gate_router_kernel(MixKernelArgs ma, GateL2Args ga, RouterL2Args rt,
         const int warp = t >> 5;
         const int lane = t & 31;
         const int col = t * 8;
-        mix_pdl_wait(ga.zero_opaque);
+        pdl_wait_fenced(ga.zero_opaque);
         const std::size_t off = static_cast<std::size_t>(m) * k_h + col;
         const float4 m0 = *reinterpret_cast<const float4*>(ga.msg + off);
         const float4 m1 = *reinterpret_cast<const float4*>(ga.msg + off + 4);
@@ -1395,10 +1337,7 @@ mix_gate_router_kernel(MixKernelArgs ma, GateL2Args ga, RouterL2Args rt,
         __nv_bfloat16* dst = ws_norm + slab + off;
         store_bf16x4(dst, scale4(m0, rm));
         store_bf16x4(dst + 4, scale4(m1, rm));
-        __syncthreads();
-        if (t == 0) {
-            asm volatile("atom.add.release.gpu.global.u32 _, [%0], 1;" :: "l"(cnt_prod) : "memory");
-        }
+        release_prod_counter(cnt_prod);
         return;
     }
 
@@ -1415,44 +1354,24 @@ bool has_mix_edit(const MixKernelArgs& a) noexcept {
 }
 
 template <int Ns, int Q>
-void launch_mix_prefill(int m, const MixKernelArgs& a, Stream stream) {
-    const unsigned grid = static_cast<unsigned>(m);
-    const bool has_bf16 = a.out_bf16 != nullptr;
-    const bool has_f32 = a.out_f32 != nullptr;
-    if (has_bf16 && has_f32) {
-        launch_dense(mix_prefill_kernel<Ns, Q, true, true>, dim3(grid), k_mix_t_pf, 0, 1, false,
-                     false, stream, a);
-    } else if (has_bf16) {
-        launch_dense(mix_prefill_kernel<Ns, Q, true, false>, dim3(grid), k_mix_t_pf, 0, 1, false,
-                     false, stream, a);
-    } else if (has_f32) {
-        launch_dense(mix_prefill_kernel<Ns, Q, false, true>, dim3(grid), k_mix_t_pf, 0, 1, false,
-                     false, stream, a);
-    } else {
-        launch_dense(mix_prefill_kernel<Ns, Q, false, false>, dim3(grid), k_mix_t_pf, 0, 1, false,
-                     false, stream, a);
-    }
-}
-
-template <int Ns, int Q>
 void launch_mix_ns_q(int m, const MixKernelArgs& a, bool use_pdl, Stream stream) {
     const bool has_copies = a.copies[0].dst != nullptr || a.copies[1].dst != nullptr;
     const bool has_edit = has_mix_edit(a);
     if (m > k_max_decode_m && !has_copies && !has_edit && !a.new_bf16 && !a.out_copy) {
-        launch_mix_prefill<Ns, Q>(m, a, stream);
+        dispatch_bool(a.out_bf16 != nullptr, [&](auto bf16_t) {
+            dispatch_bool(a.out_f32 != nullptr, [&](auto f32_t) {
+                launch_dense(mix_prefill_kernel<Ns, Q, decltype(bf16_t)::value, decltype(f32_t)::value>,
+                             dim3(static_cast<unsigned>(m)), k_mix_t_pf, 0, 1, false, false, stream, a);
+            });
+        });
         return;
     }
-    auto go = [&](auto c_tag, auto e_tag) {
-        launch_dense(mix_kernel<Ns, Q, decltype(c_tag)::value, decltype(e_tag)::value>,
-                     dim3(static_cast<unsigned>(m)), k_mix_t_dec, 0, 1, false, use_pdl, stream, a);
-    };
-    if (has_edit) {
-        if (has_copies) go(std::true_type{}, std::true_type{});
-        else go(std::false_type{}, std::true_type{});
-    } else {
-        if (has_copies) go(std::true_type{}, std::false_type{});
-        else go(std::false_type{}, std::false_type{});
-    }
+    dispatch_bool(has_copies, [&](auto c_tag) {
+        dispatch_bool(has_edit, [&](auto e_tag) {
+            launch_dense(mix_kernel<Ns, Q, decltype(c_tag)::value, decltype(e_tag)::value>,
+                         dim3(static_cast<unsigned>(m)), k_mix_t_dec, 0, 1, false, use_pdl, stream, a);
+        });
+    });
 }
 
 template <int Ns>
@@ -1610,7 +1529,7 @@ void launch_mix_router_m(int ns, const MixKernelArgs& ma, const RouterL2Args& rt
                          uint32_t* counters, bool use_pdl, Stream stream) {
     constexpr int k_cl = 32;
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
-    auto run = [&](auto hc_c) {
+    dispatch_bool(has_copies, [&](auto hc_c) {
         constexpr bool k_hc = decltype(hc_c)::value;
         dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
             constexpr int k_ns = decltype(ns_c)::value;
@@ -1623,9 +1542,7 @@ void launch_mix_router_m(int ns, const MixKernelArgs& ma, const RouterL2Args& rt
                              stream, ma, rt, counters);
             }
         });
-    };
-    if (has_copies) run(std::true_type{});
-    else run(std::false_type{});
+    });
 }
 
 template <int M>
@@ -1666,7 +1583,7 @@ void launch_mix_gate_router_m(int ns, const MixKernelArgs& ma, const GateL2Args&
     constexpr int k_b = 32;
     const dim3 grid(static_cast<unsigned>(2 * M + k_b));
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
-    auto run = [&](auto hc_c) {
+    dispatch_bool(has_copies, [&](auto hc_c) {
         constexpr bool k_hc = decltype(hc_c)::value;
         dispatch_ns(ns, "dense::mix_gate_router: invalid nblocks", [&](auto ns_c) {
             constexpr int k_ns = decltype(ns_c)::value;
@@ -1677,9 +1594,7 @@ void launch_mix_gate_router_m(int ns, const MixKernelArgs& ma, const GateL2Args&
                 SEPPIA_CHECK(false, "dense::mix_gate_router: invalid nblocks");
             }
         });
-    };
-    if (has_copies) run(std::true_type{});
-    else run(std::false_type{});
+    });
 }
 
 // Explicit __fadd_rn/__fmul_rn and ATen BW = 512 / last_pow2(M) tree preserve bit-exact embed RMS norm.
@@ -1823,20 +1738,17 @@ void launch_router_fast_l2(const Router& args, bool use_pdl, Stream stream) {
 void launch_gates_l2_fused(const Gates& args, int l2_b, bool use_pdl, Stream stream) {
     const GateL2Args a = make_gate_l2_args(args);
     uint32_t* counters = args.workspace.counters;
-    auto go = [&](auto mc) {
-        constexpr int MM = decltype(mc)::value;
-        if (l2_b == 64) {
-            launch_dense(gates_l2_fused_kernel<64, MM>, dim3(static_cast<unsigned>(args.num_gates * 64)),
-                         k_l2_nt, 0, 1, false, use_pdl, stream, a, counters);
-        } else if (l2_b == 32) {
-            launch_dense(gates_l2_fused_kernel<32, MM>, dim3(static_cast<unsigned>(args.num_gates * 32)),
-                         k_l2_nt, 0, 1, false, use_pdl, stream, a, counters);
-        } else {
-            launch_dense(gates_l2_fused_kernel<16, MM>, dim3(static_cast<unsigned>(args.num_gates * 16)),
-                         k_l2_nt, 0, 1, false, use_pdl, stream, a, counters);
-        }
-    };
-    dispatch_m(args.m, "dense::gates: m must be in 1..8", go);
+    dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
+        auto launch_b = [&](auto bc) {
+            constexpr int k_b = decltype(bc)::value;
+            launch_dense(gates_l2_fused_kernel<k_b, decltype(mc)::value>,
+                         dim3(static_cast<unsigned>(args.num_gates * k_b)), k_l2_nt, 0, 1, false,
+                         use_pdl, stream, a, counters);
+        };
+        if (l2_b == 64) launch_b(std::integral_constant<int, 64>{});
+        else if (l2_b == 32) launch_b(std::integral_constant<int, 32>{});
+        else launch_b(std::integral_constant<int, 16>{});
+    });
 }
 
 }  // namespace detail
@@ -1977,19 +1889,15 @@ void embed(const int64_t* tokens, int m, const void* table_bf16, const float* no
     SEPPIA_CHECK(m >= 1 && tokens && table_bf16 && norm_w && out, "dense::embed: invalid argument");
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
     const auto* tbl = static_cast<const __nv_bfloat16*>(table_bf16);
-    if (m == 1) {
-        launch_dense(embed_bf16_kernel<512>, dim3(static_cast<unsigned>(m)), 512, 0, 1, false,
+    auto go = [&](auto bw_c) {
+        constexpr int k_bw = decltype(bw_c)::value;
+        launch_dense(embed_bf16_kernel<k_bw>, dim3(static_cast<unsigned>(m)), k_bw, 0, 1, false,
                      use_pdl, stream, tokens, tbl, norm_w, out);
-    } else if (m < 4) {
-        launch_dense(embed_bf16_kernel<256>, dim3(static_cast<unsigned>(m)), 256, 0, 1, false,
-                     use_pdl, stream, tokens, tbl, norm_w, out);
-    } else if (m < 8) {
-        launch_dense(embed_bf16_kernel<128>, dim3(static_cast<unsigned>(m)), 128, 0, 1, false,
-                     use_pdl, stream, tokens, tbl, norm_w, out);
-    } else {
-        launch_dense(embed_bf16_kernel<64>, dim3(static_cast<unsigned>(m)), 64, 0, 1, false,
-                     use_pdl, stream, tokens, tbl, norm_w, out);
-    }
+    };
+    if (m == 1) go(std::integral_constant<int, 512>{});
+    else if (m < 4) go(std::integral_constant<int, 256>{});
+    else if (m < 8) go(std::integral_constant<int, 128>{});
+    else go(std::integral_constant<int, 64>{});
 }
 
 void embed(const int64_t* tokens, int m, const weights::Dense& table, const float* norm_w,
@@ -2002,47 +1910,17 @@ void embed(const int64_t* tokens, int m, const weights::Dense& table, const floa
     }
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
     const dim3 grid(static_cast<unsigned>(m));
-    switch (table.format) {
-        case weights::DenseFormat::fp8:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::fp8>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::int8:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::int8>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::int4:
-            SEPPIA_CHECK(table.group_elems == 128 && table.scales != nullptr, "dense::embed int4: requires group_elems == 128");
-            launch_dense(embed_quant_kernel<weights::DenseFormat::int4>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::q4_0:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::q4_0>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::q5_0:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::q5_0>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::q8_0:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::q8_0>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::q4_k:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::q4_k>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::q5_k:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::q5_k>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::q6_k:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::q6_k>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::iq4_nl:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::iq4_nl>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::iq4_xs:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::iq4_xs>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        case weights::DenseFormat::mxfp4:
-            launch_dense(embed_quant_kernel<weights::DenseFormat::mxfp4>, grid, 256, 0, 1, false, use_pdl, stream, tokens, table, norm_w, out);
-            break;
-        default:
-            SEPPIA_CHECK(false, "dense::embed(Dense): unsupported format");
-    }
+    dispatch_dense_format(table.format, "dense::embed(Dense): unsupported format", [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
+        if constexpr (k_fmt != weights::DenseFormat::bf16) {
+            if constexpr (k_fmt == weights::DenseFormat::int4) {
+                SEPPIA_CHECK(table.group_elems == 128 && table.scales != nullptr,
+                             "dense::embed int4: requires group_elems == 128");
+            }
+            launch_dense(embed_quant_kernel<k_fmt>, grid, 256, 0, 1, false, use_pdl, stream, tokens,
+                         table, norm_w, out);
+        }
+    });
 }
 
 }  // namespace seppia::kernels::dense

@@ -134,6 +134,15 @@ __device__ __forceinline__ float finish_b16_dot(int32_t v, float delta) {
     return delta * static_cast<float>(k_b16_bias - 2 * v);
 }
 
+__device__ __forceinline__ void mma_b16_accum(const uint32_t (&a)[4], uint4 bp, int t,
+                                              int32_t& acc_a, int32_t& acc_b) {
+    int32_t dlo[4] = {0, 0, 0, 0}, dhi[4] = {0, 0, 0, 0};
+    mma_m16n8k256_b1_xor(dlo, a, bp.x, bp.y);
+    mma_m16n8k256_b1_xor(dhi, a, bp.z, bp.w);
+    acc_a += fold_b16_lane(dlo, dhi, 0, t);
+    acc_b += fold_b16_lane(dlo, dhi, 2, t);
+}
+
 template <weights::DenseFormat Fmt>
 __device__ __forceinline__ float exact_scale(const float* __restrict__ w_scales, int row) {
     if constexpr (Fmt == weights::DenseFormat::bf16) {
@@ -715,25 +724,18 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float4* __re
         const float d0b = finish_b16_dot(fold_b16_lane(c0_lo, c0_hi, 2, t), dlt);
         const float d1b = finish_b16_dot(fold_b16_lane(c1_lo, c1_hi, 2, t), dlt);
 
-        if (t == 0 && ra < rows) {
-            const float2 m2 = __ldg(meta2b + ra);
-            const float4 m3 = __ldg(meta012 + ra);
-            const float e2 = fmaf(m2.x, d0a, m2.y * d1a);
-            est_buf[ra] = e2;
-            est3_part[ra] = fmaf(m3.x, d0a, m3.y * d1a);
+        if ((t == 0 && ra < rows) || (t == 1 && rb < rows)) {
+            const int r = (t == 0) ? ra : rb;
+            const float d0 = (t == 0) ? d0a : d0b;
+            const float d1 = (t == 0) ? d1a : d1b;
+            const float2 m2 = __ldg(meta2b + r);
+            const float4 m3 = __ldg(meta012 + r);
+            const float e2 = fmaf(m2.x, d0, m2.y * d1);
+            est_buf[r] = e2;
+            est3_part[r] = fmaf(m3.x, d0, m3.y * d1);
             if (e2 > best_e) {
                 best_e = e2;
-                best_r = ra;
-            }
-        } else if (t == 1 && rb < rows) {
-            const float2 m2 = __ldg(meta2b + rb);
-            const float4 m3 = __ldg(meta012 + rb);
-            const float e2 = fmaf(m2.x, d0b, m2.y * d1b);
-            est_buf[rb] = e2;
-            est3_part[rb] = fmaf(m3.x, d0b, m3.y * d1b);
-            if (e2 > best_e) {
-                best_e = e2;
-                best_r = rb;
+                best_r = r;
             }
         }
     }
@@ -758,12 +760,8 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
     __shared__ float warp_e[k_m_cap][8];
     __shared__ int32_t warp_r[k_m_cap][8];
 
-    const int n_b = m_count * k_k_tiles * 32;
-    const auto* b_src = reinterpret_cast<const uint4*>(&hdr->b_planes[0][0][0]);
-    auto* b_dst = reinterpret_cast<uint4*>(&b_smem[0][0][0]);
-    for (int i = threadIdx.x; i < n_b; i += 256) b_dst[i] = b_src[i];
     if (static_cast<int>(threadIdx.x) < m_count) delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
-    __syncthreads();
+    load_b_smem(hdr, m_count, &b_smem[0][0][0]);
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -821,25 +819,9 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
             for (int m = 0; m < k_m_cap; ++m) {
                 if (m < m_count) {
                     const uint4 bp = b_smem[m][kt][lane];
-                    int32_t dlo[4] = {0, 0, 0, 0}, dhi[4] = {0, 0, 0, 0};
-                    mma_m16n8k256_b1_xor(dlo, a0, bp.x, bp.y);
-                    mma_m16n8k256_b1_xor(dhi, a0, bp.z, bp.w);
-                    acc0a[m] += fold_b16_lane(dlo, dhi, 0, t);
-                    acc0b[m] += fold_b16_lane(dlo, dhi, 2, t);
-
-                    dlo[0] = dlo[1] = dlo[2] = dlo[3] = 0;
-                    dhi[0] = dhi[1] = dhi[2] = dhi[3] = 0;
-                    mma_m16n8k256_b1_xor(dlo, a1, bp.x, bp.y);
-                    mma_m16n8k256_b1_xor(dhi, a1, bp.z, bp.w);
-                    acc1a[m] += fold_b16_lane(dlo, dhi, 0, t);
-                    acc1b[m] += fold_b16_lane(dlo, dhi, 2, t);
-
-                    dlo[0] = dlo[1] = dlo[2] = dlo[3] = 0;
-                    dhi[0] = dhi[1] = dhi[2] = dhi[3] = 0;
-                    mma_m16n8k256_b1_xor(dlo, a2, bp.x, bp.y);
-                    mma_m16n8k256_b1_xor(dhi, a2, bp.z, bp.w);
-                    acc2a[m] += fold_b16_lane(dlo, dhi, 0, t);
-                    acc2b[m] += fold_b16_lane(dlo, dhi, 2, t);
+                    mma_b16_accum(a0, bp, t, acc0a[m], acc0b[m]);
+                    mma_b16_accum(a1, bp, t, acc1a[m], acc1b[m]);
+                    mma_b16_accum(a2, bp, t, acc2a[m], acc2b[m]);
                 }
             }
         }
@@ -858,19 +840,17 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
                 const float d1b = finish_b16_dot(acc1b[m], dlt);
                 const float d2b = finish_b16_dot(acc2b[m], dlt);
 
-                if (t == 0 && la) {
-                    const float e = fmaf(ma.x, d0a, fmaf(ma.y, d1a, ma.z * d2a));
-                    est_buf[static_cast<std::size_t>(ra) * m_count + m] = e;
+                if ((t == 0 && la) || (t == 1 && lb)) {
+                    const int r = (t == 0) ? ra : rb;
+                    const float4 mf = (t == 0) ? ma : mb;
+                    const float d0 = (t == 0) ? d0a : d0b;
+                    const float d1 = (t == 0) ? d1a : d1b;
+                    const float d2 = (t == 0) ? d2a : d2b;
+                    const float e = fmaf(mf.x, d0, fmaf(mf.y, d1, mf.z * d2));
+                    est_buf[static_cast<std::size_t>(r) * m_count + m] = e;
                     if (e > best_e[m]) {
                         best_e[m] = e;
-                        best_r[m] = ra;
-                    }
-                } else if (t == 1 && lb) {
-                    const float e = fmaf(mb.x, d0b, fmaf(mb.y, d1b, mb.z * d2b));
-                    est_buf[static_cast<std::size_t>(rb) * m_count + m] = e;
-                    if (e > best_e[m]) {
-                        best_e[m] = e;
-                        best_r[m] = rb;
+                        best_r[m] = r;
                     }
                 }
             }
@@ -917,22 +897,14 @@ seed_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, const uint8_t* __res
         if (lane == 0) sel_rows[0] = 0;
         for (int k = 1; k < k_seed_top; ++k) {
             float bv = -CUDART_INF_F;
-            int bj = -1;
+            int32_t bj = -1;
             for (int j = lane; j < k_pass1_ctas; j += 32) {
                 if (cand_row[j] > 0 && cand_est[j] > bv) {
                     bv = cand_est[j];
                     bj = j;
                 }
             }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-                const int oj = __shfl_xor_sync(0xFFFFFFFFu, bj, off);
-                if (ov > bv || (ov == bv && oj >= 0 && (bj < 0 || oj < bj))) {
-                    bv = ov;
-                    bj = oj;
-                }
-            }
+            warp_reduce_best(bv, bj);
             if (lane == 0) {
                 if (bj >= 0) {
                     sel_rows[k] = cand_row[bj];
@@ -1124,10 +1096,6 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
     __shared__ float heps_s[k_m_cap];
     __shared__ float thr_s[k_m_cap];
 
-    const int n_b = m_count * k_k_tiles * 32;
-    const auto* b_src = reinterpret_cast<const uint4*>(&hdr->b_planes[0][0][0]);
-    auto* b_dst = reinterpret_cast<uint4*>(&b_smem[0][0][0]);
-    for (int i = threadIdx.x; i < n_b; i += 256) b_dst[i] = b_src[i];
     if (static_cast<int>(threadIdx.x) < m_count) {
         const int m = threadIdx.x;
         delta_s[m] = hdr->h_delta[m];
@@ -1135,7 +1103,7 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
         heps_s[m] = hdr->h_err_eps[m];
         thr_s[m] = hdr->thresh_raw[m];
     }
-    __syncthreads();
+    load_b_smem(hdr, m_count, &b_smem[0][0][0]);
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1186,12 +1154,7 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
 #pragma unroll
                 for (int m = 0; m < k_m_cap; ++m) {
                     if ((tile_mask & (1u << m)) != 0u) {
-                        const uint4 bp = b_smem[m][kt][lane];
-                        int32_t dlo[4] = {0, 0, 0, 0}, dhi[4] = {0, 0, 0, 0};
-                        mma_m16n8k256_b1_xor(dlo, a3, bp.x, bp.y);
-                        mma_m16n8k256_b1_xor(dhi, a3, bp.z, bp.w);
-                        acc_a[m] += fold_b16_lane(dlo, dhi, 0, t);
-                        acc_b[m] += fold_b16_lane(dlo, dhi, 2, t);
+                        mma_b16_accum(a3, b_smem[m][kt][lane], t, acc_a[m], acc_b[m]);
                     }
                 }
             }
@@ -1340,29 +1303,20 @@ void launch_pipeline(const __nv_bfloat16* x_bf16, int m, const weights::Dense& w
 
         launch_refine3<1>(1, idx, sv, stream);
     } else {
-        if (m == 2) {
-            launch_pass1_m<2>(m, idx, sv, stream);
-        } else if (m <= 4) {
-            launch_pass1_m<4>(m, idx, sv, stream);
-        } else {
-            launch_pass1_m<8>(m, idx, sv, stream);
-        }
-
-        seed_exact_kernel<Fmt><<<static_cast<unsigned>(m), 256, 0, stream>>>(
-            x_bf16, w_data, w_scales, rows, sv.hdr);
-        CUDA_CHECK(cudaGetLastError());
-
-        filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
-            idx.r3_w, sv.est, m, rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
-        CUDA_CHECK(cudaGetLastError());
-
-        if (m == 2) {
-            launch_refine3<2>(m, idx, sv, stream);
-        } else if (m <= 4) {
-            launch_refine3<4>(m, idx, sv, stream);
-        } else {
-            launch_refine3<8>(m, idx, sv, stream);
-        }
+        auto run_multi = [&](auto cap) {
+            constexpr int k_cap = decltype(cap)::value;
+            launch_pass1_m<k_cap>(m, idx, sv, stream);
+            seed_exact_kernel<Fmt><<<static_cast<unsigned>(m), 256, 0, stream>>>(
+                x_bf16, w_data, w_scales, rows, sv.hdr);
+            CUDA_CHECK(cudaGetLastError());
+            filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
+                idx.r3_w, sv.est, m, rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
+            CUDA_CHECK(cudaGetLastError());
+            launch_refine3<k_cap>(m, idx, sv, stream);
+        };
+        if (m == 2) run_multi(std::integral_constant<int, 2>{});
+        else if (m <= 4) run_multi(std::integral_constant<int, 4>{});
+        else run_multi(std::integral_constant<int, 8>{});
     }
 
     verify_finalize_kernel<Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
