@@ -545,7 +545,8 @@ __global__ void __launch_bounds__(256, 2)
                          const int32_t* __restrict__ cand_row, uint16_t* state, uint16_t* latent,
                          float* cand_logits, uint64_t* picks, int32_t* prev_cand,
                          float* draft_logits, int logits_stride_elems, int32_t* tokens,
-                         float* confidences, float* qstats, Params* p, uint32_t* bar) {
+                         float* confidences, float* qstats, Params* p, uint32_t* bar,
+                         float min_confidence) {
     __shared__ uint64_t sh_pick[8];
     __shared__ float scratch[33];
     __shared__ uint32_t sh_gen;
@@ -686,7 +687,8 @@ __global__ void __launch_bounds__(256, 2)
             qs = block_reduce_sum(qsum, scratch);
         }
         if (t == 0) {
-            confidences[i] = 1.0f / s_all;
+            const float prob = 1.0f / s_all;
+            confidences[i] = min_confidence >= 0.0f ? (prob > min_confidence ? 1.0f : 0.0f) : prob;
             qstats[2 * i] = qm;
             qstats[2 * i + 1] = qs;
             const int best_k = static_cast<int>(unpack_argmax_index(picks[i]));
@@ -796,7 +798,7 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    uint16_t* latent_bf16, float* cand_logits, uint64_t* picks, int32_t* prev_cand,
                    float* draft_logits, int logits_stride_elems, int32_t* tokens,
                    float* confidences, float* qstats, Params* p, uint32_t* barrier_ws,
-                   int grid_ctas, Stream stream, bool enable_pdl) {
+                   int grid_ctas, Stream stream, bool enable_pdl, float min_confidence) {
     SEPPIA_CHECK(grid_ctas >= 32 && grid_ctas <= 128 && (grid_ctas % 32) == 0,
                  "draft::markov_decode: grid_ctas must be a multiple of 32 in [32, 128]");
     SEPPIA_CHECK(logits_stride_elems >= k_candidates && (logits_stride_elems % 4) == 0,
@@ -821,13 +823,13 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w,
                    fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16, latent_bf16,
                    cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
-                   confidences, qstats, p, barrier_ws);
+                   confidences, qstats, p, barrier_ws, min_confidence);
     } else {
         launch_pdl(markov_decode_kernel<false>, grid, block, stream, enable_pdl, rnn_w_bf16,
                    rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w,
                    fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16, latent_bf16,
                    cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
-                   confidences, qstats, p, barrier_ws);
+                   confidences, qstats, p, barrier_ws, min_confidence);
     }
 }
 

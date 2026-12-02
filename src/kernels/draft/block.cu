@@ -76,8 +76,9 @@ __device__ __forceinline__ float norm_rope_head(float x, const uint16_t* __restr
     const float inv =
         powf(k_rope_theta, (-static_cast<float>(i) * 2.0f) / static_cast<float>(k_head_dim));
     const float ang = __fmul_rn(static_cast<float>(pos), inv);
-    const float c = cosf(ang);
-    const float s = sinf(ang);
+    float s = 0.0f;
+    float c = 0.0f;
+    sincosf(ang, &s, &c);
     const float x1 = pair[i];
     const float x2 = pair[i + half];
     const float o = d < half ? __fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s))

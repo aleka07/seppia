@@ -272,7 +272,8 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    uint16_t* latent_bf16, float* cand_logits, uint64_t* picks, int32_t* prev_cand,
                    float* draft_logits, int logits_stride_elems, int32_t* tokens,
                    float* confidences, float* qstats, Params* p, uint32_t* barrier_ws,
-                   int grid_ctas, Stream stream, bool enable_pdl = false);
+                   int grid_ctas, Stream stream, bool enable_pdl = false,
+                   float min_confidence = -1.0f);
 
 void fold_head(const void* unembed, const float* unembed_scales, int rows,
                const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,

@@ -45,6 +45,7 @@ constexpr std::size_t k_checkpoint_head_bytes =
 constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
 constexpr std::size_t k_heap_va_reserve_bytes = std::size_t{2} << 30;
 constexpr int k_special_token_begin = 199990;
+constexpr float k_default_min_confidence = 0.8f;
 
 constexpr std::size_t k_note_ids_off = 0;
 constexpr std::size_t k_note_ids_bytes = std::size_t(k_note_stage_tokens) * sizeof(int32_t);
@@ -205,6 +206,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
         facts_.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
     paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
     enable_pdl_ = paths_.pdl == gpu::PdlMode::on;
+    min_confidence_ = settings.min_confidence;
 
     heap_.reserve(k_heap_va_reserve_bytes);
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
@@ -856,39 +858,6 @@ std::size_t Dspark::checkpoint_total_bytes() const noexcept {
     return k_checkpoint_head_bytes + 2 * std::size_t(ctx_) * k_global_slot_bytes;
 }
 
-void Dspark::run_commit_piece(const uint16_t* taps_bf16_dev, int rows, int row0,
-                              bool is_last_piece, Stream stream) {
-    for (int l = 0; l < kd::k_layers; ++l) {
-        const Layer& L = layers_[static_cast<std::size_t>(l)];
-        kd::mix_rmsnorm(taps_bf16_dev, rows, alpha_ + 4 * l, L.ctx_norm, ctx_c_, stream,
-                        enable_pdl_);
-        const uint16_t* wkv = L.wkv_ctx;
-        if (wkv == nullptr) {
-            const int r0 = l * 2 * kd::k_kv_dim;
-            if (use_int4_) {
-                kd::dequant_int4_g64_rows(wkv_all_i4_, r0, 2 * kd::k_kv_dim, wkv_tmp_, stream);
-            } else {
-                weights::Dense slice = wkv_all_;
-                slice.data = static_cast<const uint8_t*>(wkv_all_.data) + std::size_t(r0) * k_hidden;
-                slice.scales = static_cast<const float*>(wkv_all_.scales) + r0;
-                slice.rows = 2 * kd::k_kv_dim;
-                kdense::dequant_rows(slice, wkv_tmp_, stream);
-            }
-            wkv = wkv_tmp_;
-        }
-        kd::bf16_gemm(ctx_c_, rows, wkv, 2 * kd::k_kv_dim, k_hidden, ctx_kv_, blas_ws_,
-                      k_blas_ws_bytes, stream);
-        const int ring_slots = is_local_layer(l) ? kd::k_window : ctx_;
-        kd::ctx_kv_store(ctx_kv_, rows, params_, row0, rows - std::min(rows, ring_slots),
-                         L.k_norm_ctx, L.k_ctx, L.v_ctx, !is_local_layer(l) && k_global_fp8,
-                         ring_slots, L.ctx_pos, stream, enable_pdl_);
-    }
-    if (is_last_piece) {
-        kd::mix_rmsnorm(taps_bf16_dev + std::size_t(rows - 1) * 4 * k_hidden, 1, alpha_ + 12,
-                        f_norm_, f_rnn_, stream, enable_pdl_);
-    }
-}
-
 void Dspark::run_small_commit(Stream stream) {
     kd::commit_mix(params_, alpha_, ctx_layers_, f_norm_, commit_xin_, f_rnn_, stream, enable_pdl_);
     if (use_int4_) {
@@ -912,11 +881,39 @@ void Dspark::commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos,
         }
     } else {
         kd::set_commit_start(params_, start_pos, stream);
-        for (int r0 = 0; r0 < rows; r0 += k_commit_piece) {
-            const int take = std::min(k_commit_piece, rows - r0);
-            run_commit_piece(taps_bf16_dev + std::size_t(r0) * 4 * k_hidden, take, r0,
-                             r0 + take == rows, stream);
+        for (int l = 0; l < kd::k_layers; ++l) {
+            const Layer& L = layers_[static_cast<std::size_t>(l)];
+            const uint16_t* wkv = L.wkv_ctx;
+            if (wkv == nullptr) {
+                const int w0 = l * 2 * kd::k_kv_dim;
+                if (use_int4_) {
+                    kd::dequant_int4_g64_rows(wkv_all_i4_, w0, 2 * kd::k_kv_dim, wkv_tmp_, stream);
+                } else {
+                    weights::Dense slice = wkv_all_;
+                    slice.data =
+                        static_cast<const uint8_t*>(wkv_all_.data) + std::size_t(w0) * k_hidden;
+                    slice.scales = static_cast<const float*>(wkv_all_.scales) + w0;
+                    slice.rows = 2 * kd::k_kv_dim;
+                    kdense::dequant_rows(slice, wkv_tmp_, stream);
+                }
+                wkv = wkv_tmp_;
+            }
+            const int ring_slots = is_local_layer(l) ? kd::k_window : ctx_;
+            const int first_keep = is_local_layer(l) ? std::max(0, rows - ring_slots) : 0;
+            for (int r0 = first_keep; r0 < rows; r0 += k_commit_piece) {
+                const int take = std::min(k_commit_piece, rows - r0);
+                kd::mix_rmsnorm(taps_bf16_dev + std::size_t(r0) * 4 * k_hidden, take,
+                                alpha_ + 4 * l, L.ctx_norm, ctx_c_, stream, enable_pdl_);
+                kd::bf16_gemm(ctx_c_, take, wkv, 2 * kd::k_kv_dim, k_hidden, ctx_kv_, blas_ws_,
+                              k_blas_ws_bytes, stream);
+                kd::ctx_kv_store(ctx_kv_, take, params_, r0, take - std::min(take, ring_slots),
+                                 L.k_norm_ctx, L.k_ctx, L.v_ctx,
+                                 !is_local_layer(l) && k_global_fp8, ring_slots, L.ctx_pos, stream,
+                                 enable_pdl_);
+            }
         }
+        kd::mix_rmsnorm(taps_bf16_dev + std::size_t(rows - 1) * 4 * k_hidden, 1, alpha_ + 12,
+                        f_norm_, f_rnn_, stream, enable_pdl_);
     }
     mark_global_written(start_pos, start_pos + rows);
     length_ = start_pos + rows;
@@ -927,6 +924,70 @@ void Dspark::run_draft(int bucket, Stream stream) {
                     mask_embed_, layers_[0].in_norm, params_, res_, xn_, picks_, stream,
                     enable_pdl_);
     run_layers(bucket, stream);
+}
+
+void Dspark::run_advance(int bucket, Stream stream) {
+    kd::round_begin(params_, round_, alpha_, ctx_layers_, f_norm_,
+                    static_cast<const uint16_t*>(shared_.embed.data), shared_.embed_norm_dev,
+                    mask_embed_, layers_[0].in_norm, commit_xin_, f_rnn_, res_, xn_, picks_, stream,
+                    enable_pdl_);
+    if (use_int4_) {
+        kd::gemv_int4_g64(commit_xin_, wkv_all_i4_, commit_kv_, 3, stream, enable_pdl_);
+    } else {
+        kdense::proj(commit_xin_, k_block, wkv_all_, seg_kv_, 3, commit_kv_, facts_, paths_, stream);
+    }
+    kd::commit_store(commit_kv_, params_, ctx_layers_, stream, enable_pdl_);
+    run_layers(bucket, stream);
+}
+
+bool Dspark::has_round_binding(const kd::RoundInputs& in) const noexcept {
+    if (!round_bound_ || round_.num_widths != in.num_widths || round_.width_dev != in.width_dev ||
+        round_.accepted_dev != in.accepted_dev || round_.next_greedy_dev != in.next_greedy_dev ||
+        round_.next_sampled_dev != in.next_sampled_dev) {
+        return false;
+    }
+    for (int i = 0; i < in.num_widths; ++i) {
+        if (round_.widths[i] != in.widths[i] || round_.taps_bf16[i] != in.taps_bf16[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Dspark::bind_round(const kd::RoundInputs& in, Stream stream) {
+    SEPPIA_CHECK(in.num_widths >= 1 && in.num_widths <= 3,
+                 "draft::dspark::bind_round: invalid width count");
+    advance_graphs_.clear();
+    round_ = in;
+    round_bound_ = true;
+    if (!use_cuda_graphs_) return;
+    for (const auto& [b, g] : draft_graphs_) {
+        (void)g;
+        cuda::Graph ag;
+        ag.capture(stream, [&] { run_advance(b, stream); });
+        ag.instantiate(stream);
+        advance_graphs_.emplace(b, std::move(ag));
+    }
+    cuda::sync_setup(stream);
+}
+
+Proposal Dspark::advance_device(int round_start_pos, Stream stream) {
+    last_stream_ = stream;
+    SEPPIA_CHECK(round_bound_, "draft::dspark::advance_device: round not bound");
+    mark_global_written(round_start_pos, round_start_pos + 2 * k_block);
+    const int bucket = bucket_for(round_start_pos + k_block);
+    if (const auto it = advance_graphs_.find(bucket); it != advance_graphs_.end()) {
+        it->second.launch(stream);
+    } else {
+        run_advance(bucket, stream);
+    }
+    return make_proposal();
+}
+
+void Dspark::finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) {
+    last_stream_ = stream;
+    length_ += committed_rows;
+    if (!tokens.empty()) note_tokens(tokens, stream);
 }
 
 void Dspark::run_layers(int bucket, Stream stream) {
@@ -969,7 +1030,10 @@ void Dspark::run_layers(int bucket, Stream stream) {
     kd::markov_decode(rnn_w_, rnn_b_, w1_rows_, w1_anchor, tok_to_row_, part_, fold_w_, fold_s_,
                       fold_b_, cand_val_, cand_idx_, cand_row_, state_, latent_, cand_logits_,
                       picks_, prev_cand_, draft_logits_, k_logits_stride_elems, tokens_, conf_,
-                      qstats_, params_, markov_bar_, markov_grid_ctas_, stream, enable_pdl_);
+                      qstats_, params_, markov_bar_, markov_grid_ctas_, stream, enable_pdl_,
+                      std::fabs(min_confidence_ - k_default_min_confidence) > 1e-6f
+                          ? min_confidence_
+                          : -1.0f);
 }
 
 void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,

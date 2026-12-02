@@ -63,6 +63,10 @@ class Dspark final : public Drafter {
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const float* qstats_dev() const noexcept { return qstats_; }
+    bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept;
+    void bind_round(const kernels::draft::RoundInputs& in, Stream stream);
+    Proposal advance_device(int round_start_pos, Stream stream);
+    void finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream);
 
   private:
     struct Layer {
@@ -91,10 +95,9 @@ class Dspark final : public Drafter {
     void capture_graphs(Stream stream);
     void ensure_seed(uint64_t seed, Stream stream);
     void commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
-    void run_commit_piece(const uint16_t* taps_bf16_dev, int rows, int row0, bool is_last_piece,
-                          Stream stream);
     void run_small_commit(Stream stream);
     void run_draft(int bucket, Stream stream);
+    void run_advance(int bucket, Stream stream);
     void run_layers(int bucket, Stream stream);
     void note_tokens(std::span<const int32_t> tokens, Stream stream);
     void upload_w1_and_map(std::span<const int32_t> ids, int row, int new_total_rows, Stream stream);
@@ -205,7 +208,11 @@ class Dspark final : public Drafter {
     bool has_checkpoint_ = false;
     bool checkpoint_clobbered_ = false;
 
+    float min_confidence_ = 0.8f;
+    kernels::draft::RoundInputs round_{};
+    bool round_bound_ = false;
     std::map<int, cuda::Graph> draft_graphs_;
+    std::map<int, cuda::Graph> advance_graphs_;
     cuda::Graph commit_graph_;
 };
 
