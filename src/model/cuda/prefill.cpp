@@ -384,25 +384,41 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             const edit::Visit prev_mlp_edit =
                 prev_v >= 0 ? edit_plan.mlp[static_cast<std::size_t>(prev_v)] : edit::Visit{};
 
-            if (msgs) {
-                const int i = l - arch::k_loop_start;
-                const auto pm1 = static_cast<std::size_t>(p - 1);
-                const float* src_base = i == 0 ? pf.part : pf.e[pm1];
-                const float* src_write = i == 0 ? pf.y2 : nullptr;
-                mix(pf.block_tables.msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
-                    i == 0 ? pf.e[pm1] : nullptr,
-                    weights.message_queries + static_cast<std::size_t>(i) * 4 * k_hidden, 4,
-                    nullptr, nullptr, pf.msgs);
-                if (i == 0) write = nullptr;
-            }
-
             const float* attn_q = l > 0 ? layer.attn_query : nullptr;
             const int attn_nq = l > 0 ? layer.attn_query_count : 1;
             float* partial_out = hid != base ? hid : nullptr;
 
             if (msgs) {
-                mix(pf.block_tables.attn_blocks_dev[vu], pf.block_tables.attn_nblocks[vu], base,
-                    write, prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr, nullptr, pf.mixf);
+                const int i = l - arch::k_loop_start;
+                const auto pm1 = static_cast<std::size_t>(p - 1);
+                const float* src_base = i == 0 ? pf.part : pf.e[pm1];
+                const float* src_write = i == 0 ? pf.y2 : nullptr;
+                dense::Mix msg_mix{};
+                msg_mix.blocks = pf.block_tables.msg_blocks_dev[pm1];
+                msg_mix.nblocks = 1;
+                msg_mix.base = src_base;
+                msg_mix.write = src_write;
+                msg_mix.visit = src_write != nullptr ? prev_mlp_edit : edit::Visit{};
+                msg_mix.partial_out = i == 0 ? pf.e[pm1] : nullptr;
+                msg_mix.queries =
+                    weights.message_queries + static_cast<std::size_t>(i) * 4 * k_hidden;
+                msg_mix.queries_count = 4;
+                msg_mix.out_f32 = pf.msgs;
+                msg_mix.m = t_len;
+                if (i == 0) write = nullptr;
+
+                dense::Mix attn_mix{};
+                attn_mix.blocks = pf.block_tables.attn_blocks_dev[vu];
+                attn_mix.nblocks = pf.block_tables.attn_nblocks[vu];
+                attn_mix.base = base;
+                attn_mix.write = write;
+                attn_mix.visit = write != nullptr ? prev_mlp_edit : edit::Visit{};
+                attn_mix.partial_out = partial_out;
+                attn_mix.queries = attn_q;
+                attn_mix.queries_count = attn_nq;
+                attn_mix.out_f32 = pf.mixf;
+                attn_mix.m = t_len;
+                dense::mix_pair(attn_mix, msg_mix, no_pdl_paths, stream);
                 dense::GateRows grows{};
                 for (int g = 0; g < 3; ++g) {
                     grows.h[g] = pf.mixf + (layer.full ? static_cast<std::size_t>(g) : 0u) * slab;
@@ -532,25 +548,37 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             dense::conv_state_update(state.conv_v_at(v), pf.proj + k_seg_begin[k_seg_v], r_rows,
                                      t_len, k_kv_dim, stream);
 
-            const bool split_slide = !layer.full &&
-                                     paths.sliding_prefill == gpu::SlidingPrefillPath::split_1024_l2 &&
-                                     t_len > k_slide_split_rows;
-            if (!split_slide) {
-                attn::rel_logits(pf.rel16, layer.rel_proj, t_len, pf.rel, stream);
-                attn::prefill(at, facts, paths, stream);
+            const bool fuse_rel =
+                !packed_lb || kv::spec(state.kv_format).aux_block_bytes == 0;
+            if (fuse_rel) {
+                at.rel = pf.rel16;
+                at.aux = layer.rel_proj;
+                gpu::Paths attn_paths = paths;
+                attn_paths.sliding_prefill = gpu::SlidingPrefillPath::whole_chunk;
+                attn::prefill(at, facts, attn_paths, stream);
             } else {
-                for (int t0 = 0; t0 < t_len; t0 += k_slide_split_rows) {
-                    const int sub_t = std::min(k_slide_split_rows, t_len - t0);
-                    attn::rel_logits(pf.rel16 + static_cast<std::size_t>(t0) * k_q_heads * k_d_rel,
-                                     layer.rel_proj, sub_t, pf.rel, stream);
-                    attn::Prefill sub = at;
-                    sub.q = pf.q + static_cast<std::size_t>(t0) * k_q_heads * k_head_dim;
-                    sub.tokens = sub_t;
-                    sub.pos0 = pos0 + t0;
-                    sub.rel = pf.rel;
-                    sub.proj = pf.proj + static_cast<std::size_t>(t0) * r_rows;
-                    sub.out = pf.attn_out + static_cast<std::size_t>(t0) * k_q_heads * k_head_dim;
-                    attn::prefill(sub, facts, paths, stream);
+                const bool split_slide =
+                    !layer.full &&
+                    paths.sliding_prefill == gpu::SlidingPrefillPath::split_1024_l2 &&
+                    t_len > k_slide_split_rows;
+                if (!split_slide) {
+                    attn::rel_logits(pf.rel16, layer.rel_proj, t_len, pf.rel, stream);
+                    attn::prefill(at, facts, paths, stream);
+                } else {
+                    for (int t0 = 0; t0 < t_len; t0 += k_slide_split_rows) {
+                        const int sub_t = std::min(k_slide_split_rows, t_len - t0);
+                        attn::rel_logits(
+                            pf.rel16 + static_cast<std::size_t>(t0) * k_q_heads * k_d_rel,
+                            layer.rel_proj, sub_t, pf.rel, stream);
+                        attn::Prefill sub = at;
+                        sub.q = pf.q + static_cast<std::size_t>(t0) * k_q_heads * k_head_dim;
+                        sub.tokens = sub_t;
+                        sub.pos0 = pos0 + t0;
+                        sub.rel = pf.rel;
+                        sub.proj = pf.proj + static_cast<std::size_t>(t0) * r_rows;
+                        sub.out = pf.attn_out + static_cast<std::size_t>(t0) * k_q_heads * k_head_dim;
+                        attn::prefill(sub, facts, paths, stream);
+                    }
                 }
             }
 
