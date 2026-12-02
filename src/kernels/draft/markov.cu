@@ -383,11 +383,10 @@ template <bool k_is_int8>
 __device__ __forceinline__ uint64_t eval_markov_logit_warp(
     int step, int k, int lane, const void* __restrict__ fold_w,
     const float* __restrict__ fold_scales, const uint16_t* __restrict__ fold_b,
-    const float* cand_val, int fold_row, const uint16_t* latent, const Params* p,
+    const float* cand_val, int fold_row, const float (&l)[8], const Params* p,
     float* cand_logits) {
     const int at = step * k_candidates + k;
     float w[8];
-    float l[8];
     if constexpr (k_is_int8) {
         const uint2 q = *reinterpret_cast<const uint2*>(
             static_cast<const uint8_t*>(fold_w) + std::size_t(fold_row) * k_rank + 8 * lane);
@@ -408,7 +407,6 @@ __device__ __forceinline__ uint64_t eval_markov_logit_warp(
                                                       std::size_t(fold_row) * k_rank + 8 * lane),
                       w);
     }
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 8 * lane), l);
     float acc = 0.0f;
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc = fmaf(w[e], l[e], acc);
@@ -457,8 +455,10 @@ __global__ void __launch_bounds__(256)
     const int k = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     const int c = cand_idx[step * k_candidates + k];
+    float l_reg[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 8 * lane), l_reg);
     const uint64_t pk = eval_markov_logit_warp<k_is_int8>(step, k, lane, fold_w, fold_scales,
-                                                          fold_b, cand_val, c, latent, p,
+                                                          fold_b, cand_val, c, l_reg, p,
                                                           cand_logits);
     if (lane == 0) {
         atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
@@ -616,11 +616,13 @@ __global__ void __launch_bounds__(256, 2)
         }
         grid_barrier(bar, gridDim.x, gen);
 
+        float l_reg[8];
+        unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 8 * lane), l_reg);
         uint64_t best = 0ull;
         for (int k = warp_id; k < k_candidates; k += total_warps) {
             const int fold_row = cand_row[step * k_candidates + k];
             const uint64_t pk = eval_markov_logit_warp<k_is_int8>(
-                step, k, lane, fold_w, fold_scales, fold_b, cand_val, fold_row, latent, p,
+                step, k, lane, fold_w, fold_scales, fold_b, cand_val, fold_row, l_reg, p,
                 cand_logits);
             if (lane == 0 && pk > best) best = pk;
         }
@@ -643,33 +645,42 @@ __global__ void __launch_bounds__(256, 2)
     if (static_cast<int>(blockIdx.x) < k_gamma) {
         const int i = static_cast<int>(blockIdx.x);
         const int t = threadIdx.x;
-        float* row = draft_logits + std::size_t(i) * logits_stride_elems;
+        const float temp = p->temperature;
         constexpr int k_per = k_candidates / 256;
-#pragma unroll
-        for (int m = 0; m < k_per; ++m) {
-            const int at = i * k_candidates + m * 256 + t;
-            row[prev_cand[at]] = -INFINITY;
-        }
-        __syncthreads();
         float lv[k_per];
         float max_l = -INFINITY;
+        if (temp > 0.0f) {
+            float* row = draft_logits + std::size_t(i) * logits_stride_elems;
 #pragma unroll
-        for (int m = 0; m < k_per; ++m) {
-            const int at = i * k_candidates + m * 256 + t;
-            const int c = cand_idx[at];
-            const float l = cand_logits[at];
-            row[c] = l;
-            prev_cand[at] = c;
-            lv[m] = l;
-            max_l = fmaxf(max_l, l);
+            for (int m = 0; m < k_per; ++m) {
+                const int at = i * k_candidates + m * 256 + t;
+                row[prev_cand[at]] = -INFINITY;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int m = 0; m < k_per; ++m) {
+                const int at = i * k_candidates + m * 256 + t;
+                const int c = cand_idx[at];
+                const float l = cand_logits[at];
+                row[c] = l;
+                prev_cand[at] = c;
+                lv[m] = l;
+                max_l = fmaxf(max_l, l);
+            }
+        } else {
+#pragma unroll
+            for (int m = 0; m < k_per; ++m) {
+                const int at = i * k_candidates + m * 256 + t;
+                const float l = cand_logits[at];
+                lv[m] = l;
+                max_l = fmaxf(max_l, l);
+            }
         }
         const float m_all = block_reduce_max(max_l, scratch);
         float sum_e = 0.0f;
 #pragma unroll
         for (int m = 0; m < k_per; ++m) sum_e += expf(lv[m] - m_all);
         const float s_all = block_reduce_sum(sum_e, scratch);
-
-        const float temp = p->temperature;
         float qm = 0.0f;
         float qs = 0.0f;
         if (temp > 0.0f) {
@@ -697,6 +708,340 @@ __global__ void __launch_bounds__(256, 2)
                 p->draws += 1;
                 p->round_start = p->pos;
             }
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t gpu_mix64_to_bucket(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    x = x ^ (x >> 31);
+    return static_cast<uint32_t>(x) & (k_gpu_suffix_buckets - 1);
+}
+
+__device__ __forceinline__ uint32_t gpu_hash3(int32_t a, int32_t b, int32_t c) {
+    const uint64_t ab =
+        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
+    return gpu_mix64_to_bucket(ab ^ (static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x9e3779b97f4a7c15ull));
+}
+
+__device__ __forceinline__ uint32_t gpu_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+    const uint64_t ab =
+        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
+    const uint64_t cd =
+        (static_cast<uint64_t>(static_cast<uint32_t>(c)) << 32) | static_cast<uint32_t>(d);
+    return gpu_mix64_to_bucket(ab ^ (cd * 0xbf58476d1ce4e5b9ull));
+}
+
+__device__ __forceinline__ unsigned long long pack_suffix_entry(uint32_t gen, int32_t pos) {
+    return (static_cast<unsigned long long>(gen) << 32) | static_cast<uint32_t>(pos);
+}
+
+__device__ __forceinline__ void gpu_slot_insert(GpuSuffixSlot& slot, int32_t pos, uint32_t gen) {
+    const unsigned long long packed = pack_suffix_entry(gen, pos);
+    const unsigned long long cur0 = slot.entry[0];
+    if (cur0 == packed) return;
+    if (packed > cur0) {
+        slot.entry[1] = cur0;
+        slot.entry[0] = packed;
+    } else if (packed > slot.entry[1]) {
+        slot.entry[1] = packed;
+    }
+}
+
+__device__ __forceinline__ void gpu_slot_insert_atomic(GpuSuffixSlot& slot, int32_t pos,
+                                                       uint32_t gen) {
+    const unsigned long long packed = pack_suffix_entry(gen, pos);
+    const unsigned long long prev = atomicMax(&slot.entry[0], packed);
+    if (prev > packed) {
+        atomicMax(&slot.entry[1], packed);
+    } else if (prev < packed && static_cast<uint32_t>(prev >> 32) == gen) {
+        atomicMax(&slot.entry[1], prev);
+    }
+}
+
+__device__ __forceinline__ void gpu_index_pos(const GpuSuffixState& st, int32_t pos, int32_t lo,
+                                              uint32_t gen) {
+    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
+    if (pos - 2 < lo) return;
+    const int32_t t0 = st.hist[pos & k_mask];
+    const int32_t t1 = st.hist[(pos - 1) & k_mask];
+    const int32_t t2 = st.hist[(pos - 2) & k_mask];
+    gpu_slot_insert(st.tab3[gpu_hash3(t2, t1, t0)], pos, gen);
+    if (pos - 3 >= lo) {
+        const int32_t t3 = st.hist[(pos - 3) & k_mask];
+        gpu_slot_insert(st.tab4[gpu_hash4(t3, t2, t1, t0)], pos, gen);
+    }
+}
+
+__device__ __forceinline__ void gpu_append_range(const GpuSuffixState& st, const int32_t* src,
+                                                 int count, int start_pos, uint32_t gen,
+                                                 bool reset_meta) {
+    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
+    int32_t end_pos = reset_meta ? start_pos : st.meta[0];
+    int32_t origin = reset_meta ? start_pos : st.meta[1];
+    if (end_pos <= origin || start_pos < origin || start_pos > end_pos) {
+        origin = start_pos;
+        end_pos = start_pos;
+    } else if (start_pos < end_pos) {
+        end_pos = start_pos;
+    }
+    for (int i = 0; i < count; ++i) {
+        const int32_t pos = end_pos;
+        st.hist[pos & k_mask] = src[i];
+        end_pos = pos + 1;
+        const int32_t lo = max(origin, end_pos - k_gpu_suffix_cap);
+        gpu_index_pos(st, pos, lo, gen);
+    }
+    st.meta[0] = end_pos;
+    st.meta[1] = origin;
+}
+
+__global__ void __launch_bounds__(256)
+    suffix_update_bulk_kernel(GpuSuffixState st, const int32_t* __restrict__ tokens_dev, int count,
+                              int start_pos, uint32_t gen, bool reset_meta) {
+    __shared__ int32_t sh_base;
+    __shared__ int32_t sh_origin;
+    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        int32_t end_pos = reset_meta ? start_pos : st.meta[0];
+        int32_t origin = reset_meta ? start_pos : st.meta[1];
+        if (end_pos <= origin || start_pos < origin || start_pos > end_pos) {
+            origin = start_pos;
+            end_pos = start_pos;
+        } else if (start_pos < end_pos) {
+            end_pos = start_pos;
+        }
+        sh_base = end_pos;
+        sh_origin = origin;
+        st.meta[0] = end_pos + count;
+        st.meta[1] = origin;
+    }
+    __syncthreads();
+    const int32_t base = sh_base;
+    const int32_t origin = sh_origin;
+    const int32_t new_end = base + count;
+    const int32_t lo = max(origin, new_end - k_gpu_suffix_cap);
+    for (int i = tid; i < count; i += 256) {
+        st.hist[(base + i) & k_mask] = tokens_dev[i];
+    }
+    __syncthreads();
+    for (int i = tid; i < count; i += 256) {
+        const int32_t pos = base + i;
+        if (pos - 2 < lo) continue;
+        const int32_t t0 = st.hist[pos & k_mask];
+        const int32_t t1 = st.hist[(pos - 1) & k_mask];
+        const int32_t t2 = st.hist[(pos - 2) & k_mask];
+        gpu_slot_insert_atomic(st.tab3[gpu_hash3(t2, t1, t0)], pos, gen);
+        if (pos - 3 >= lo) {
+            const int32_t t3 = st.hist[(pos - 3) & k_mask];
+            gpu_slot_insert_atomic(st.tab4[gpu_hash4(t3, t2, t1, t0)], pos, gen);
+        }
+    }
+}
+
+__device__ __forceinline__ int gpu_probe_chain(const GpuSuffixState& st, uint32_t gen,
+                                               int32_t end_pos, int32_t lo, const int32_t* ctx,
+                                               int ctx_len, int max_avail, int32_t* out_toks,
+                                               int& out_ml) {
+    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
+    out_ml = 0;
+    if (ctx_len < 3 || end_pos - lo < 4) return 0;
+    const int32_t w3 = ctx[ctx_len - 1];
+    const int32_t w2 = ctx[ctx_len - 2];
+    const int32_t w1 = ctx[ctx_len - 3];
+    const int32_t w0 = ctx_len >= 4 ? ctx[ctx_len - 4] : -1;
+
+    int best_ml = 0;
+    int32_t best_p = -1;
+    auto check_slot = [&](const GpuSuffixSlot& sl) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const unsigned long long e = sl.entry[s];
+            if (static_cast<uint32_t>(e >> 32) != gen) continue;
+            const int32_t p = static_cast<int32_t>(static_cast<uint32_t>(e));
+            if (p < lo + 2 || p >= end_pos - 1) continue;
+            if (st.hist[p & k_mask] != w3 || st.hist[(p - 1) & k_mask] != w2 ||
+                st.hist[(p - 2) & k_mask] != w1) {
+                continue;
+            }
+            int ml = 3;
+            while (ml < ctx_len && p - ml >= lo &&
+                   st.hist[(p - ml) & k_mask] == ctx[ctx_len - 1 - ml]) {
+                ++ml;
+            }
+            if (ml > best_ml || (ml == best_ml && p > best_p)) {
+                best_ml = ml;
+                best_p = p;
+            }
+        }
+    };
+
+    if (w0 >= 0) check_slot(st.tab4[gpu_hash4(w0, w1, w2, w3)]);
+    check_slot(st.tab3[gpu_hash3(w1, w2, w3)]);
+    if (best_ml < 3 || best_p < 0) return 0;
+
+    const int avail = min(max_avail, end_pos - 1 - best_p);
+    for (int j = 0; j < avail; ++j) {
+        out_toks[j] = st.hist[(best_p + 1 + j) & k_mask];
+    }
+    out_ml = best_ml;
+    return avail;
+}
+
+__device__ __forceinline__ bool apply_match_at(int k, int ml, int avail, const int32_t* s_ptr,
+                                               int nn_free_end, float hi_th, bool binary_conf,
+                                               int32_t* dt, float* dc, bool& changed) {
+    if (avail <= 0) return false;
+    int agree = 0;
+    while (agree < avail && dt[k + agree] == s_ptr[agree]) ++agree;
+    const int eff_ml = ml + agree;
+    if (eff_ml >= 4) {
+        for (int j = 0; j < agree; ++j) {
+            if (ml + j + 1 >= 4 && dc[k + j] <= hi_th) {
+                dc[k + j] = 1.0f;
+                changed = true;
+            }
+        }
+    }
+    if (agree >= avail) return false;
+
+    const int pos_d = k + agree;
+    const float p_div = dc[pos_d];
+    const bool nn_high = p_div > hi_th;
+    if (eff_ml >= 5 && (binary_conf ? !nn_high : (p_div < 0.88f))) {
+        const int end = min(k_gamma, k + avail);
+        for (int i = pos_d; i < end; ++i) {
+            dt[i] = s_ptr[i - k];
+            dc[i] = 1.0f;
+        }
+        for (int i = end; i < k_gamma; ++i) dc[i] = 0.0f;
+        changed = true;
+        return true;
+    }
+    if (eff_ml == 4 && !nn_high) {
+        const int cap = max(nn_free_end, 3);
+        const int end = min(cap, k + avail);
+        if (end > pos_d) {
+            for (int i = pos_d; i < end; ++i) {
+                dt[i] = s_ptr[i - k];
+                dc[i] = 1.0f;
+            }
+            for (int i = end; i < k_gamma; ++i) dc[i] = 0.0f;
+            changed = true;
+            return true;
+        }
+    }
+    if (eff_ml == 3 && pos_d < nn_free_end && !binary_conf && p_div < 0.55f) {
+        const int end = min(nn_free_end, k + avail);
+        for (int i = pos_d; i < end; ++i) {
+            dt[i] = s_ptr[i - k];
+        }
+        changed = true;
+        return true;
+    }
+    return false;
+}
+
+__global__ void __launch_bounds__(32)
+    hybrid_merge_kernel(GpuSuffixState st, SmallTokens small, uint32_t gen, SuffixCandidate cand,
+                        bool do_merge, const Params* p, int32_t* tokens, float* confidences,
+                        float min_confidence) {
+    __shared__ int32_t sh_small[k_block_tokens];
+    __shared__ int32_t sh_cand[k_gamma];
+    __shared__ int32_t dt[k_gamma];
+    __shared__ float dc[k_gamma];
+    __shared__ int32_t ctx[16];
+    __shared__ int32_t probe_toks[k_gamma];
+
+    pdl_trigger();
+    pdl_wait();
+    if (threadIdx.x != 0) return;
+
+    static_assert(k_block_tokens == 8 && k_gamma == 7);
+    if (small.count > 0) {
+        sh_small[0] = small.tokens[0];
+        sh_small[1] = small.tokens[1];
+        sh_small[2] = small.tokens[2];
+        sh_small[3] = small.tokens[3];
+        sh_small[4] = small.tokens[4];
+        sh_small[5] = small.tokens[5];
+        sh_small[6] = small.tokens[6];
+        sh_small[7] = small.tokens[7];
+        gpu_append_range(st, sh_small, min(small.count, k_block_tokens), small.start_pos, gen,
+                         false);
+    }
+
+    if (!do_merge || p->temperature > 0.0f) return;
+
+    for (int i = 0; i < k_gamma; ++i) {
+        dt[i] = tokens[i];
+        dc[i] = confidences[i];
+    }
+    const bool binary_conf = min_confidence >= 0.0f;
+    const float hi_th = binary_conf ? 0.5f : 0.8f;
+
+    int nn_lead = 0;
+    while (nn_lead < k_gamma && dc[nn_lead] > hi_th) ++nn_lead;
+    const int nn_free_end = nn_lead <= 1 ? 1 : (nn_lead <= 3 ? 3 : k_gamma);
+
+    sh_cand[0] = cand.tokens[0];
+    sh_cand[1] = cand.tokens[1];
+    sh_cand[2] = cand.tokens[2];
+    sh_cand[3] = cand.tokens[3];
+    sh_cand[4] = cand.tokens[4];
+    sh_cand[5] = cand.tokens[5];
+    sh_cand[6] = cand.tokens[6];
+
+    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
+    const int32_t end_pos = st.meta[0];
+    const int32_t lo = max(st.meta[1], end_pos - k_gpu_suffix_cap);
+    const int init_ctx = min(8, end_pos - lo);
+    for (int i = 0; i < init_ctx; ++i) {
+        ctx[i] = st.hist[(end_pos - init_ctx + i) & k_mask];
+    }
+    int ctx_len = init_ctx;
+
+    bool changed = false;
+    for (int k = 0; k < k_gamma; ++k) {
+        int ml = 0;
+        int avail = 0;
+        const int32_t* s_ptr = probe_toks;
+        if (k == 0 && cand.count > 0) {
+            ml = cand.match_len;
+            avail = min(cand.count, k_gamma);
+            s_ptr = sh_cand;
+        } else if (k > 0) {
+            avail = gpu_probe_chain(st, gen, end_pos, lo, ctx, ctx_len, k_gamma - k, probe_toks, ml);
+        }
+        if (apply_match_at(k, ml, avail, s_ptr, nn_free_end, hi_th, binary_conf, dt, dc, changed)) {
+            break;
+        }
+        if (dc[k] <= hi_th) break;
+        if (ctx_len < 15) {
+            ctx[ctx_len++] = dt[k];
+        } else {
+            for (int i = 0; i < 14; ++i) ctx[i] = ctx[i + 1];
+            ctx[14] = dt[k];
+        }
+    }
+
+    if (!changed && !binary_conf) {
+        if (nn_lead == 2 && dc[0] * dc[1] * (1.0f + dc[2]) < 0.88f) {
+            dc[1] = 0.0f;
+            changed = true;
+        } else if (nn_lead == 4 && dc[0] * dc[1] * dc[2] * dc[3] * (1.0f + dc[4]) < 0.65f) {
+            dc[3] = 0.0f;
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        for (int i = 0; i < k_gamma; ++i) {
+            tokens[i] = dt[i];
+            confidences[i] = dc[i];
         }
     }
 }
@@ -831,6 +1176,29 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
                    confidences, qstats, p, barrier_ws, min_confidence);
     }
+}
+
+void suffix_update_bulk(const GpuSuffixState& st, const int32_t* tokens_dev, int count,
+                        int start_pos, uint32_t gen, bool reset_meta, Stream stream) {
+    if (count <= 0) return;
+    SEPPIA_CHECK(st.hist != nullptr && st.tab4 != nullptr && st.tab3 != nullptr &&
+                     st.meta != nullptr && tokens_dev != nullptr,
+                 "draft::suffix_update_bulk: null pointer");
+    suffix_update_bulk_kernel<<<1, 256, 0, stream>>>(st, tokens_dev, count, start_pos, gen,
+                                                    reset_meta);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void hybrid_merge(const GpuSuffixState& st, const SmallTokens& small, uint32_t gen,
+                  const SuffixCandidate& cand, bool do_merge, const Params* p, int32_t* tokens,
+                  float* confidences, float min_confidence, Stream stream, bool enable_pdl) {
+    if (small.count <= 0 && !do_merge) return;
+    SEPPIA_CHECK(st.hist != nullptr && st.tab4 != nullptr && st.tab3 != nullptr &&
+                     st.meta != nullptr && p != nullptr && tokens != nullptr &&
+                     confidences != nullptr,
+                 "draft::hybrid_merge: null pointer");
+    launch_pdl(hybrid_merge_kernel, dim3(1), dim3(32), stream, enable_pdl, st, small, gen, cand,
+               do_merge, p, tokens, confidences, min_confidence);
 }
 
 }  // namespace seppia::kernels::draft
