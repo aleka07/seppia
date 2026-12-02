@@ -197,7 +197,7 @@ gate_inputs_kernel(const GateRows rows, int tokens, uint16_t* __restrict__ gin) 
 
 __global__ void __launch_bounds__(k_row_t8)
 gate_inputs_shared_h_kernel(const GateRows rows, int tokens, uint16_t* __restrict__ gin) {
-    __shared__ float red[k_row_w8];
+    __shared__ float red[4][k_row_w8];
     const uint64_t pol = l2::policy<l2::Evict::first>();
     const int t = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -213,11 +213,11 @@ gate_inputs_shared_h_kernel(const GateRows rows, int tokens, uint16_t* __restric
         const float4 h0 = ld_f4_stream_first(hp + c4_0, pol);
         const float4 h1 = ld_f4_stream_first(hp + c4_1, pol);
         const float sh = warp_reduce_sum(dot4_r(h0, h0) + dot4_r(h1, h1));
-        if (lane == 0) red[warp] = sh;
+        if (lane == 0) red[0][warp] = sh;
         __syncthreads();
         float tot_h = 0.0f;
 #pragma unroll
-        for (int w = 0; w < k_row_w8; ++w) tot_h += red[w];
+        for (int w = 0; w < k_row_w8; ++w) tot_h += red[0][w];
         const float rh = rsqrtf(tot_h * (1.0f / k_h) + k_eps);
         const uint4 ho = pack_scaled_bf16x8(h0, h1, rh, lane);
         uint16_t* o0 = gin + static_cast<std::size_t>(t) * 2 * k_h;
@@ -232,12 +232,11 @@ gate_inputs_shared_h_kernel(const GateRows rows, int tokens, uint16_t* __restric
         const float4 m0 = ld_f4_stream_first(mp + c4_0, pol);
         const float4 m1 = ld_f4_stream_first(mp + c4_1, pol);
         const float sm = warp_reduce_sum(dot4_r(m0, m0) + dot4_r(m1, m1));
-        __syncthreads();
-        if (lane == 0) red[warp] = sm;
+        if (lane == 0) red[1 + g][warp] = sm;
         __syncthreads();
         float tot_m = 0.0f;
 #pragma unroll
-        for (int w = 0; w < k_row_w8; ++w) tot_m += red[w];
+        for (int w = 0; w < k_row_w8; ++w) tot_m += red[1 + g][w];
         const float rm = rsqrtf(tot_m * (1.0f / k_h) + k_eps);
         uint16_t* og = gin + static_cast<std::size_t>(g) * g_stride +
                        static_cast<std::size_t>(t) * 2 * k_h + k_h;
@@ -245,8 +244,18 @@ gate_inputs_shared_h_kernel(const GateRows rows, int tokens, uint16_t* __restric
     }
 }
 
+__device__ __forceinline__ float tanh_fast(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
+}
+
 __device__ __forceinline__ float gate_blend(float h, float msg, float f, float g) {
-    return __fadd_rn(__fmul_rn(__fsub_rn(1.0f, tanhf(f)), h), __fmul_rn(tanhf(g), msg));
+    return __fadd_rn(__fmul_rn(__fsub_rn(1.0f, tanh_fast(f)), h), __fmul_rn(tanh_fast(g), msg));
 }
 
 __global__ void __launch_bounds__(k_row_t8)
@@ -266,7 +275,7 @@ gate_apply_kernel(const float* __restrict__ h, const float* __restrict__ msg,
     float ss = 0.0f;
     {
         const std::size_t off = row + static_cast<std::size_t>(c4_0) * 4;
-        const float4 h4 = ld_f4_stream_first(h + off, pol);
+        const float4 h4 = __ldg(reinterpret_cast<const float4*>(h + off));
         const float4 m4 = ld_f4_stream_first(msg + off, pol);
         const float4 f4 = ld_f4_stream_first(f + off, pol);
         const float4 g4 = ld_f4_stream_first(gn + off, pol);
@@ -281,7 +290,7 @@ gate_apply_kernel(const float* __restrict__ h, const float* __restrict__ msg,
     }
     {
         const std::size_t off = row + static_cast<std::size_t>(c4_1) * 4;
-        const float4 h4 = ld_f4_stream_first(h + off, pol);
+        const float4 h4 = __ldg(reinterpret_cast<const float4*>(h + off));
         const float4 m4 = ld_f4_stream_first(msg + off, pol);
         const float4 f4 = ld_f4_stream_first(f + off, pol);
         const float4 g4 = ld_f4_stream_first(gn + off, pol);
