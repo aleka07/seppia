@@ -3,6 +3,7 @@
 #include "kernels/attn/attn.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -372,6 +373,275 @@ std::vector<int64_t> make_ring(const std::string& kind, int& p0) {
     return kpos;
 }
 
+
+bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv::Format fmt,
+                   bool full, int p0, std::vector<int64_t> kpos_init) {
+    constexpr int k_m = 8;
+    const std::array<uint8_t, k_m> tree_mask = {
+        0b00000001u, 0b00000011u, 0b00000101u, 0b00001011u,
+        0b00010011u, 0b00100101u, 0b01000101u, 0b10001011u,
+    };
+    const std::array<int8_t, k_m> pos_delta = {0, 1, 1, 2, 2, 2, 2, 3};
+    const std::vector<std::vector<int>> paths_list = {
+        {0, 1, 3, 7},
+        {0, 1, 4},
+        {0, 2, 5},
+        {0, 2, 6},
+    };
+
+    const bool low_bit = kv::is_low_bit(fmt);
+    const bool fp8 = (fmt == kv::Format::fp8);
+    const int r_cols = full ? attn::k_proj_cols_full : attn::k_proj_cols_sliding;
+    const int rows = full ? k_cap : k_win;
+
+    std::vector<float> proj(static_cast<std::size_t>(k_m) * r_cols);
+    for (int mi = 0; mi < k_m; ++mi) {
+        for (int r = 0; r < r_cols; ++r) {
+            double sc = 1.0;
+            if (r >= k_off_rel && r < k_off_sink) sc = 3.0;
+            else if (r >= k_off_sink && r < k_off_k) sc = 2.0;
+            else if (r >= k_off_kdyn) sc = 0.3;
+            proj[static_cast<std::size_t>(mi) * r_cols + r] =
+                round_bf16_f32(static_cast<float>(rng.normal() * sc));
+        }
+    }
+    std::vector<float> followup_proj(static_cast<std::size_t>(r_cols));
+    for (int r = 0; r < r_cols; ++r) {
+        double sc = 1.0;
+        if (r >= k_off_rel && r < k_off_sink) sc = 3.0;
+        else if (r >= k_off_sink && r < k_off_k) sc = 2.0;
+        else if (r >= k_off_kdyn) sc = 0.3;
+        followup_proj[static_cast<std::size_t>(r)] =
+            round_bf16_f32(static_cast<float>(rng.normal() * sc));
+    }
+
+    std::vector<float> q_scale = randn(rng, k_hq * k_d, 0.3, 1.0);
+    std::vector<float> r_scale = randn(rng, k_hq * k_drel, 0.3, 1.0);
+    for (float& v : q_scale) v = round_bf16_f32(v);
+    for (float& v : r_scale) v = round_bf16_f32(v);
+    const std::vector<float> rel_proj = randn_bf16(rng, k_drel * k_ext, 0.5);
+    const std::vector<float> kconv = randn_bf16(rng, 4 * k_c, 0.3);
+    const std::vector<float> vconv = randn_bf16(rng, 4 * k_c, 0.3);
+    const std::vector<float> ck0 = randn_bf16(rng, 3 * k_c, 1.0);
+    const std::vector<float> cv0 = randn_bf16(rng, 3 * k_c, 1.0);
+
+    std::vector<uint8_t> k_init_bytes;
+    std::vector<uint8_t> v_init_bytes;
+    if (low_bit) {
+        const std::size_t kb = kv::k_bytes(fmt, rows);
+        const std::size_t vb = kv::v_bytes(fmt, rows);
+        DeviceArray<uint8_t> dk_tmp(kb);
+        DeviceArray<uint8_t> dv_tmp(vb);
+        if (p0 > 0) {
+            KvCacheHost bf_src = make_cache(rng, p0, false);
+            attn::PackKv pk{};
+            pk.format = fmt;
+            pk.k = bf_src.dk.get();
+            pk.v = bf_src.dv.get();
+            pk.tokens = p0;
+            pk.pos0 = 0;
+            pk.k_cache = dk_tmp.get();
+            pk.v_cache = dv_tmp.get();
+            attn::pack_kv(pk, ctx.stream.get());
+            ctx.sync();
+        }
+        k_init_bytes = dk_tmp.download();
+        v_init_bytes = dv_tmp.download();
+    } else {
+        KvCacheHost cache = make_cache(rng, rows, fp8);
+        k_init_bytes = cache.dk.download();
+        v_init_bytes = cache.dv.download();
+    }
+
+    if (full) kpos_init.assign(1, 0);
+
+    DeviceArray<float> dproj(proj), dproj_f(followup_proj), dqs(q_scale), drs(r_scale),
+        drp(rel_proj), dkc(kconv), dvc(vconv);
+    DeviceArray<uint8_t> d_tmask(std::vector<uint8_t>(tree_mask.begin(), tree_mask.end()));
+    DeviceArray<int8_t> d_pdelta(std::vector<int8_t>(pos_delta.begin(), pos_delta.end()));
+
+    const attn::WorkspaceBytes wb = attn::workspace_bytes(ctx.facts, ctx.paths, k_m, rows, fmt);
+    DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+
+    // 1. Run single 8-node tree decode
+    DeviceArray<uint8_t> tree_dk(k_init_bytes), tree_dv(v_init_bytes);
+    DeviceArray<float> tree_ck(ck0), tree_cv(cv0);
+    DeviceArray<int64_t> tree_kpos(kpos_init), dpos(std::vector<int64_t>{p0});
+    DeviceArray<uint16_t> tree_out(static_cast<std::size_t>(k_m) * k_hq * k_d);
+
+    std::vector<uint8_t> bk_k_bytes, bk_v_bytes;
+    std::vector<int64_t> bk_pos(k_m, -1);
+    if (!full) {
+        const std::size_t row_bytes = static_cast<std::size_t>(k_c) * sizeof(uint16_t);
+        bk_k_bytes.resize(static_cast<std::size_t>(k_m) * row_bytes);
+        bk_v_bytes.resize(static_cast<std::size_t>(k_m) * row_bytes);
+        for (int r = 0; r < k_m; ++r) {
+            const int slot = (p0 + r) & (k_win - 1);
+            std::memcpy(bk_k_bytes.data() + static_cast<std::size_t>(r) * row_bytes,
+                        k_init_bytes.data() + static_cast<std::size_t>(slot) * row_bytes,
+                        row_bytes);
+            std::memcpy(bk_v_bytes.data() + static_cast<std::size_t>(r) * row_bytes,
+                        v_init_bytes.data() + static_cast<std::size_t>(slot) * row_bytes,
+                        row_bytes);
+            bk_pos[static_cast<std::size_t>(r)] = kpos_init[static_cast<std::size_t>(slot)];
+        }
+    }
+
+    attn::Decode a{};
+    a.proj = dproj.get();
+    a.m = k_m;
+    a.q_scale = dqs.get();
+    a.r_scale = drs.get();
+    a.rel_proj = drp.get();
+    a.k_conv = dkc.get();
+    a.v_conv = dvc.get();
+    a.conv_k_state = tree_ck.get();
+    a.conv_v_state = tree_cv.get();
+    a.k_cache = tree_dk.get();
+    a.v_cache = tree_dv.get();
+    a.format = fmt;
+    a.cache_rows = rows;
+    a.kpos = full ? nullptr : tree_kpos.get();
+    a.pos = dpos.get();
+    a.window = full ? 0 : k_win;
+    a.log_scaling = full;
+    a.tree_mask = d_tmask.get();
+    a.pos_delta = d_pdelta.get();
+    a.workspace = {scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+    a.out = tree_out.get();
+
+    attn::decode(a, ctx.facts, ctx.paths, ctx.stream.get());
+    ctx.sync();
+    const auto got_tree_out = tree_out.download();
+
+    bool ok = true;
+    ok &= (tree_ck.download() == ck0);
+    ok &= (tree_cv.download() == cv0);
+
+    // 2. Compare every node 0..7 against independent sequential m=1 runs along each path
+    std::vector<uint16_t> ref_tree_out(static_cast<std::size_t>(k_m) * k_hq * k_d, 0);
+    std::vector<float> win_ck_ref, win_cv_ref;
+    std::vector<uint16_t> win_followup_ref;
+    std::vector<int64_t> win_kpos_ref;
+
+    for (std::size_t pi = 0; pi < paths_list.size(); ++pi) {
+        const auto& path = paths_list[pi];
+        DeviceArray<uint8_t> seq_dk(k_init_bytes), seq_dv(v_init_bytes);
+        DeviceArray<float> seq_ck(ck0), seq_cv(cv0);
+        DeviceArray<int64_t> seq_kpos(kpos_init);
+        DeviceArray<uint16_t> seq_out(static_cast<std::size_t>(k_hq) * k_d);
+
+        for (std::size_t step = 0; step < path.size(); ++step) {
+            const int node = path[step];
+            DeviceArray<int64_t> step_pos(std::vector<int64_t>{p0 + static_cast<int>(step)});
+            attn::Decode sa = a;
+            sa.proj = dproj.get() + static_cast<std::size_t>(node) * r_cols;
+            sa.m = 1;
+            sa.conv_k_state = seq_ck.get();
+            sa.conv_v_state = seq_cv.get();
+            sa.k_cache = seq_dk.get();
+            sa.v_cache = seq_dv.get();
+            sa.kpos = full ? nullptr : seq_kpos.get();
+            sa.pos = step_pos.get();
+            sa.tree_mask = nullptr;
+            sa.pos_delta = nullptr;
+            sa.out = seq_out.get();
+            attn::decode(sa, ctx.facts, ctx.paths, ctx.stream.get());
+            ctx.sync();
+            const auto out1 = seq_out.download();
+            std::copy(out1.begin(), out1.end(),
+                      ref_tree_out.begin() + static_cast<std::ptrdiff_t>(node) * k_hq * k_d);
+        }
+
+        if (pi == 3) {
+            win_ck_ref = seq_ck.download();
+            win_cv_ref = seq_cv.download();
+            if (!full) win_kpos_ref = seq_kpos.download();
+
+            DeviceArray<int64_t> fpos(std::vector<int64_t>{p0 + static_cast<int>(path.size())});
+            attn::Decode fa = a;
+            fa.proj = dproj_f.get();
+            fa.m = 1;
+            fa.conv_k_state = seq_ck.get();
+            fa.conv_v_state = seq_cv.get();
+            fa.k_cache = seq_dk.get();
+            fa.v_cache = seq_dv.get();
+            fa.kpos = full ? nullptr : seq_kpos.get();
+            fa.pos = fpos.get();
+            fa.tree_mask = nullptr;
+            fa.pos_delta = nullptr;
+            fa.out = seq_out.get();
+            attn::decode(fa, ctx.facts, ctx.paths, ctx.stream.get());
+            ctx.sync();
+            win_followup_ref = seq_out.download();
+        }
+    }
+
+    const auto got_f32 = bf16_to_f32_vec(got_tree_out);
+    const auto ref_f32 = bf16_to_f32_vec(ref_tree_out);
+    std::vector<double> ref_f64(ref_f32.begin(), ref_f32.end());
+    const double rtol = low_bit ? (2.0 / 128.0) : (1.0 / 128.0);
+    const double off_tol = low_bit ? 0.05 : 0.02;
+    ok &= OracleCheck{(name + " tree_vs_seq").c_str(), rtol, 2e-3, off_tol}(
+        got_f32, ref_f64, &ref_f64);
+
+    // 3. Compact winning non-contiguous path [0, 2, 6] and verify bit-exact follow-up decode
+    DeviceArray<uint8_t> dbk_k(bk_k_bytes.empty() ? std::vector<uint8_t>(1, 0) : bk_k_bytes);
+    DeviceArray<uint8_t> dbk_v(bk_v_bytes.empty() ? std::vector<uint8_t>(1, 0) : bk_v_bytes);
+    DeviceArray<int64_t> dbk_pos(bk_pos);
+
+    attn::CompactKv ck{};
+    ck.format = fmt;
+    ck.window = full ? 0 : k_win;
+    ck.pos0 = p0;
+    ck.m = k_m;
+    ck.path_len = 3;
+    ck.path[0] = 0;
+    ck.path[1] = 2;
+    ck.path[2] = 6;
+    ck.num_rings = 1;
+    ck.k_cache = tree_dk.get();
+    ck.v_cache = tree_dv.get();
+    ck.kpos = full ? nullptr : tree_kpos.get();
+    if (!full) {
+        ck.backup_k = dbk_k.get();
+        ck.backup_v = dbk_v.get();
+        ck.backup_pos = dbk_pos.get();
+    }
+    attn::compact_kv(ck, ctx.stream.get());
+
+    if (!full) {
+        ctx.sync();
+        ok &= (tree_kpos.download() == win_kpos_ref);
+    }
+
+    tree_ck.upload(win_ck_ref);
+    tree_cv.upload(win_cv_ref);
+    DeviceArray<int64_t> fpos(std::vector<int64_t>{p0 + 3});
+    DeviceArray<uint16_t> tree_followup(static_cast<std::size_t>(k_hq) * k_d);
+    attn::Decode fa = a;
+    fa.proj = dproj_f.get();
+    fa.m = 1;
+    fa.conv_k_state = tree_ck.get();
+    fa.conv_v_state = tree_cv.get();
+    fa.k_cache = tree_dk.get();
+    fa.v_cache = tree_dv.get();
+    fa.kpos = full ? nullptr : tree_kpos.get();
+    fa.pos = fpos.get();
+    fa.tree_mask = nullptr;
+    fa.pos_delta = nullptr;
+    fa.out = tree_followup.get();
+    attn::decode(fa, ctx.facts, ctx.paths, ctx.stream.get());
+    ctx.sync();
+    const auto got_followup = tree_followup.download();
+    if (got_followup != win_followup_ref) {
+        std::fprintf(stderr, "FAIL %s compact_kv followup mismatch\n", name.c_str());
+        ok = false;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -424,6 +694,22 @@ int main() {
                              (sms == 4 ? "single-split" : "multi-split");
                     ok &= run_case(ctx, rng, c);
                 }
+            }
+        }
+
+        for (const char* kind : {"empty", "partial", "wrapped", "stale"}) {
+            int p0 = 0;
+            auto kpos = make_ring(kind, p0);
+            ok &= run_tree_case(ctx, rng, std::string("tree sliding ") + kind, kv::Format::bf16,
+                                false, p0, kpos);
+        }
+        for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
+                               kv::Format::k8v4, kv::Format::int4, kv::Format::fp4}) {
+            for (int p0 : {0, 3013, 9005}) {
+                ok &= run_tree_case(ctx, rng,
+                                    std::string("tree full ") + std::string(kv::name_of(fmt)) +
+                                        " p0=" + std::to_string(p0),
+                                    fmt, true, p0, {});
             }
         }
 
