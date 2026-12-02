@@ -4,6 +4,7 @@
 #include "core/cuda/memory.h"
 #include "core/cuda/stream.h"
 #include "core/host/perf.h"
+#include "tier/cuda/internal.h"
 #include "tier/host/slab.h"
 
 #include <cuda_runtime.h>
@@ -11,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -27,32 +27,6 @@ constexpr uint64_t k_spill_id_bit = uint64_t{1} << 63;
 constexpr bool is_spill_id(uint64_t id) noexcept { return (id & k_spill_id_bit) != 0; }
 constexpr uint64_t wrap_spill_id(uint64_t id) noexcept { return id | k_spill_id_bit; }
 constexpr uint64_t unwrap_spill_id(uint64_t id) noexcept { return id & ~k_spill_id_bit; }
-
-template <class SpanT>
-std::size_t validate_spans(std::span<const SpanT> spans, const char* op) {
-    std::size_t total_bytes = 0;
-    for (const SpanT& s : spans) {
-        if (s.effective_stride_bytes() < s.row_bytes) {
-            throw std::invalid_argument(std::string("tier::HostRam::") + op +
-                                        ": stride_bytes < row_bytes");
-        }
-        if (s.rows > 0 && s.row_bytes > std::numeric_limits<std::size_t>::max() / s.rows) {
-            throw std::invalid_argument(std::string("tier::HostRam::") + op +
-                                        ": span byte count overflow");
-        }
-        const std::size_t packed = s.packed_bytes();
-        if (packed > 0 && s.ptr == nullptr) {
-            throw std::invalid_argument(std::string("tier::HostRam::") + op +
-                                        ": non-empty span has null pointer");
-        }
-        if (packed > std::numeric_limits<std::size_t>::max() - total_bytes) {
-            throw std::invalid_argument(std::string("tier::HostRam::") + op +
-                                        ": total span bytes overflow");
-        }
-        total_bytes += packed;
-    }
-    return total_bytes;
-}
 
 class HostRam final : public Store {
   public:
@@ -106,7 +80,7 @@ class HostRam final : public Store {
 
     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
                                  Stream stream) override {
-        const std::size_t total_bytes = validate_spans(src, "park");
+        const std::size_t total_bytes = validate_spans(src, "HostRam", "park");
         std::lock_guard lock(mu_);
 
         std::vector<SlabEvicted> evicted;
@@ -121,19 +95,7 @@ class HostRam final : public Store {
         }
 
         drain_and_spill_locked(evicted);
-
-        std::byte* dst = pinned_.data() + alloc->offset_bytes;
-        for (const ConstDeviceSpan& s : src) {
-            const std::size_t packed = s.packed_bytes();
-            if (packed == 0) continue;
-            if (s.rows == 1 || s.effective_stride_bytes() == s.row_bytes) {
-                CUDA_CHECK(cudaMemcpyAsync(dst, s.ptr, packed, cudaMemcpyDeviceToHost, stream));
-            } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(dst, s.row_bytes, s.ptr, s.effective_stride_bytes(),
-                                             s.row_bytes, s.rows, cudaMemcpyDeviceToHost, stream));
-            }
-            dst += packed;
-        }
+        copy_spans_d2h(pinned_.data() + alloc->offset_bytes, src, stream);
 
         cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
         ev.record(stream);
@@ -142,7 +104,7 @@ class HostRam final : public Store {
     }
 
     bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) override {
-        const std::size_t dst_bytes = validate_spans(dst, "restore");
+        const std::size_t dst_bytes = validate_spans(dst, "HostRam", "restore");
         std::lock_guard lock(mu_);
         if (is_spill_id(id)) {
             return spill_tier_ ? spill_tier_->restore(unwrap_spill_id(id), dst, stream) : false;
@@ -158,18 +120,7 @@ class HostRam final : public Store {
             ev_it->second.wait(stream);
         }
 
-        const std::byte* src = pinned_.data() + alloc->offset_bytes;
-        for (const DeviceSpan& s : dst) {
-            const std::size_t packed = s.packed_bytes();
-            if (packed == 0) continue;
-            if (s.rows == 1 || s.effective_stride_bytes() == s.row_bytes) {
-                CUDA_CHECK(cudaMemcpyAsync(s.ptr, src, packed, cudaMemcpyHostToDevice, stream));
-            } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(s.ptr, s.effective_stride_bytes(), src, s.row_bytes,
-                                             s.row_bytes, s.rows, cudaMemcpyHostToDevice, stream));
-            }
-            src += packed;
-        }
+        copy_spans_h2d(pinned_.data() + alloc->offset_bytes, dst, stream);
 
         if (ev_it == events_.end()) {
             cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);

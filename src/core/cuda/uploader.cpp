@@ -110,19 +110,12 @@ Uploader::Uploader(std::size_t bounce_bytes, int reader_threads) {
             workers_.emplace_back([this] { worker_main(); });
         }
     } catch (...) {
-        {
-            std::lock_guard lock(mu_);
-            stopping_ = true;
-        }
-        work_cv_.notify_all();
-        for (std::thread& w : workers_) {
-            if (w.joinable()) w.join();
-        }
+        stop_workers();
         throw;
     }
 }
 
-Uploader::~Uploader() noexcept {
+void Uploader::stop_workers() noexcept {
     {
         std::lock_guard lock(mu_);
         stopping_ = true;
@@ -131,9 +124,23 @@ Uploader::~Uploader() noexcept {
     for (std::thread& w : workers_) {
         if (w.joinable()) w.join();
     }
+}
+
+void Uploader::drain_slots(bool is_nothrow) {
     for (BounceSlot& slot : slots_) {
-        if (slot.inflight) slot.dma_done.sync_noexcept();
+        if (!slot.inflight) continue;
+        if (is_nothrow) {
+            slot.dma_done.sync_noexcept();
+        } else {
+            slot.dma_done.sync();
+        }
+        slot.inflight = false;
     }
+}
+
+Uploader::~Uploader() noexcept {
+    stop_workers();
+    drain_slots(true);
 }
 
 void Uploader::worker_main() {
@@ -262,19 +269,9 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
             slot.dma_done.record(stream);
             slot.inflight = true;
         }
-        for (BounceSlot& slot : slots_) {
-            if (slot.inflight) {
-                slot.dma_done.sync();
-                slot.inflight = false;
-            }
-        }
+        drain_slots(false);
     } catch (...) {
-        for (BounceSlot& slot : slots_) {
-            if (slot.inflight) {
-                slot.dma_done.sync_noexcept();
-                slot.inflight = false;
-            }
-        }
+        drain_slots(true);
         drain_teardown(stream);
         throw;
     }

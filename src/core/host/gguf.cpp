@@ -401,40 +401,12 @@ std::vector<std::byte> File::read_bytes(std::string_view name) const {
 
 std::vector<float> File::read_f32(std::string_view name) const {
     const TensorInfo& t = require(name);
-    const std::size_t n = t.numel();
-    std::vector<float> out(n);
-    switch (t.storage) {
-        case weights::Storage::f32:
-            if (n > 0) std::memcpy(out.data(), t.data, t.bytes);
-            return out;
-        case weights::Storage::bf16:
-            for (std::size_t i = 0; i < n; ++i) {
-                uint16_t bits = 0;
-                std::memcpy(&bits, t.data + i * 2, 2);
-                out[i] = bf16_to_f32(bits);
-            }
-            return out;
-        case weights::Storage::f16:
-            for (std::size_t i = 0; i < n; ++i) {
-                uint16_t bits = 0;
-                std::memcpy(&bits, t.data + i * 2, 2);
-                out[i] = f16_to_f32(bits);
-            }
-            return out;
-        default:
-            fail(mapped_.path(), "tensor " + t.name + " cannot be decoded directly as scalar f32");
-    }
+    return decode_scalar_f32(t.storage, t.data, t.bytes, t.numel(),
+                             "gguf " + mapped_.path().string() + ": tensor " + t.name, false);
 }
 
 void File::advise_dontneed(const std::byte* ptr, std::size_t bytes) const noexcept {
-    if (mapped_.empty()) return;
-    if (ptr == nullptr) {
-        mapped_.advise_dontneed();
-        return;
-    }
-    const std::byte* base = mapped_.data();
-    if (ptr < base || ptr >= base + mapped_.size()) return;
-    mapped_.advise_dontneed(static_cast<std::size_t>(ptr - base), bytes);
+    mapped_.advise_dontneed_range(ptr, bytes);
 }
 
 }  // namespace seppia::gguf

@@ -1,5 +1,7 @@
 #include "tier/host/slab.h"
 
+#include "core/host/math.h"
+
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -8,7 +10,7 @@ namespace seppia::tier {
 
 Slab::Slab(std::size_t budget_bytes, std::size_t align_bytes)
     : budget_bytes_(budget_bytes), align_bytes_(align_bytes) {
-    if (align_bytes == 0 || (align_bytes & (align_bytes - 1)) != 0) {
+    if (!math::is_pow2(align_bytes)) {
         throw std::invalid_argument("tier::Slab: alignment must be a power of two");
     }
 }

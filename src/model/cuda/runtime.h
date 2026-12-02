@@ -78,9 +78,7 @@ class Runtime {
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
 
-    const RuntimeConfig& config() const noexcept { return cfg_; }
     Stream stream() const noexcept { return stream_.get(); }
-    const Weights& weights() const noexcept { return *weights_; }
     const edit::Plan& edit_plan() const noexcept { return edit_; }
     const weights::Policy& resolved_policy() const noexcept { return resolved_policy_; }
     uint64_t model_hash() const noexcept { return model_hash_; }
@@ -90,7 +88,6 @@ class Runtime {
     std::span<const int> verify_widths() const noexcept;
 
     draft::SharedWeights shared_drafter_weights() const noexcept;
-    kv::CacheView kv_cache_view() const noexcept;
 
     void bind_drafter(draft::Drafter* drafter);
     void finalize_ctx_and_graphs(int fitted_ctx_tokens);

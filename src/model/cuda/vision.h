@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <vector>
 
 namespace seppia::model {
@@ -66,7 +65,6 @@ struct VisionWeights {
     std::size_t epilogue_off = 0;
     std::size_t epilogue_bytes = 0;
     std::size_t host_bytes = 0;
-    std::size_t weight_bytes = 0;
 
     const std::byte* host_base() const noexcept {
         return host_pinned ? static_cast<const std::byte*>(host_pinned.data()) : host_fallback.data();
@@ -74,8 +72,6 @@ struct VisionWeights {
 };
 
 bool has_vision_weights(const std::filesystem::path& path);
-
-VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::VisionFormat fmt);
 
 class VisionEncoder {
   public:
@@ -87,13 +83,6 @@ class VisionEncoder {
     static constexpr int padded_tokens(int tokens) noexcept {
         return (tokens + 15) / 16 * 16;
     }
-
-    std::size_t workspace_bytes(int height_px, int width_px) const noexcept;
-    std::size_t weight_bytes() const noexcept { return weights_.weight_bytes; }
-    std::size_t host_weight_bytes() const noexcept { return weights_.host_bytes; }
-    gpu::VisionFormat format() const noexcept { return weights_.format; }
-
-    std::function<void(int stage, const float* h_dev, int tokens)> observer;
 
   private:
     Stream stream_ = nullptr;

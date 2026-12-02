@@ -44,7 +44,6 @@ class Uploader {
     Uploader& operator=(const Uploader&) = delete;
 
     UploadStats upload(std::span<const UploadSlice> slices, Stream stream);
-    std::size_t bounce_bytes() const noexcept { return bounce_bytes_; }
 
   private:
     struct ReadTask {
@@ -62,6 +61,8 @@ class Uploader {
     };
 
     void worker_main();
+    void stop_workers() noexcept;
+    void drain_slots(bool is_nothrow);
     void dispatch_reads(std::vector<ReadTask> tasks);
 
     std::size_t bounce_bytes_ = 0;

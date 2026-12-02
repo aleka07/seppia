@@ -604,15 +604,8 @@ struct Workspace {
         for (int s = 0; s < 4; ++s) {
             if (!ws->width_enabled[s]) continue;
             Buffers& db = ws->decode_buffers[s];
-            BlockTables bt{};
             fill_block_tables(host_ptrs, ws->block_ptr_pool_dev, db.b0, db.b1, db.b2, db.e, db.hid,
-                              bt);
-            db.attn_blocks_dev = bt.attn_blocks_dev;
-            db.attn_nblocks = bt.attn_nblocks;
-            db.mlp_blocks_dev = bt.mlp_blocks_dev;
-            db.mlp_nblocks = bt.mlp_nblocks;
-            db.msg_blocks_dev = bt.msg_blocks_dev;
-            db.final_blocks_dev = bt.final_blocks_dev;
+                              db.block_tables);
         }
         fill_block_tables(host_ptrs, ws->block_ptr_pool_dev, ws->prefill.b0, ws->prefill.b1,
                           ws->prefill.b2, ws->prefill.e, ws->prefill.hid, ws->prefill.block_tables);

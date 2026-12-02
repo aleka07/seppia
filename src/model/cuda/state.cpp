@@ -41,6 +41,39 @@ std::array<CheckpointPart, 7> checkpoint_parts(const State& st) noexcept {
     }};
 }
 
+void grow_and_zero(cuda::Heap& heap, void* base, std::size_t target_bytes, Stream stream) {
+    const std::size_t prev = heap.mapped_bytes();
+    heap.grow(target_bytes);
+    if (heap.mapped_bytes() > prev) {
+        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(base) + prev, 0,
+                                   heap.mapped_bytes() - prev, stream));
+    }
+}
+
+template <class SpanT, class CkptPtr>
+std::vector<SpanT> build_park_spans(const State& st, CkptPtr ckpt_dev, int tokens,
+                                    const char* op) {
+    SEPPIA_CHECK(ckpt_dev != nullptr, std::string(op) + ": null checkpoint");
+    if (tokens < 0 || tokens > st.max_ctx_tokens) {
+        throw std::invalid_argument(std::string(op) + ": tokens out of range");
+    }
+    std::vector<SpanT> spans;
+    spans.reserve(1 + static_cast<std::size_t>(arch::k_full_visits) * 3);
+    spans.emplace_back(ckpt_dev, st.checkpoint_bytes(), 0, 1);
+    if (tokens > 0) {
+        const std::size_t kb = kv::k_bytes(st.kv_format, tokens);
+        const std::size_t vb = kv::v_bytes(st.kv_format, tokens);
+        const std::size_t ab = kv::aux_bytes(st.kv_format, tokens);
+        for (int i = 0; i < arch::k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            spans.emplace_back(st.k_full[idx], kb, 0, 1);
+            spans.emplace_back(st.v_full[idx], vb, 0, 1);
+            if (ab > 0) spans.emplace_back(st.aux_full[idx], ab, 0, 1);
+        }
+    }
+    return spans;
+}
+
 }  // namespace
 
 kernels::control::StatePtrs State::control_ptrs() const noexcept {
@@ -76,26 +109,9 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
 
     for (int i = 0; i < arch::k_full_visits; ++i) {
         const auto idx = static_cast<std::size_t>(i);
-        const std::size_t prev_k = k_heaps[idx].mapped_bytes();
-        const std::size_t prev_v = v_heaps[idx].mapped_bytes();
-        k_heaps[idx].grow(kb);
-        v_heaps[idx].grow(vb);
-        if (k_heaps[idx].mapped_bytes() > prev_k) {
-            CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(k_full[idx]) + prev_k, 0,
-                                       k_heaps[idx].mapped_bytes() - prev_k, stream));
-        }
-        if (v_heaps[idx].mapped_bytes() > prev_v) {
-            CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(v_full[idx]) + prev_v, 0,
-                                       v_heaps[idx].mapped_bytes() - prev_v, stream));
-        }
-        if (ab > 0) {
-            const std::size_t prev_a = aux_heaps[idx].mapped_bytes();
-            aux_heaps[idx].grow(ab);
-            if (aux_heaps[idx].mapped_bytes() > prev_a) {
-                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(aux_full[idx]) + prev_a, 0,
-                                           aux_heaps[idx].mapped_bytes() - prev_a, stream));
-            }
-        }
+        grow_and_zero(k_heaps[idx], k_full[idx], kb, stream);
+        grow_and_zero(v_heaps[idx], v_full[idx], vb, stream);
+        if (ab > 0) grow_and_zero(aux_heaps[idx], aux_full[idx], ab, stream);
     }
     max_ctx_tokens = fitted_ctx_tokens;
 }
@@ -106,14 +122,6 @@ std::size_t State::checkpoint_bytes() const noexcept {
         total += math::align_up(part.bytes, k_ckpt_align);
     }
     return total;
-}
-
-std::size_t State::full_rows_bytes(int tokens) const {
-    if (tokens < 0 || tokens > max_ctx_tokens) {
-        throw std::invalid_argument("full_rows_bytes: tokens " + std::to_string(tokens) +
-                                    " outside [0, " + std::to_string(max_ctx_tokens) + "]");
-    }
-    return kv::total_bytes(kv_format, tokens);
 }
 
 void State::save_checkpoint(void* dst_dev, Stream stream) const {
@@ -135,47 +143,11 @@ void State::restore_checkpoint(const void* src_dev, Stream stream) {
 }
 
 std::vector<ConstDeviceSpan> State::park_read_spans(const void* ckpt_dev, int tokens) const {
-    SEPPIA_CHECK(ckpt_dev != nullptr, "park_read_spans: null checkpoint");
-    if (tokens < 0 || tokens > max_ctx_tokens) {
-        throw std::invalid_argument("park_read_spans: tokens out of range");
-    }
-    std::vector<ConstDeviceSpan> spans;
-    spans.reserve(1 + static_cast<std::size_t>(arch::k_full_visits) * 3);
-    spans.emplace_back(ckpt_dev, checkpoint_bytes(), 0, 1);
-    if (tokens > 0) {
-        const std::size_t kb = kv::k_bytes(kv_format, tokens);
-        const std::size_t vb = kv::v_bytes(kv_format, tokens);
-        const std::size_t ab = kv::aux_bytes(kv_format, tokens);
-        for (int i = 0; i < arch::k_full_visits; ++i) {
-            const auto idx = static_cast<std::size_t>(i);
-            spans.emplace_back(k_full[idx], kb, 0, 1);
-            spans.emplace_back(v_full[idx], vb, 0, 1);
-            if (ab > 0) spans.emplace_back(aux_full[idx], ab, 0, 1);
-        }
-    }
-    return spans;
+    return build_park_spans<ConstDeviceSpan>(*this, ckpt_dev, tokens, "park_read_spans");
 }
 
 std::vector<DeviceSpan> State::park_write_spans(void* ckpt_dev, int tokens) {
-    SEPPIA_CHECK(ckpt_dev != nullptr, "park_write_spans: null checkpoint");
-    if (tokens < 0 || tokens > max_ctx_tokens) {
-        throw std::invalid_argument("park_write_spans: tokens out of range");
-    }
-    std::vector<DeviceSpan> spans;
-    spans.reserve(1 + static_cast<std::size_t>(arch::k_full_visits) * 3);
-    spans.emplace_back(ckpt_dev, checkpoint_bytes(), 0, 1);
-    if (tokens > 0) {
-        const std::size_t kb = kv::k_bytes(kv_format, tokens);
-        const std::size_t vb = kv::v_bytes(kv_format, tokens);
-        const std::size_t ab = kv::aux_bytes(kv_format, tokens);
-        for (int i = 0; i < arch::k_full_visits; ++i) {
-            const auto idx = static_cast<std::size_t>(i);
-            spans.emplace_back(k_full[idx], kb, 0, 1);
-            spans.emplace_back(v_full[idx], vb, 0, 1);
-            if (ab > 0) spans.emplace_back(aux_full[idx], ab, 0, 1);
-        }
-    }
-    return spans;
+    return build_park_spans<DeviceSpan>(*this, ckpt_dev, tokens, "park_write_spans");
 }
 
 void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
@@ -281,13 +253,6 @@ std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stre
 }
 
 void reset_state(State& state, Stream stream) {
-    constexpr std::size_t k_pos_bytes =
-        static_cast<std::size_t>(arch::k_sliding_visits) * k_window * sizeof(int64_t);
-    constexpr std::size_t k_conv_kv_bytes =
-        static_cast<std::size_t>(arch::k_visits) * (k_conv_k - 1) * k_kv_dim * sizeof(float);
-    constexpr std::size_t k_conv_h_bytes =
-        static_cast<std::size_t>(arch::k_visits) * (k_conv_k - 1) * k_hidden * sizeof(float);
-
     CUDA_CHECK(cudaMemsetAsync(state.ring_pos, 0xFF, k_pos_bytes, stream));
     CUDA_CHECK(cudaMemsetAsync(state.conv_k, 0, k_conv_kv_bytes, stream));
     CUDA_CHECK(cudaMemsetAsync(state.conv_v, 0, k_conv_kv_bytes, stream));

@@ -99,10 +99,13 @@ class Dspark final : public Drafter {
     void capture_graphs(Stream stream);
     void ensure_seed(uint64_t seed, Stream stream);
     void commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
+    void project_wkv_all(Stream stream);
     void run_small_commit(Stream stream);
     void run_draft(int bucket, bool tree_mode, Stream stream);
+    void launch_draft(int pos, float temperature, Stream stream);
     void run_advance(int bucket, Stream stream);
     void run_layers(int bucket, bool tree_mode, Stream stream);
+    std::byte* acquire_note_stage();
     void note_tokens(std::span<const int32_t> tokens, Stream stream);
     void upload_w1_and_map(std::span<const int32_t> ids, int row, int new_total_rows, Stream stream);
     void fold_shortlist_rows(int dst_row, int count, Stream stream);

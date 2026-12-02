@@ -169,6 +169,13 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
     }
 }
 
+std::size_t alloc_off(Bump& b, std::size_t bytes) noexcept {
+    const std::size_t off = math::align_up(b.offset, k_align_bytes);
+    b.offset = off;
+    (void)b.alloc<std::byte>(bytes, k_align_bytes);
+    return off;
+}
+
 void plan_weight_offsets(VisionWeights& w) noexcept {
     const std::size_t eb = matrix_elem_bytes(w.format);
     const bool has_scales = (w.format != gpu::VisionFormat::bf16);
@@ -176,76 +183,50 @@ void plan_weight_offsets(VisionWeights& w) noexcept {
 
     {
         Bump b = Bump::measure();
-        w.prologue.patch_w = math::align_up(b.offset, k_align_bytes);
-        b.alloc<uint16_t>(k_h * vk::k_patch_dim);
-        w.prologue.pos = math::align_up(b.offset, k_align_bytes);
-        b.alloc<float>(static_cast<std::size_t>(vk::k_pos_grid) * vk::k_pos_grid * k_h);
-        w.prologue.cls = math::align_up(b.offset, k_align_bytes);
-        b.alloc<float>(k_h);
-        w.prologue.ln_pre_w = math::align_up(b.offset, k_align_bytes);
-        b.alloc<float>(k_h);
-        w.prologue.ln_pre_b = math::align_up(b.offset, k_align_bytes);
-        b.alloc<float>(k_h);
+        w.prologue.patch_w = alloc_off(b, k_h * vk::k_patch_dim * sizeof(uint16_t));
+        w.prologue.pos =
+            alloc_off(b, static_cast<std::size_t>(vk::k_pos_grid) * vk::k_pos_grid * k_h * sizeof(float));
+        w.prologue.cls = alloc_off(b, k_h * sizeof(float));
+        w.prologue.ln_pre_w = alloc_off(b, k_h * sizeof(float));
+        w.prologue.ln_pre_b = alloc_off(b, k_h * sizeof(float));
         w.prologue_bytes = b.used_bytes(k_align_bytes);
     }
     {
         Bump b = Bump::measure();
-        auto alloc_f32 = [&](std::size_t n) {
-            const std::size_t off = math::align_up(b.offset, k_align_bytes);
-            b.offset = off;
-            b.alloc<float>(n);
-            return off;
-        };
-        auto alloc_mat = [&](std::size_t rows, std::size_t cols) {
-            const std::size_t off = math::align_up(b.offset, k_align_bytes);
-            b.offset = off;
-            b.alloc<std::byte>(rows * cols * eb);
-            return off;
-        };
-        w.layer.ln1_w = alloc_f32(k_h);
-        w.layer.ln1_b = alloc_f32(k_h);
-        w.layer.ln2_w = alloc_f32(k_h);
-        w.layer.ln2_b = alloc_f32(k_h);
-        w.layer.ls1 = alloc_f32(k_h);
-        w.layer.ls2 = alloc_f32(k_h);
-        w.layer.bqkv = alloc_f32(3 * k_h);
-        w.layer.bo = alloc_f32(k_h);
-        w.layer.bfc = alloc_f32(vk::k_mlp_dim);
-        w.layer.bproj = alloc_f32(k_h);
-        w.layer.wqkv = alloc_mat(3 * k_h, k_h);
-        w.layer.wo = alloc_mat(k_h, k_h);
-        w.layer.fc = alloc_mat(vk::k_mlp_dim, k_h);
-        w.layer.proj = alloc_mat(k_h, vk::k_mlp_dim);
+        auto f32 = [&](std::size_t n) { return alloc_off(b, n * sizeof(float)); };
+        auto mat = [&](std::size_t rows, std::size_t cols) { return alloc_off(b, rows * cols * eb); };
+        w.layer.ln1_w = f32(k_h);
+        w.layer.ln1_b = f32(k_h);
+        w.layer.ln2_w = f32(k_h);
+        w.layer.ln2_b = f32(k_h);
+        w.layer.ls1 = f32(k_h);
+        w.layer.ls2 = f32(k_h);
+        w.layer.bqkv = f32(3 * k_h);
+        w.layer.bo = f32(k_h);
+        w.layer.bfc = f32(vk::k_mlp_dim);
+        w.layer.bproj = f32(k_h);
+        w.layer.wqkv = mat(3 * k_h, k_h);
+        w.layer.wo = mat(k_h, k_h);
+        w.layer.fc = mat(vk::k_mlp_dim, k_h);
+        w.layer.proj = mat(k_h, vk::k_mlp_dim);
         if (has_scales) {
             constexpr std::size_t k_gh = k_h / vk::k_weight_group;
             constexpr std::size_t k_gm = vk::k_mlp_dim / vk::k_weight_group;
-            w.layer.wqkv_scale = alloc_f32(3 * k_h * k_gh);
-            w.layer.wo_scale = alloc_f32(k_h * k_gh);
-            w.layer.fc_scale = alloc_f32(vk::k_mlp_dim * k_gh);
-            w.layer.proj_scale = alloc_f32(k_h * k_gm);
+            w.layer.wqkv_scale = f32(3 * k_h * k_gh);
+            w.layer.wo_scale = f32(k_h * k_gh);
+            w.layer.fc_scale = f32(vk::k_mlp_dim * k_gh);
+            w.layer.proj_scale = f32(k_h * k_gm);
         }
         w.layer_stride_bytes = b.used_bytes(k_align_bytes);
     }
     {
         Bump b = Bump::measure();
-        auto alloc_f32 = [&](std::size_t n) {
-            const std::size_t off = math::align_up(b.offset, k_align_bytes);
-            b.offset = off;
-            b.alloc<float>(n);
-            return off;
-        };
-        auto alloc_mat = [&](std::size_t rows, std::size_t cols) {
-            const std::size_t off = math::align_up(b.offset, k_align_bytes);
-            b.offset = off;
-            b.alloc<std::byte>(rows * cols * eb);
-            return off;
-        };
-        w.epilogue.proj_in = alloc_mat(vk::k_merged, vk::k_merged);
-        w.epilogue.proj_out = alloc_mat(arch::k_hidden, vk::k_merged);
+        w.epilogue.proj_in = alloc_off(b, std::size_t(vk::k_merged) * vk::k_merged * eb);
+        w.epilogue.proj_out = alloc_off(b, std::size_t(arch::k_hidden) * vk::k_merged * eb);
         if (has_scales) {
             constexpr std::size_t k_gm = vk::k_merged / vk::k_weight_group;
-            w.epilogue.proj_in_scale = alloc_f32(vk::k_merged * k_gm);
-            w.epilogue.proj_out_scale = alloc_f32(arch::k_hidden * k_gm);
+            w.epilogue.proj_in_scale = alloc_off(b, std::size_t(vk::k_merged) * k_gm * sizeof(float));
+            w.epilogue.proj_out_scale = alloc_off(b, std::size_t(arch::k_hidden) * k_gm * sizeof(float));
         }
         w.epilogue_bytes = b.used_bytes(k_align_bytes);
     }
@@ -254,7 +235,6 @@ void plan_weight_offsets(VisionWeights& w) noexcept {
     w.layers_off = w.prologue_bytes;
     w.epilogue_off = w.layers_off + static_cast<std::size_t>(vk::k_layers) * w.layer_stride_bytes;
     w.host_bytes = w.epilogue_off + w.epilogue_bytes;
-    w.weight_bytes = 0;
 }
 
 struct VisionLayout {
@@ -300,34 +280,18 @@ VisionLayout plan_layout(int height_px, int width_px, const VisionWeights& w) no
         std::max(std::size_t{2} * w.layer_stride_bytes, w.epilogue_bytes);
 
     Bump b = Bump::measure();
-    auto push = [&](std::size_t bytes) {
-        const std::size_t off = math::align_up(b.offset, k_align_bytes);
-        b.offset = off;
-        b.alloc<std::byte>(bytes);
-        return off;
-    };
-
-    l.pixels_off = push(static_cast<std::size_t>(height_px) * width_px * 3);
-    l.inv_freq_off = push(static_cast<std::size_t>(vk::k_rope_freqs) * sizeof(float));
-    l.h_off = push(sp * vk::k_hidden * sizeof(float));
-    l.qkv_off = push(std::size_t{3} * vk::k_heads * sp * vk::k_head_dim * sizeof(uint16_t));
-    l.gemm_f32_off = push(gemm_elems * sizeof(float));
-    l.xb_bf16_off = push(ck * vk::k_hidden * sizeof(uint16_t));
-    l.act_bf16_off = push(ck * vk::k_mlp_dim * sizeof(uint16_t));
-    l.w_bf16_off = push(w_bf16_bytes);
-    l.stage_off = push(stage_bytes);
-    l.blas_off = push(k_blas_ws_bytes);
+    l.pixels_off = alloc_off(b, static_cast<std::size_t>(height_px) * width_px * 3);
+    l.inv_freq_off = alloc_off(b, static_cast<std::size_t>(vk::k_rope_freqs) * sizeof(float));
+    l.h_off = alloc_off(b, sp * vk::k_hidden * sizeof(float));
+    l.qkv_off = alloc_off(b, std::size_t{3} * vk::k_heads * sp * vk::k_head_dim * sizeof(uint16_t));
+    l.gemm_f32_off = alloc_off(b, gemm_elems * sizeof(float));
+    l.xb_bf16_off = alloc_off(b, ck * vk::k_hidden * sizeof(uint16_t));
+    l.act_bf16_off = alloc_off(b, ck * vk::k_mlp_dim * sizeof(uint16_t));
+    l.w_bf16_off = alloc_off(b, w_bf16_bytes);
+    l.stage_off = alloc_off(b, stage_bytes);
+    l.blas_off = alloc_off(b, k_blas_ws_bytes);
     l.total_bytes = b.used_bytes(k_align_bytes);
     return l;
-}
-
-}  // namespace
-
-bool has_vision_weights(const std::filesystem::path& path) {
-    if (path.empty() || !std::filesystem::exists(path)) return false;
-    const checkpoint::Bundle b(path);
-    return find_first(b, {"model.visual.proj_out.weight", "mm.proj_out.weight", "mm.2.weight"}) !=
-           nullptr;
 }
 
 VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::VisionFormat fmt) {
@@ -481,6 +445,15 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
     return w;
 }
 
+}  // namespace
+
+bool has_vision_weights(const std::filesystem::path& path) {
+    if (path.empty() || !std::filesystem::exists(path)) return false;
+    const checkpoint::Bundle b(path);
+    return find_first(b, {"model.visual.proj_out.weight", "mm.proj_out.weight", "mm.2.weight"}) !=
+           nullptr;
+}
+
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
                              const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream)
     : stream_(stream),
@@ -491,11 +464,6 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts
       copy_stream_(cuda::OwnedStream::create()),
       h2d_done_{cuda::Event::create(), cuda::Event::create()},
       compute_done_{cuda::Event::create(), cuda::Event::create()} {}
-
-std::size_t VisionEncoder::workspace_bytes(int height_px, int width_px) const noexcept {
-    if (height_px < 1 || width_px < 1) return 0;
-    return plan_layout(height_px, width_px, weights_).total_bytes;
-}
 
 cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
     SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
@@ -556,7 +524,6 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     vk::gemm_bf16(q, vk::k_patch_dim, patch_w, vk::k_patch_dim, gemm_f32, vk::k_hidden, true, sp,
                   vk::k_hidden, vk::k_patch_dim, blas, stream_);
     vk::embed_assemble(gemm_f32, pos, cls, l.rows, l.cols, h, sp, stream_);
-    if (observer) observer(-1, h, l.seq_valid);
     vk::layernorm(h, ln_pre_w, ln_pre_b, sp, h, true, stream_);
     compute_done_[1].record(stream_);
 
@@ -605,7 +572,6 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
         vk::mlp_block(h, sp, w.format, mw, ms, blas, stream_);
 
         compute_done_[cur].record(stream_);
-        if (observer) observer(i, h, l.seq_valid);
     }
 
     compute_done_[(vk::k_layers - 1) & 1].wait(copy_stream_.get());

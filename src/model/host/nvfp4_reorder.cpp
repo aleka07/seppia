@@ -262,31 +262,12 @@ void dequant_nvfp4_ggml(const uint8_t* src, int cols, float* out, float global_s
 
 }  // namespace
 
-float f16_to_f32(uint16_t bits) noexcept { return seppia::f16_to_f32(bits); }
-
 float ue4m3_to_f32(uint8_t bits) noexcept {
     const uint8_t mag = bits & 0x7Fu;
-    if (mag == 0x7Fu) return 0.0f;
-    const uint32_t exp = (mag >> 3) & 0x0Fu;
-    const uint32_t mant = mag & 0x07u;
-    if (exp == 0) return static_cast<float>(mant) * (1.0f / 512.0f);
-    const uint32_t f32 = ((exp + 120u) << 23) | (mant << 20);
-    return std::bit_cast<float>(f32);
+    return mag == 0x7Fu ? 0.0f : seppia::fp8_e4m3_to_f32(mag);
 }
 
-float e4m3fn_to_f32(uint8_t bits) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(bits >> 7) << 31;
-    const uint32_t exp = (bits >> 3) & 0x0Fu;
-    const uint32_t mant = bits & 0x07u;
-    if (exp == 15u && mant == 7u) return std::bit_cast<float>(sign | 0x7FC00000u);
-    if (exp == 0) {
-        if (mant == 0) return std::bit_cast<float>(sign);
-        const float val = static_cast<float>(mant) * (1.0f / 512.0f);
-        return sign ? -val : val;
-    }
-    const uint32_t f32 = sign | ((exp + 120u) << 23) | (mant << 20);
-    return std::bit_cast<float>(f32);
-}
+float e4m3fn_to_f32(uint8_t bits) noexcept { return seppia::fp8_e4m3_to_f32(bits); }
 
 float e8m0_to_f32_half(uint8_t bits) noexcept {
     const uint32_t f32 = (bits < 2u) ? (0x00200000u << bits) : (static_cast<uint32_t>(bits - 1u) << 23);

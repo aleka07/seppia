@@ -4,13 +4,47 @@
 #include "core/host/check.h"
 #include "core/host/perf.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace seppia {
+
+model::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                         bool allow_pruned_unembed, bool enable_spec) {
+    model::RuntimeConfig cfg{};
+    cfg.model_path = resolved.options.model_path;
+    cfg.vision_path = resolved.options.vision_path;
+    cfg.facts = facts;
+    cfg.profile = resolved.profile;
+    cfg.policy = resolved.weight_policy;
+    cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
+    cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
+    cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
+    cfg.use_pruned_unembed = allow_pruned_unembed;
+    cfg.enable_spec = enable_spec;
+    return cfg;
+}
+
+int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller) {
+    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, profile.precision.kv,
+                                    profile.ctx.tokens);
+    if (fitted < 16) {
+        throw std::runtime_error(std::string(caller) +
+                                 ": insufficient free VRAM to fit minimum context");
+    }
+    return fitted;
+}
 
 Session::Session(model::Runtime& runtime, draft::Drafter* drafter, tier::Store* store,
                  int min_park_tokens) noexcept

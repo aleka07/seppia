@@ -32,6 +32,7 @@ class Heap {
 
   private:
     void ensure_reserved();
+    void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op);
     void unmap_from(std::size_t keep_chunks, bool is_nothrow);
 
     std::uintptr_t base_ = 0;

@@ -13,6 +13,13 @@ std::size_t checked_mul(std::size_t a, std::size_t b) {
     return a * b;
 }
 
+void validate_shape(const Tensor& t) {
+    if (t.ndim < 0 || t.ndim > 4) throw std::invalid_argument("tensor: invalid ndim");
+    for (int i = 0; i < t.ndim; ++i) {
+        if (t.ne[i] <= 0) throw std::invalid_argument("tensor: dimensions must be positive");
+    }
+}
+
 }  // namespace
 
 Tensor::Tensor(void* data_in, weights::Storage storage_in, std::initializer_list<int> shape)
@@ -32,10 +39,9 @@ Tensor::Tensor(void* data_in, weights::Storage storage_in, std::span<const int> 
 
 std::size_t Tensor::numel() const {
     if (ndim == 0) return 0;
-    if (ndim < 0 || ndim > 4) throw std::invalid_argument("tensor: invalid ndim");
+    validate_shape(*this);
     std::size_t total = 1;
     for (int i = 0; i < ndim; ++i) {
-        if (ne[i] <= 0) throw std::invalid_argument("tensor: dimensions must be positive");
         total = checked_mul(total, static_cast<std::size_t>(ne[i]));
     }
     return total;
@@ -43,10 +49,7 @@ std::size_t Tensor::numel() const {
 
 std::size_t Tensor::bytes() const {
     if (ndim == 0) return 0;
-    if (ndim < 0 || ndim > 4) throw std::invalid_argument("tensor: invalid ndim");
-    for (int i = 0; i < ndim; ++i) {
-        if (ne[i] <= 0) throw std::invalid_argument("tensor: dimensions must be positive");
-    }
+    validate_shape(*this);
     std::size_t rows = 1;
     for (int i = 1; i < ndim; ++i) {
         rows = checked_mul(rows, static_cast<std::size_t>(ne[i]));

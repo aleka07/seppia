@@ -106,23 +106,7 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         const bool msgs = layer.loop && p > 0;
         const bool boundary = (l % k_block_layers == 0);
 
-        float* hid = nullptr;
-        const float* base = nullptr;
-        const float* write = nullptr;
-        if (v == 0) {
-            hid = b.b0;
-            base = b.b0;
-        } else if (l == arch::k_loop_start && p > 0) {
-            hid = b.b1;
-            base = b.b1;
-        } else {
-            hid = l == 6    ? b.b1
-                  : l == 12 ? b.b2[static_cast<std::size_t>(p)]
-                  : l == 18 ? b.e[2]
-                            : b.hid;
-            base = b.part;
-            write = b.y2;
-        }
+        auto [hid, base, write] = visit_inputs(b, v, l, p);
 
         const edit::Visit prev_mlp_edit =
             prev_v >= 0 ? edit_.mlp[static_cast<std::size_t>(prev_v)] : edit::Visit{};
@@ -134,7 +118,7 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
             const float* src_base = i == 0 ? b.part : b.e[pm1];
             const float* src_write = i == 0 ? b.y2 : nullptr;
             const float* mq = weights_.message_queries + static_cast<std::size_t>(i) * 4 * k_hidden;
-            msg_mix = make_mix(b.msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
+            msg_mix = make_mix(b.block_tables.msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
                                i == 0 ? b.e[pm1] : nullptr, mq, 4, nullptr, nullptr, b.msgs);
             if (i == 0) write = nullptr;
         }
@@ -144,12 +128,12 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         float* partial_out = hid != base ? hid : nullptr;
 
         dense::Mix ap = msgs
-                            ? make_mix(b.attn_blocks_dev[vu], b.attn_nblocks[vu], base, write,
-                                       prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr,
-                                       nullptr, b.mixf)
-                            : make_mix(b.attn_blocks_dev[vu], b.attn_nblocks[vu], base, write,
-                                       prev_mlp_edit, partial_out, attn_q, attn_nq,
-                                       layer.attn_norm_mix, b.xin, nullptr);
+                            ? make_mix(b.block_tables.attn_blocks_dev[vu], b.block_tables.attn_nblocks[vu],
+                                       base, write, prev_mlp_edit, partial_out, attn_q, attn_nq,
+                                       nullptr, nullptr, b.mixf)
+                            : make_mix(b.block_tables.attn_blocks_dev[vu], b.block_tables.attn_nblocks[vu],
+                                       base, write, prev_mlp_edit, partial_out, attn_q, attn_nq,
+                                       layer.attn_norm3, b.xin, nullptr);
 
         if (tap < 3 && v == k_tap_visits[static_cast<std::size_t>(tap)]) {
             if (record_taps) {
@@ -238,10 +222,12 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
 
         const float* mbase = boundary ? nullptr : hid;
         dense::Mix mp =
-            msgs ? make_mix(b.mlp_blocks_dev[vu], b.mlp_nblocks[vu], mbase, b.y, edit_.attn[vu],
-                            b.part, layer.mlp_query, 1, nullptr, nullptr, b.mixm)
-                 : make_mix(b.mlp_blocks_dev[vu], b.mlp_nblocks[vu], mbase, b.y, edit_.attn[vu],
-                            b.part, layer.mlp_query, 1, layer.mlp_norm1, b.xm, nullptr);
+            msgs ? make_mix(b.block_tables.mlp_blocks_dev[vu], b.block_tables.mlp_nblocks[vu],
+                            mbase, b.y, edit_.attn[vu], b.part, layer.mlp_query, 1, nullptr,
+                            nullptr, b.mixm)
+                 : make_mix(b.block_tables.mlp_blocks_dev[vu], b.block_tables.mlp_nblocks[vu],
+                            mbase, b.y, edit_.attn[vu], b.part, layer.mlp_query, 1, layer.mlp_norm,
+                            b.xm, nullptr);
         if (history) {
             mp.copies[0] = dense::MixRowCopy{proj_out + k_seg_begin[k_seg_k], r_rows,
                                              b.hist_k + vu * m * k_kv_dim, k_kv_dim, k_kv_dim};
@@ -267,7 +253,7 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
             g.w_down = layer.mlp1_gate_down;
             g.w_forget = layer.mlp1_gate_forget;
             g.w_gain = layer.mlp1_gate_gain;
-            g.norm_w = layer.mlp_norm1;
+            g.norm_w = layer.mlp_norm;
             g.out_bf16 = b.xm;
             g.workspace = ds.dense;
             dense::mix_gate_router(mp, g, rt, facts_, paths_, stream);
@@ -290,7 +276,7 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         prev_v = v;
     }
 
-    dense::Mix fp = make_mix(b.final_blocks_dev, 4, b.part, b.y2,
+    dense::Mix fp = make_mix(b.block_tables.final_blocks_dev, 4, b.part, b.y2,
                              edit_.mlp[static_cast<std::size_t>(prev_v)], nullptr,
                              weights_.final_query, 1, weights_.final_norm, b.xf, nullptr);
     if (record_taps) {

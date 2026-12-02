@@ -1,7 +1,11 @@
 #include "core/host/os.h"
 
+#include "core/host/math.h"
+
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -33,8 +37,7 @@ std::size_t page_size_bytes() noexcept {
 }
 
 std::size_t round_up_page(std::size_t bytes) noexcept {
-    const std::size_t pg = page_size_bytes();
-    return (bytes + pg - 1) / pg * pg;
+    return math::align_up(bytes, page_size_bytes());
 }
 
 std::size_t ram_override_bytes() noexcept {
@@ -135,12 +138,21 @@ void MappedFile::advise_sequential() const noexcept {
 
 void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const noexcept {
     if (data_ == nullptr || size_ == 0 || offset >= size_) return;
-    const std::size_t pg = page_size_bytes();
-    const std::size_t begin = (offset + pg - 1) / pg * pg;
+    const std::size_t begin = round_up_page(offset);
     const std::size_t end = (bytes == 0 || bytes > size_ - offset) ? size_ : offset + bytes;
     if (begin < end) {
         ::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
     }
+}
+
+void MappedFile::advise_dontneed_range(const std::byte* ptr, std::size_t bytes) const noexcept {
+    if (size_ == 0) return;
+    if (ptr == nullptr) {
+        advise_dontneed();
+        return;
+    }
+    if (ptr < data_ || ptr >= data_ + size_) return;
+    advise_dontneed(static_cast<std::size_t>(ptr - data_), bytes);
 }
 
 template <class Out>
@@ -248,6 +260,20 @@ void set_env(const char* name, const char* value) {
 void unset_env(const char* name) {
     if (!name || !*name) return;
     ::unsetenv(name);
+}
+
+uint64_t process_id() noexcept { return static_cast<uint64_t>(::getpid()); }
+
+std::string hex_u64(uint64_t value) {
+    char buf[17]{};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
+    return std::string(buf, 16);
+}
+
+std::filesystem::path unique_temp_path(const std::filesystem::path& target) {
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t tag = seq.fetch_add(1, std::memory_order_relaxed);
+    return target.string() + ".tmp." + std::to_string(process_id()) + "." + std::to_string(tag);
 }
 
 }  // namespace seppia::os
