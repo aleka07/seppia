@@ -159,6 +159,20 @@ void wgemm_down(const weights::Expert& expert, const uint16_t* act_bf16, int tok
                 const RouteWork& work, uint16_t* down_bf16, const gpu::Facts& facts,
                 Stream stream);
 
+bool wgemm_fp8_supported(weights::ExpertFormat format, weights::GateUpLayout layout,
+                         bool is_up, const gpu::Facts& facts) noexcept;
+
+void quantize_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8,
+                  float* out_scales, Stream stream);
+
+void wgemm_gate_up_fp8(const weights::Expert& expert, const uint8_t* x_fp8, const float* x_scales,
+                       int tokens, const RouteWork& work, uint16_t* act_bf16,
+                       const gpu::Facts& facts, Stream stream);
+
+void wgemm_down_fp8(const weights::Expert& expert, const uint8_t* act_fp8, const float* act_scales,
+                    int tokens, const RouteWork& work, uint16_t* down_bf16,
+                    const gpu::Facts& facts, Stream stream);
+
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
              Stream stream);
 

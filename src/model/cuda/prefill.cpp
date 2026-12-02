@@ -1,6 +1,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/perf.h"
 #include "draft/host/shared.h"
 #include "kernels/attn/attn.h"
 #include "kernels/blas/blas.h"
@@ -615,8 +616,40 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             moe::topk(pf.router_logits, layer.router_bias, t_len, pf.idx, pf.wts, route_work.counts,
                       stream);
             moe::route(pf.idx, t_len, route_work, stream);
-            moe::wgemm_gate_up(layer.experts, pf.xm, t_len, route_work, pf.act, facts, stream);
-            moe::wgemm_down(layer.experts, pf.act, t_len, route_work, pf.down, facts, stream);
+            constexpr std::size_t k_fp8_align = 256;
+            const std::size_t proj_scratch_bytes =
+                static_cast<std::size_t>(pf.max_chunk) * k_proj_rows_full * sizeof(uint16_t);
+            const std::size_t up_fp8_bytes =
+                math::align_up(static_cast<std::size_t>(t_len) * k_hidden, k_fp8_align);
+            const std::size_t up_sc_bytes = static_cast<std::size_t>(t_len) * sizeof(float);
+            if (moe::wgemm_fp8_supported(layer.experts.w13_format, layer.experts.gate_up, true,
+                                         facts) &&
+                up_fp8_bytes + up_sc_bytes <= proj_scratch_bytes) {
+                auto* x_fp8 = reinterpret_cast<uint8_t*>(pf.proj);
+                auto* x_scales = reinterpret_cast<float*>(x_fp8 + up_fp8_bytes);
+                moe::quantize_fp8(pf.xm, t_len, k_hidden, x_fp8, x_scales, stream);
+                moe::wgemm_gate_up_fp8(layer.experts, x_fp8, x_scales, t_len, route_work, pf.act,
+                                       facts, stream);
+                perf::state().moe_mma.hit(true);
+            } else {
+                moe::wgemm_gate_up(layer.experts, pf.xm, t_len, route_work, pf.act, facts, stream);
+            }
+            const std::size_t down_fp8_bytes =
+                math::align_up(static_cast<std::size_t>(t_len) * k_top_k * k_inter, k_fp8_align);
+            const std::size_t down_sc_bytes =
+                static_cast<std::size_t>(t_len) * k_top_k * sizeof(float);
+            if (moe::wgemm_fp8_supported(layer.experts.w2_format, weights::GateUpLayout::interleaved,
+                                         false, facts) &&
+                down_fp8_bytes + down_sc_bytes <= proj_scratch_bytes) {
+                auto* act_fp8 = reinterpret_cast<uint8_t*>(pf.proj);
+                auto* act_scales = reinterpret_cast<float*>(act_fp8 + down_fp8_bytes);
+                moe::quantize_fp8(pf.act, t_len * k_top_k, k_inter, act_fp8, act_scales, stream);
+                moe::wgemm_down_fp8(layer.experts, act_fp8, act_scales, t_len, route_work, pf.down,
+                                    facts, stream);
+                perf::state().moe_mma.hit(true);
+            } else {
+                moe::wgemm_down(layer.experts, pf.act, t_len, route_work, pf.down, facts, stream);
+            }
             moe::combine(pf.down, pf.wts, t_len, pf.moe_sum, stream);
             dense::static_conv(pf.moe_sum, k_hidden, t_len, k_hidden, layer.mlp_conv,
                                state.conv_mlp_at(v), pf.y2, stream);
