@@ -6,24 +6,7 @@
 namespace seppia::kernels::attn::detail {
 namespace {
 
-struct LbParams {
-    const float* proj;
-    int64_t cap;
-    const float* q_scale;
-    const float* r_scale;
-    const float* rel_proj;
-    const float* k_conv;
-    const float* v_conv;
-    float* conv_k;
-    float* conv_v;
-    char* k_cache;
-    char* v_cache;
-    char* aux_cache;
-    const int64_t* pos;
-    uint32_t* counters;
-    float* part;
-    __nv_bfloat16* out;
-    uint32_t zero_opaque;
+struct LbParams : DecodeBaseParams {
     const uint8_t* tree_mask;
     const int8_t* pos_delta;
 };
@@ -96,67 +79,20 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     const bool owner = (rank == 0);
     const uint64_t pol = l2::policy<Evict>();
 
-    for (int i = tid; i < k_gqa * k_d / 4; i += k_nt) {
-        cp_ca16(f32(L::k_qs) + 4 * i, p.q_scale + g * k_gqa * k_d + 4 * i);
-    }
-    for (int i = tid; i < k_gqa * k_rel_dim / 4; i += k_nt) {
-        cp_ca16(f32(L::k_rs) + 4 * i, p.r_scale + g * k_gqa * k_rel_dim + 4 * i);
-    }
-    if (owner) {
-        for (int i = tid; i < 2 * k_d; i += k_nt) {
-            const int kv = i / k_d;
-            const int q = i % k_d;
-            cp_ca16(f32(L::k_w) + 4 * i,
-                    (kv ? p.v_conv : p.k_conv) + (q / (k_d / 4)) * k_conv_c + g * k_d + 4 * (q % (k_d / 4)));
-        }
-    }
-
+    stage_decode_weights<true>(p, g, tid, owner, f32(L::k_qs), f32(L::k_rs), f32(L::k_w));
     pdl_wait_fenced(p.zero_opaque);
-
-    for (int i = tid; i < M * k_gqa * k_d / 4; i += k_nt) {
-        cp_ca16(f32(L::k_q) + 4 * i,
-                p.proj + static_cast<std::size_t>(i / (k_gqa * k_d / 4)) * k_proj_cols_full +
-                    g * k_gqa * k_d + 4 * (i % (k_gqa * k_d / 4)));
-    }
-    for (int i = tid; i < M * k_gqa * k_rel_dim / 4; i += k_nt) {
-        cp_ca16(f32(L::k_rel) + 4 * i,
-                p.proj + static_cast<std::size_t>(i / (k_gqa * k_rel_dim / 4)) * k_proj_cols_full +
-                    k_off_rel + g * k_gqa * k_rel_dim + 4 * (i % (k_gqa * k_rel_dim / 4)));
-    }
-    for (int i = tid; i < k_rows; i += k_nt) {
-        cp_ca4(f32(L::k_sink) + i,
-               p.proj + static_cast<std::size_t>(i / k_gqa) * k_proj_cols_full + k_off_sink +
-                   g * k_gqa + (i % k_gqa));
-    }
-    if (owner) {
-        for (int i = tid; i < 3 * 2 * k_d / 4; i += k_nt) {
-            const int j = i / (2 * k_d / 4);
-            const int kv = (i / (k_d / 4)) % 2;
-            const int q = i % (k_d / 4);
-            cp_ca16(f32(L::k_st) + 4 * i, (kv ? p.conv_v : p.conv_k) + j * k_conv_c + g * k_d + 4 * q);
-        }
-        for (int i = tid; i < M * 2 * k_d / 4; i += k_nt) {
-            const int m = i / (2 * k_d / 4);
-            const int kv = (i / (k_d / 4)) % 2;
-            const int q = i % (k_d / 4);
-            cp_ca16(f32(L::k_x) + 4 * i,
-                    p.proj + static_cast<std::size_t>(m) * k_proj_cols_full +
-                        (kv ? k_off_v : k_off_k) + g * k_d + 4 * q);
-        }
-        for (int i = tid; i < M * 2; i += k_nt) {
-            cp_ca16(f32(L::k_dyn) + 4 * i,
-                    p.proj + static_cast<std::size_t>(i / 2) * k_proj_cols_full +
-                        ((i % 2) ? k_off_vdyn : k_off_kdyn) + g * 4);
-        }
-    }
+    stage_decode_inputs<M, true>(p, k_proj_cols_full, g, tid, owner, f32(L::k_q), f32(L::k_rel),
+                                 f32(L::k_sink), f32(L::k_st), f32(L::k_x), f32(L::k_dyn));
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
 
     const int stride = active_cs * k_nw;
     int b = rank * k_nw + warp;
     Regs cur, nxt;
-    auto blk_k = [&](int bi) { return p.k_cache + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_key_block_bytes; };
-    auto blk_v = [&](int bi) { return p.v_cache + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_val_block_bytes; };
+    auto* const kc = static_cast<char*>(p.k_cache);
+    auto* const vc = static_cast<char*>(p.v_cache);
+    auto blk_k = [&](int bi) { return kc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_key_block_bytes; };
+    auto blk_v = [&](int bi) { return vc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_val_block_bytes; };
     if (b < nb) cur.template load<true, Evict>(blk_k(b), blk_v(b), lane, pol);
 
     const TreePack tree = TreePack::load<M, Tree>(p.tree_mask, p.pos_delta);
@@ -203,7 +139,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
             const float y[4] = {round_bf16(xv.x * f), round_bf16(xv.y * f),
                                 round_bf16(xv.z * f), round_bf16(xv.w * f)};
             if (kv == 0) {
-                Codec::pack_k_warp(y, lane, m, kimg, nullptr);
+                Codec::pack_k_warp(y, lane, m, kimg);
             } else {
                 Codec::pack_v_warp(y, lane, m, vimg);
             }
@@ -371,13 +307,21 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
             Codec::copy_k_slot(kimg, m, blk_k(pos / k_lb_blk), pos % k_lb_blk, lane);
             Codec::copy_v_slot(vimg, m, blk_v(pos / k_lb_blk), pos % k_lb_blk, lane);
         }
-        if constexpr (!Tree) {
-            for (int idx = tid; idx < 3 * 2 * k_d; idx += k_nt) {
-                const int i = idx / (2 * k_d);
-                const int kv = (idx / k_d) % 2;
-                const int ch = idx % k_d;
-                (kv ? p.conv_v : p.conv_k)[i * k_conv_c + g * k_d + ch] = f32(L::k_nst)[idx];
-            }
+        if constexpr (!Tree) store_conv_state(f32(L::k_nst), p.conv_k, p.conv_v, g, tid);
+    };
+    auto write_out = [&]() {
+        for (int row = warp; row < k_rows; row += k_nw) {
+            float x[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) x[e] = red[row * k_d + 4 * lane + e];
+            const std::size_t h = static_cast<std::size_t>(row / k_gqa) * k_hq + g * k_gqa + (row % k_gqa);
+            write_lb_row<Codec>(
+                x, p.out + h * k_d,
+                [&](int dim) {
+                    return __ldcg(p.proj + static_cast<std::size_t>(row / k_gqa) * k_proj_cols_full +
+                                  k_off_gate + (g * k_gqa + (row % k_gqa)) * k_d + dim);
+                },
+                lane);
         }
     };
 
@@ -403,19 +347,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
             }
         }
         __syncthreads();
-        for (int row = warp; row < k_rows; row += k_nw) {
-            float x[4];
-#pragma unroll
-            for (int e = 0; e < 4; ++e) x[e] = red[row * k_d + 4 * lane + e];
-            const std::size_t h = static_cast<std::size_t>(row / k_gqa) * k_hq + g * k_gqa + (row % k_gqa);
-            write_lb_row<Codec>(
-                x, p.out + h * k_d,
-                [&](int dim) {
-                    return __ldcg(p.proj + static_cast<std::size_t>(row / k_gqa) * k_proj_cols_full +
-                                  k_off_gate + (g * k_gqa + (row % k_gqa)) * k_d + dim);
-                },
-                lane);
-        }
+        write_out();
         pdl_launch_dependents();
         owner_writes();
         return;
@@ -455,34 +387,16 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     }
 
     __shared__ uint32_t s_last;
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) s_last = (atomic_add_acq_rel(p.counters + 1 + g, 1u) == static_cast<uint32_t>(active_cs - 1)) ? 1u : 0u;
-    __syncthreads();
-    if (!s_last) {
+    if (!split_barrier_last(p.counters + 1 + g, active_cs, tid, s_last)) {
         if (owner) owner_writes();
         return;
     }
-    if (tid == 0) p.counters[1 + g] = 0u;
 
     float* const w_merge = f32(L::k_qh);
-    for (int row = tid; row < k_rows; row += k_nt) {
-        const float* src = p.part + static_cast<std::size_t>(g * active_cs) * k_rows * k_pstr + row * k_pstr;
-        const float sink = f32(L::k_sink)[row] * k_log2e;
-        float mx = sink;
-        for (int q = 0; q < active_cs; ++q) {
-            mx = fmaxf(mx, __ldcg(src + q * k_rows * k_pstr + k_d));
-        }
-        float l = ex2_approx_ftz(sink - mx);
-        float* const wr = w_merge + row * k_max_splits;
-        for (int q = 0; q < active_cs; ++q) {
-            const float2 ql = __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d));
-            const float f = ex2_approx_ftz(ql.x - mx);
-            wr[q] = f;
-            l += ql.y * f;
-        }
-        const float inv_l = 1.0f / l;
-        for (int q = 0; q < active_cs; ++q) wr[q] *= inv_l;
+    for (int row = tid >> 4; row < k_rows; row += k_nt / 16) {
+        const float* const src = p.part + static_cast<std::size_t>(g * active_cs) * k_rows * k_pstr + row * k_pstr;
+        merge_split_weights_16(src, k_rows * k_pstr, active_cs, tid & 15, f32(L::k_sink)[row] * k_log2e,
+                               w_merge + row * k_max_splits);
     }
     __syncthreads();
 
@@ -503,19 +417,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
         reinterpret_cast<float4*>(red + row * k_d)[d4] = a;
     }
     __syncthreads();
-    for (int row = warp; row < k_rows; row += k_nw) {
-        float x[4];
-#pragma unroll
-        for (int e = 0; e < 4; ++e) x[e] = red[row * k_d + 4 * lane + e];
-        const std::size_t h = static_cast<std::size_t>(row / k_gqa) * k_hq + g * k_gqa + (row % k_gqa);
-        write_lb_row<Codec>(
-            x, p.out + h * k_d,
-            [&](int dim) {
-                return __ldcg(p.proj + static_cast<std::size_t>(row / k_gqa) * k_proj_cols_full +
-                              k_off_gate + (g * k_gqa + (row % k_gqa)) * k_d + dim);
-            },
-            lane);
-    }
+    write_out();
     pdl_launch_dependents();
     if (owner) owner_writes();
 }
@@ -525,8 +427,7 @@ __global__ void __launch_bounds__(k_nt) pack_lb_kernel(const __nv_bfloat16* __re
                                                        const __nv_bfloat16* __restrict__ v,
                                                        int tokens, int64_t pos0,
                                                        char* __restrict__ kc,
-                                                       char* __restrict__ vc,
-                                                       char* __restrict__ auxc) {
+                                                       char* __restrict__ vc) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int item = blockIdx.x * k_nw + warp;
@@ -546,10 +447,7 @@ __global__ void __launch_bounds__(k_nt) pack_lb_kernel(const __nv_bfloat16* __re
     }
     char* const k_blk = kc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_key_block_bytes;
     char* const v_blk = vc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_val_block_bytes;
-    char* const a_blk = (Codec::k_aux_block_bytes > 0 && auxc != nullptr)
-                            ? (auxc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_aux_block_bytes)
-                            : nullptr;
-    Codec::pack_k_warp(yk, lane, slot, k_blk, a_blk);
+    Codec::pack_k_warp(yk, lane, slot, k_blk);
     Codec::pack_v_warp(yv, lane, slot, v_blk);
 }
 
@@ -590,33 +488,12 @@ template <int M, class Codec, l2::Evict Evict, bool Tree>
 void launch_lb_impl(const LbParams& p, const gpu::Facts& facts, bool use_pdl, cudaStream_t stream) {
     auto fn = lb_decode_kernel<M, Codec, Evict, Tree>;
     constexpr std::size_t k_smem = LbSmem<M, Codec>::k_bytes;
-    static const int per_sm_cached = [&] {
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(k_smem)));
-        int per_sm = 1;
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, k_nt, k_smem));
-        return std::max(1, per_sm);
-    }();
+    static const int per_sm_cached = cached_occupancy_blocks(fn, k_smem, k_nt);
     const int cs = std::max(1, std::min(k_max_splits,
                                         (facts.sms > 0 ? facts.sms : 80) * per_sm_cached / k_hkv));
     cudaLaunchAttribute attrs[2]{};
     const cudaLaunchConfig_t cfg = make_attn_launch_config(k_smem, stream, attrs, cs, false, use_pdl);
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, p));
-}
-
-template <class Codec, l2::Evict Evict, bool Tree>
-void launch_lb_m(int m, const LbParams& p, const gpu::Facts& facts, bool use_pdl, cudaStream_t stream) {
-    switch (m) {
-        case 1: launch_lb_impl<1, Codec, Evict, Tree>(p, facts, use_pdl, stream); break;
-        case 2: launch_lb_impl<2, Codec, Evict, Tree>(p, facts, use_pdl, stream); break;
-        case 3: launch_lb_impl<3, Codec, Evict, Tree>(p, facts, use_pdl, stream); break;
-        case 4: launch_lb_impl<4, Codec, Evict, Tree>(p, facts, use_pdl, stream); break;
-        case 5: launch_lb_impl<5, Codec, Evict, Tree>(p, facts, use_pdl, stream); break;
-        case 6: launch_lb_impl<6, Codec, Evict, Tree>(p, facts, use_pdl, stream); break;
-        case 7: launch_lb_impl<7, Codec, Evict, Tree>(p, facts, use_pdl, stream); break;
-        case 8: launch_lb_impl<8, Codec, Evict, Tree>(p, facts, use_pdl, stream); break;
-        default: SEPPIA_CHECK(false, "attn::decode_lb: m must be in 1..8");
-    }
 }
 
 constexpr int k_vecs_per_tok = (k_hkv * k_d) / 8;
@@ -714,35 +591,21 @@ void decode_lb(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
 
     LbParams p{};
-    p.proj = args.proj;
-    p.cap = args.cache_rows;
-    p.q_scale = args.q_scale;
-    p.r_scale = args.r_scale;
-    p.rel_proj = args.rel_proj;
-    p.k_conv = args.k_conv;
-    p.v_conv = args.v_conv;
-    p.conv_k = args.conv_k_state;
-    p.conv_v = args.conv_v_state;
-    p.k_cache = static_cast<char*>(args.k_cache);
-    p.v_cache = static_cast<char*>(args.v_cache);
-    p.aux_cache = static_cast<char*>(args.aux_cache);
-    p.pos = args.pos;
-    p.counters = args.workspace.counters;
-    p.part = static_cast<float*>(args.workspace.scratch);
-    p.out = static_cast<__nv_bfloat16*>(args.out);
-    p.zero_opaque = 0u;
+    fill_decode_base(p, args, true, 0, false);
     p.tree_mask = args.tree_mask;
     p.pos_delta = args.pos_delta;
 
     dispatch_lb_format(args.format, [&](auto codec_tag) {
         using Codec = decltype(codec_tag);
-        if (use_tree) {
-            if (use_l2) launch_lb_m<Codec, l2::Evict::first, true>(args.m, p, facts, use_pdl, stream);
-            else launch_lb_m<Codec, l2::Evict::none, true>(args.m, p, facts, use_pdl, stream);
-        } else {
-            if (use_l2) launch_lb_m<Codec, l2::Evict::first, false>(args.m, p, facts, use_pdl, stream);
-            else launch_lb_m<Codec, l2::Evict::none, false>(args.m, p, facts, use_pdl, stream);
-        }
+        dispatch_m<1, k_max_decode_m>(args.m, "attn::decode_lb: m must be in 1..8", [&](auto m_c) {
+            dispatch_bool(use_tree, [&](auto tree_c) {
+                dispatch_bool(use_l2, [&](auto l2_c) {
+                    constexpr l2::Evict k_ev = decltype(l2_c)::value ? l2::Evict::first : l2::Evict::none;
+                    launch_lb_impl<decltype(m_c)::value, Codec, k_ev, decltype(tree_c)::value>(
+                        p, facts, use_pdl, stream);
+                });
+            });
+        });
     });
 }
 
@@ -770,7 +633,7 @@ void pack_kv_impl(const PackKv& args, Stream stream) {
         pack_lb_kernel<Codec><<<blocks, k_nt, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(args.k), static_cast<const __nv_bfloat16*>(args.v),
             args.tokens, args.pos0, static_cast<char*>(args.k_cache),
-            static_cast<char*>(args.v_cache), static_cast<char*>(args.aux_cache));
+            static_cast<char*>(args.v_cache));
         CUDA_CHECK(cudaGetLastError());
     });
 }
@@ -788,15 +651,9 @@ void compact_kv(const CompactKv& args, Stream stream) {
     SEPPIA_CHECK(args.k_cache && args.v_cache, "attn::compact_kv: null cache pointer");
     SEPPIA_CHECK((args.backup_k == nullptr) == (args.backup_v == nullptr),
                  "attn::compact_kv: backup_k and backup_v must both be null or both non-null");
-    uint64_t path_pack = 0ULL;
     bool identity = true;
-    for (int k = 0; k < args.path_len; ++k) {
-        SEPPIA_CHECK(args.path[k] < args.m, "attn::compact_kv: path index out of range");
-        SEPPIA_CHECK(k == 0 || args.path[k] > args.path[k - 1],
-                     "attn::compact_kv: path must be strictly increasing");
-        if (args.path[k] != k) identity = false;
-        path_pack |= static_cast<uint64_t>(args.path[k]) << (8 * k);
-    }
+    const uint64_t path_pack = detail::pack_strict_path(
+        args.path, args.m, args.path_len, "attn::compact_kv: invalid path", &identity);
 
     if (args.window == k_window) {
         SEPPIA_CHECK(args.format == kv::Format::bf16, "attn::compact_kv: sliding must be bf16");
