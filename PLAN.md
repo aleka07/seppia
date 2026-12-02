@@ -1,7 +1,7 @@
 # Seppia · Research Program Plan
 
 ## Program Goal
-Push `seppia` bare-metal decode, speculative decode (DSpark), chunked prefill, and 230K/500K long-context inference for **Inkling-2-Mini** (and **Caveling-2-Mini** GGUF fine-tunes) on **RTX 4090 (`sm_89`)** straight against the first-principles theoretical silicon ceiling — with zero numerical regression, bit-exact eager-vs-graph identity, `0` `perf_lint` violations, and clean zero-slop C++20/CUDA code.
+Complete **4 full `research-lab` optimization rounds** (Round 0 baseline + PR, then Rounds 1–4) pushing `seppia` on **RTX 4090 (`sm_89`)** toward **`500 tok/s`** — zero tricks, 100% golden/oracle parity, pure math, and maximal kernel + 72 MB L2 / HBM memory utilization.
 
 - **Target Hardware:** RTX 4090 (`workstation-4090-remote`, `sm_89`, 128 SMs, 72 MB L2, 24 GiB GDDR6X).
 - **Off-Limits Hardware:** RTX 3090 (`workstation-remote`) is **STRICTLY OFF-LIMITS / DO NOT USE**.
@@ -9,13 +9,14 @@ Push `seppia` bare-metal decode, speculative decode (DSpark), chunked prefill, a
 
 ---
 
-## Current Round · Round 0 — Hardware Ceilings, Correctness Lock & Baseline Profile
-**Round 0 Goal:** Measure RTX 4090 (`sm_89`) raw silicon ceilings, calibrate A/A noise spread, derive exact Inkling-2-Mini byte/FLOP ceilings in `docs/ceilings.md`, capture baseline `nsys`/`ncu` kernel attribution, and lock 100% green correctness across CPU, L0 FP64 oracles, L1 eager-vs-graph bit-identity, L2 330 golden stages, GGUF parity, and `perf_lint`.
+## Current Round · Round 0 — First Working Engine, Ceilings, Parity, `unslop` & PR
+**Round 0 Goal:** Ship the first working, bit-exact, super-fast `seppia` binary on RTX 4090 (`sm_89`), measure raw silicon ceilings + `docs/ceilings.md` + baseline `nsys`/`ncu` attribution, lock CPU/L0/L1/L2 (330 golden stages)/GGUF parity, run full `unslop` (`0` `perf_lint` violations), and open the **Round 0 PR**.
 
 | Line | Persona | Brief | Exclusive Claims | Status |
 |---|---|---|---|---|
-| `S0-01` | **The Roofline Physicist** | [briefs/R0/S0-01.md](briefs/R0/S0-01.md) | `docs/ceilings.md`, `results/S0-01/*` | Ready (awaiting CUDA wave completion) |
-| `S0-02` | **The Bit-Exact Warden** | [briefs/R0/S0-02.md](briefs/R0/S0-02.md) | `results/S0-02/*` | Ready (awaiting CUDA wave completion) |
+| `S0-01` | **The Roofline Physicist** | [briefs/R0/S0-01.md](briefs/R0/S0-01.md) | `docs/ceilings.md`, `results/S0-01/*` | Ready (awaiting 4090 green light) |
+| `S0-02` | **The Bit-Exact Warden** | [briefs/R0/S0-02.md](briefs/R0/S0-02.md) | `results/S0-02/*` | Ready (awaiting 4090 green light) |
+| `S0-03` | **The Butcher** | [briefs/R0/S0-03.md](briefs/R0/S0-03.md) | `unslop` audit + Round 0 PR | Queued after `S0-01` + `S0-02` |
 
 ---
 
@@ -56,6 +57,11 @@ Full technical details in [docs/roadmap.md](docs/roadmap.md), scoped strictly to
   - `S3-02` (**The Graph Surgeon**): `src/kernels/draft/*`, `src/model/cuda/spec.cpp` — fast INT8 `markov_logits`, `__constant__` RoPE `inv_freq`, fused radix top-1024, `movmatrix` draft attention, 1-round-ahead CPU/GPU speculative overlap.
   - `S3-03` (**The Quant Blacksmith**): `src/kernels/blas/blas.cpp`, `src/kernels/dense/{rows,dequant}.cu` — pinned `sm_89` cuBLASLt algos, native `sm_89` FP8 TC prefill, 1-warp-per-row `gate_apply`, fused `static_conv`.
   - `S3-04` (**The Wave Scheduler**): `src/kernels/head/*` — `float4` scans over 16B-aligned `logits_stride_elems`, 16-bit monotonic softcap radix `top_k` (11→5 launches), fused greedy block-argmax.
+  - Round 3 Close: **The Butcher** (`unslop`) + **The Hanging Judge** (full gate + A/B/A/B + fresh `nsys`/`ncu` + Round 3 PR).
+
+- **Round 4 · Final 500 tok/s Silicon-Ceiling Push (driven strictly by Round 3's fresh `nsys`/`ncu` attribution):**
+  - `S4-01..S4-04`: Attack the remaining top 3–4 microsecond gaps between Round 3 and `docs/ceilings.md` (MonoMoE weight-major persistent mega-kernel fusion, 72 MB L2 looped-layer `[6, 18)` pinning, PolyGraph single max-grid CUDA Graph, BitDecoding L2-swizzled 4-bit KV, and remaining launch/sync bubbles).
+  - Round 4 Close: **The Butcher** (final whole-repo `unslop` + `0` `perf_lint` violations) + **The Hanging Judge** (final full `bench-v3` + GGUF + quality gate + final PR).
 
 ---
 

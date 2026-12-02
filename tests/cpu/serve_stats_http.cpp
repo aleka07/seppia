@@ -151,7 +151,7 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(res->status, 200);
         SEPPIA_TEST_CHECK(res->get_header_value("Content-Type").find("text/html") != std::string::npos);
         SEPPIA_TEST_CHECK(res->body.find("<title>seppia</title>") != std::string::npos);
-        SEPPIA_TEST_CHECK(res->body.find("Sepia officinalis") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("local inference") != std::string::npos);
         SEPPIA_TEST_CHECK(res->body.find("/v1/stats") != std::string::npos);
         SEPPIA_TEST_CHECK(res->body.find("system-prompt") == std::string::npos);
     }

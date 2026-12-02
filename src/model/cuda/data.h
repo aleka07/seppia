@@ -1,0 +1,347 @@
+#pragma once
+
+#include "core/cuda/heap.h"
+#include "core/cuda/memory.h"
+#include "core/host/math.h"
+#include "kernels/attn/attn.h"
+#include "kernels/control/control.h"
+#include "seppia/arch.h"
+#include "seppia/edit.h"
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "seppia/types.h"
+#include "seppia/weights.h"
+#include "seppia/weights_policy.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <vector>
+
+namespace seppia::draft {
+class Drafter;
+}
+
+namespace seppia::model {
+
+struct PrefillRequest;
+struct PrefillResult;
+struct Workspace;
+class VisionEncoder;
+
+inline constexpr int k_hidden = arch::k_hidden;
+inline constexpr int k_q_heads = arch::k_q_heads;
+inline constexpr int k_kv_heads = arch::k_kv_heads;
+inline constexpr int k_head_dim = arch::k_head_dim;
+inline constexpr int k_kv_dim = k_kv_heads * k_head_dim;
+inline constexpr int k_d_rel = kernels::attn::k_rel_dim;
+inline constexpr int k_rel_extent = kernels::attn::k_rel_extent;
+inline constexpr int k_window = kernels::attn::k_window;
+inline constexpr int k_inter = arch::k_inter;
+inline constexpr int k_experts = arch::k_experts;
+inline constexpr int k_top_k = arch::k_top_k;
+inline constexpr int k_conv_k = 4;
+inline constexpr int k_block_layers = 6;
+inline constexpr int k_gate_rank = 64;
+inline constexpr int k_vocab_padded = arch::k_vocab_padded;
+inline constexpr int k_vocab_unpadded = arch::k_vocab_unpadded;
+inline constexpr int k_logits_stride = math::align_up(k_vocab_unpadded, 16);
+inline constexpr int k_unembed_slice_rows = 16384;
+inline constexpr int k_num_taps = 4;
+inline constexpr std::array<int, 3> k_tap_visits = {5, 23, 41};
+inline constexpr std::array<int, 4> k_decode_widths = {1, 2, 4, 8};
+inline constexpr std::array<int, 3> k_verify_widths = {2, 4, 8};
+
+struct Visit {
+    int layer = 0;
+    int pass = 0;
+};
+
+constexpr bool is_full_layer_idx(int layer) noexcept {
+    return layer == 5 || layer == 11 || layer == 17 || layer == 23;
+}
+
+constexpr bool is_loop_layer_idx(int layer) noexcept {
+    return layer >= arch::k_loop_start && layer < arch::k_loop_end;
+}
+
+inline constexpr std::array<Visit, arch::k_visits> k_visits = [] {
+    std::array<Visit, arch::k_visits> plan{};
+    int v = 0;
+    for (int l = 0; l < arch::k_loop_start; ++l) plan[v++] = {l, 0};
+    for (int p = 0; p < arch::k_loop_passes; ++p) {
+        for (int l = arch::k_loop_start; l < arch::k_loop_end; ++l) plan[v++] = {l, p};
+    }
+    for (int l = arch::k_loop_end; l < arch::k_layers; ++l) plan[v++] = {l, 0};
+    return plan;
+}();
+
+inline constexpr std::array<int, arch::k_visits> k_ring_index = [] {
+    std::array<int, arch::k_visits> out{};
+    int n = 0;
+    for (int v = 0; v < arch::k_visits; ++v) {
+        out[v] = is_full_layer_idx(k_visits[v].layer) ? -1 : n++;
+    }
+    return out;
+}();
+
+inline constexpr std::array<int, arch::k_visits> k_full_index = [] {
+    std::array<int, arch::k_visits> out{};
+    int n = 0;
+    for (int v = 0; v < arch::k_visits; ++v) {
+        out[v] = is_full_layer_idx(k_visits[v].layer) ? n++ : -1;
+    }
+    return out;
+}();
+
+enum Seg : int {
+    k_seg_q = 0,
+    k_seg_gate = 1,
+    k_seg_rel = 2,
+    k_seg_sink = 3,
+    k_seg_k = 4,
+    k_seg_v = 5,
+    k_seg_k_dyn = 6,
+    k_seg_v_dyn = 7,
+    k_num_segs = 8,
+};
+
+inline constexpr std::array<int, k_num_segs> k_seg_rows = {
+    k_q_heads * k_head_dim,
+    k_q_heads * k_head_dim,
+    k_q_heads * k_d_rel,
+    k_q_heads,
+    k_kv_dim,
+    k_kv_dim,
+    k_kv_heads * k_conv_k,
+    k_kv_heads * k_conv_k,
+};
+
+inline constexpr std::array<int, k_num_segs> k_seg_input = {0, 0, 0, 0, 1, 2, 1, 2};
+
+inline constexpr std::array<int, k_num_segs + 1> k_seg_begin = [] {
+    std::array<int, k_num_segs + 1> b{};
+    for (int s = 0; s < k_num_segs; ++s) b[s + 1] = b[s] + k_seg_rows[s];
+    return b;
+}();
+
+inline constexpr int k_proj_rows_sliding = k_seg_begin[k_seg_k_dyn];
+inline constexpr int k_proj_rows_full = k_seg_begin[k_num_segs];
+
+constexpr int num_segs(bool full) noexcept { return full ? k_num_segs : k_seg_k_dyn; }
+constexpr int proj_rows(bool full) noexcept { return full ? k_proj_rows_full : k_proj_rows_sliding; }
+
+constexpr int width_slot(int m) noexcept {
+    switch (m) {
+        case 1: return 0;
+        case 2: return 1;
+        case 4: return 2;
+        case 8: return 3;
+        default: return -1;
+    }
+}
+
+struct Layer {
+    int idx = 0;
+    bool full = false;
+    bool loop = false;
+
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    const float* v_norm = nullptr;
+    const float* attn_norm = nullptr;
+    const float* mlp_norm = nullptr;
+    const float* attn_norm3 = nullptr;
+    const float* attn_norm_mix = nullptr;
+    const float* mlp_norm1 = nullptr;
+
+    weights::Dense wproj{};
+    weights::Dense wo{};
+
+    const float* q_scale = nullptr;
+    const float* r_scale = nullptr;
+    const float* rel_proj = nullptr;
+    const float* k_static = nullptr;
+    const float* v_static = nullptr;
+    const float* k_conv = nullptr;
+    const float* v_conv = nullptr;
+    const float* attn_conv = nullptr;
+    const float* mlp_conv = nullptr;
+    const float* router_bias = nullptr;
+    const uint16_t* router_bf16 = nullptr;
+    const float* attn_query = nullptr;
+    int attn_query_count = 0;
+    const float* mlp_query = nullptr;
+
+    const uint16_t* qkv_gate_down = nullptr;
+    const uint16_t* qkv_gate_forget = nullptr;
+    const uint16_t* qkv_gate_gain = nullptr;
+    const uint16_t* mlp1_gate_down = nullptr;
+    const uint16_t* mlp1_gate_forget = nullptr;
+    const uint16_t* mlp1_gate_gain = nullptr;
+
+    weights::Expert experts{};
+};
+
+struct Weights {
+    std::array<Layer, arch::k_layers> layers{};
+    weights::Dense embed{};
+    const float* embed_norm = nullptr;
+    const float* final_query = nullptr;
+    const float* final_norm = nullptr;
+    weights::Dense unembed{};
+    const float* message_queries = nullptr;
+    weights::Policy resolved_policy{};
+    weights::Container container = weights::Container::safetensors;
+    uint64_t model_hash = 0;
+    cuda::Heap heap;
+    cuda::MappedHost embed_host;
+};
+
+struct State {
+    int max_ctx_tokens = 0;
+    int cap_ctx_tokens = 0;
+    kv::Format kv_format = kv::Format::int8;
+    int length = 0;
+
+    uint16_t* k_ring = nullptr;
+    uint16_t* v_ring = nullptr;
+    int64_t* ring_pos = nullptr;
+    float* conv_k = nullptr;
+    float* conv_v = nullptr;
+    float* conv_attn = nullptr;
+    float* conv_mlp = nullptr;
+
+    std::array<void*, arch::k_full_visits> k_full{};
+    std::array<void*, arch::k_full_visits> v_full{};
+    std::array<void*, arch::k_full_visits> aux_full{};
+
+    cuda::Heap fixed_heap;
+    std::array<cuda::Heap, arch::k_full_visits> k_heaps{};
+    std::array<cuda::Heap, arch::k_full_visits> v_heaps{};
+    std::array<cuda::Heap, arch::k_full_visits> aux_heaps{};
+
+    uint16_t* k_ring_at(int ring) const noexcept {
+        return k_ring + static_cast<std::size_t>(ring) * k_window * k_kv_dim;
+    }
+    uint16_t* v_ring_at(int ring) const noexcept {
+        return v_ring + static_cast<std::size_t>(ring) * k_window * k_kv_dim;
+    }
+    int64_t* ring_pos_at(int ring) const noexcept {
+        return ring_pos + static_cast<std::size_t>(ring) * k_window;
+    }
+    float* conv_k_at(int visit) const noexcept {
+        return conv_k + static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_kv_dim;
+    }
+    float* conv_v_at(int visit) const noexcept {
+        return conv_v + static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_kv_dim;
+    }
+    float* conv_attn_at(int visit) const noexcept {
+        return conv_attn + static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_hidden;
+    }
+    float* conv_mlp_at(int visit) const noexcept {
+        return conv_mlp + static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_hidden;
+    }
+
+    kernels::control::StatePtrs control_ptrs() const noexcept;
+    kv::CacheView kv_cache_view() const noexcept;
+    void map_ctx(int fitted_ctx_tokens, Stream stream);
+    std::size_t checkpoint_bytes() const noexcept;
+    std::size_t full_rows_bytes(int tokens) const;
+    void save_checkpoint(void* dst_dev, Stream stream) const;
+    void restore_checkpoint(const void* src_dev, Stream stream);
+    std::vector<ConstDeviceSpan> park_read_spans(int tokens) const;
+    std::vector<DeviceSpan> park_write_spans(int tokens);
+};
+
+struct Buffers {
+    int m = 0;
+    bool has_history = false;
+    int64_t* token = nullptr;
+    float* b0 = nullptr;
+    float* b1 = nullptr;
+    std::array<float*, arch::k_loop_passes> b2{};
+    std::array<float*, arch::k_loop_passes> e{};
+    float* hid = nullptr;
+    float* part = nullptr;
+    float* y = nullptr;
+    float* y2 = nullptr;
+    uint16_t* xin = nullptr;
+    float* mixf = nullptr;
+    float* msgs = nullptr;
+    uint16_t* xm = nullptr;
+    float* mixm = nullptr;
+    float* proj_sliding = nullptr;
+    float* proj_full = nullptr;
+    uint16_t* attn_out = nullptr;
+    int32_t* idx = nullptr;
+    float* wts = nullptr;
+    uint16_t* act = nullptr;
+    uint16_t* xf = nullptr;
+    float* logits = nullptr;
+    uint16_t* taps = nullptr;
+    float* hist_attn = nullptr;
+    float* hist_mlp = nullptr;
+    float* hist_k = nullptr;
+    float* hist_v = nullptr;
+
+    std::array<const float* const*, arch::k_visits> attn_blocks_dev{};
+    std::array<int, arch::k_visits> attn_nblocks{};
+    std::array<const float* const*, arch::k_visits> mlp_blocks_dev{};
+    std::array<int, arch::k_visits> mlp_nblocks{};
+    std::array<const float* const*, arch::k_loop_passes> msg_blocks_dev{};
+    const float* const* final_blocks_dev = nullptr;
+};
+
+struct BlockTables {
+    std::array<const float* const*, arch::k_visits> attn_blocks_dev{};
+    std::array<int, arch::k_visits> attn_nblocks{};
+    std::array<const float* const*, arch::k_visits> mlp_blocks_dev{};
+    std::array<int, arch::k_visits> mlp_nblocks{};
+    std::array<const float* const*, arch::k_loop_passes> msg_blocks_dev{};
+    const float* const* final_blocks_dev = nullptr;
+};
+
+class Decoder {
+  public:
+    Decoder(const Weights& weights, const edit::Plan& edit_plan, State& state, Workspace& ws,
+            const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+    ~Decoder();
+
+    Decoder(const Decoder&) = delete;
+    Decoder& operator=(const Decoder&) = delete;
+
+    void decode(const Buffers& b, const int64_t* pos_dev, bool history, bool record_taps,
+                Stream stream);
+
+  private:
+    const Weights& weights_;
+    const edit::Plan& edit_;
+    State& state_;
+    Workspace& ws_;
+    gpu::Facts facts_;
+    gpu::Paths paths_;
+    cuda::DeviceBuffer segments_buf_;
+    const int* seg_sliding_single_ = nullptr;
+    const int* seg_sliding_multi_ = nullptr;
+    const int* seg_full_ = nullptr;
+};
+
+std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
+                                      const weights::Policy& policy, Stream stream);
+
+Layer load_layer(const std::filesystem::path& model_path, int layer_idx,
+                 const weights::Policy& policy, Stream stream, cuda::Heap& heap);
+
+std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stream stream);
+
+void reset_state(State& state, Stream stream);
+
+PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, State& state,
+                          Workspace& ws, const gpu::Facts& facts, const gpu::Profile& profile,
+                          VisionEncoder* vision, const PrefillRequest& req,
+                          draft::Drafter* drafter, Stream stream);
+
+}  // namespace seppia::model

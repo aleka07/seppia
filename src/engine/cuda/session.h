@@ -1,0 +1,47 @@
+#pragma once
+
+#include "model/cuda/runtime.h"
+#include "seppia/draft.h"
+#include "seppia/engine.h"
+#include "seppia/tier.h"
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace seppia {
+
+class Session {
+  public:
+    struct PrefillOutcome {
+        const float* last_logits_dev = nullptr;
+        int reused_tokens = 0;
+        ReuseMode reuse = ReuseMode::none;
+        bool cancelled = false;
+    };
+
+    Session(model::Runtime& runtime, draft::Drafter* drafter, tier::Store* store,
+            int min_park_tokens) noexcept;
+
+    PrefillOutcome prepare_and_prefill(const Prompt& prompt, CancelToken cancel);
+    void note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced);
+    void forget_state() noexcept;
+
+    int used_ctx_tokens() const noexcept { return static_cast<int>(tokens_in_state_.size()); }
+
+  private:
+    void park_live();
+    void reset_all();
+
+    model::Runtime& runtime_;
+    draft::Drafter* drafter_ = nullptr;
+    tier::Store* store_ = nullptr;
+    int min_park_tokens_ = 256;
+
+    std::vector<int32_t> tokens_in_state_;
+    std::vector<int32_t> checkpoint_ids_;
+    bool has_checkpoint_ = false;
+    bool drafter_in_step_ = true;
+};
+
+}  // namespace seppia

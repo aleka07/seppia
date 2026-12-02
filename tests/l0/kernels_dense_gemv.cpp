@@ -1,0 +1,771 @@
+#include "l0_common.h"
+
+#include "kernels/common/quant_blocks.cuh"
+#include "kernels/dense/dense.h"
+#include "model/host/nvfp4_reorder.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <vector>
+
+using namespace seppia;
+using namespace seppia::test::l0;
+namespace dense = seppia::kernels::dense;
+namespace kq = seppia::kernels;
+
+namespace {
+
+constexpr int k_h = arch::k_hidden;
+
+void pack_int8_sm(const int* q, uint8_t* out) {
+    auto ms = [&](int m, int s) {
+        return static_cast<uint8_t>(std::abs(q[m]) | (q[s] < 0 ? 0x80 : 0));
+    };
+    out[0] = ms(0, 2);
+    out[1] = ms(3, 0);
+    out[2] = ms(1, 3);
+    out[3] = ms(2, 1);
+}
+
+weights::Storage storage_of(weights::DenseFormat fmt) {
+    switch (fmt) {
+        case weights::DenseFormat::q8_0: return weights::Storage::q8_0;
+        case weights::DenseFormat::q4_k: return weights::Storage::q4_k;
+        case weights::DenseFormat::q6_k: return weights::Storage::q6_k;
+        default: SEPPIA_TEST_CHECK(false); return weights::Storage::f32;
+    }
+}
+
+struct DenseMat {
+    int rows = 0;
+    int cols = 0;
+    weights::DenseFormat fmt = weights::DenseFormat::bf16;
+    int group_elems = 0;
+    bool has_zeros = false;
+    std::vector<double> ref_vals;  // [rows, cols] effective dequantized values
+    std::vector<float> row_scales;
+    std::optional<DeviceArray<uint8_t>> data;
+    std::optional<DeviceArray<uint8_t>> scales;
+    std::optional<DeviceArray<uint8_t>> zeros;
+    const int32_t* row_map = nullptr;
+
+    weights::Dense desc(int override_rows = -1) const {
+        weights::Dense d{};
+        d.data = data->get();
+        d.scales = scales ? scales->get() : nullptr;
+        d.zeros = zeros ? zeros->get() : nullptr;
+        d.row_map = row_map;
+        d.rows = override_rows > 0 ? override_rows : rows;
+        d.cols = cols;
+        d.group_elems = group_elems;
+        d.format = fmt;
+        return d;
+    }
+
+    double dot(int r, const float* x) const {
+        double s = 0.0;
+        const double* row = &ref_vals[static_cast<std::size_t>(r) * cols];
+        for (int k = 0; k < cols; ++k) s += row[k] * static_cast<double>(x[k]);
+        return s;
+    }
+};
+
+DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fmt, double sd,
+                    bool with_zeros = true) {
+    DenseMat m;
+    m.rows = rows;
+    m.cols = cols;
+    m.fmt = fmt;
+    m.ref_vals.resize(static_cast<std::size_t>(rows) * cols);
+
+    if (fmt == weights::DenseFormat::bf16) {
+        const auto v = randn_bf16(rng, static_cast<std::size_t>(rows) * cols, sd);
+        for (std::size_t i = 0; i < v.size(); ++i) m.ref_vals[i] = v[i];
+        const auto b = to_bf16(v);
+        std::vector<uint8_t> bytes(b.size() * 2);
+        std::memcpy(bytes.data(), b.data(), bytes.size());
+        m.data.emplace(bytes);
+    } else if (fmt == weights::DenseFormat::fp8) {
+        std::vector<uint8_t> codes(static_cast<std::size_t>(rows) * cols);
+        m.row_scales.resize(rows);
+        for (int r = 0; r < rows; ++r) {
+            m.row_scales[r] = static_cast<float>(sd / 64.0 * rng.uniform(0.5, 1.5));
+            for (int k = 0; k < cols; ++k) {
+                const uint8_t c = f32_to_e4m3(static_cast<float>(rng.normal() * 64.0));
+                codes[static_cast<std::size_t>(r) * cols + k] = c;
+                m.ref_vals[static_cast<std::size_t>(r) * cols + k] =
+                    static_cast<double>(fp8_e4m3_to_f32(c)) * static_cast<double>(m.row_scales[r]);
+            }
+        }
+        m.data.emplace(codes);
+        std::vector<uint8_t> sb(m.row_scales.size() * sizeof(float));
+        std::memcpy(sb.data(), m.row_scales.data(), sb.size());
+        m.scales.emplace(sb);
+    } else if (fmt == weights::DenseFormat::int8) {
+        std::vector<uint8_t> codes(static_cast<std::size_t>(rows) * cols);
+        m.row_scales.resize(rows);
+        for (int r = 0; r < rows; ++r) {
+            m.row_scales[r] = static_cast<float>(sd / 64.0 * rng.uniform(0.5, 1.5));
+            for (int k = 0; k < cols; k += 4) {
+                int q[4];
+                for (int j = 0; j < 4; ++j) {
+                    q[j] = static_cast<int>(rng.uniform() * 255.0) - 127;
+                    m.ref_vals[static_cast<std::size_t>(r) * cols + k + j] =
+                        static_cast<double>(q[j]) * static_cast<double>(m.row_scales[r]);
+                }
+                pack_int8_sm(q, &codes[static_cast<std::size_t>(r) * cols + k]);
+            }
+        }
+        m.data.emplace(codes);
+        std::vector<uint8_t> sb(m.row_scales.size() * sizeof(float));
+        std::memcpy(sb.data(), m.row_scales.data(), sb.size());
+        m.scales.emplace(sb);
+    } else if (fmt == weights::DenseFormat::int4) {
+        m.group_elems = 128;
+        m.has_zeros = with_zeros;
+        const int ng = cols / 128;
+        std::vector<uint32_t> words(static_cast<std::size_t>(rows) * (cols / 8));
+        std::vector<uint16_t> scales(static_cast<std::size_t>(rows) * ng);
+        const std::size_t zstride = static_cast<std::size_t>((ng + 1) / 2);
+        std::vector<uint8_t> zeros(static_cast<std::size_t>(rows) * zstride, 0);
+        for (int r = 0; r < rows; ++r) {
+            for (int g = 0; g < ng; ++g) {
+                const float sc_f = static_cast<float>(sd * rng.uniform(0.3, 1.5));
+                const uint16_t sc_h = f32_to_f16(sc_f);
+                const float sc = f16_to_f32(sc_h);
+                scales[static_cast<std::size_t>(r) * ng + g] = sc_h;
+                int z = 8;
+                if (with_zeros) {
+                    z = static_cast<int>(rng.next() % 16);
+                    uint8_t& zb = zeros[static_cast<std::size_t>(r) * zstride + (g >> 1)];
+                    if (g & 1) zb = static_cast<uint8_t>((zb & 0x0Fu) | (z << 4));
+                    else zb = static_cast<uint8_t>((zb & 0xF0u) | z);
+                }
+                for (int wi = 0; wi < 16; ++wi) {
+                    uint32_t w = 0;
+                    for (int ni = 0; ni < 8; ++ni) {
+                        const int q = static_cast<int>(rng.next() % 16);
+                        w |= static_cast<uint32_t>(q) << (4 * ni);
+                        const int k = g * 128 + wi * 8 + ni;
+                        m.ref_vals[static_cast<std::size_t>(r) * cols + k] =
+                            (static_cast<double>(q) - static_cast<double>(z)) * static_cast<double>(sc);
+                    }
+                    words[static_cast<std::size_t>(r) * (cols / 8) + g * 16 + wi] = w;
+                }
+            }
+        }
+        std::vector<uint8_t> wb(words.size() * 4), sb(scales.size() * 2);
+        std::memcpy(wb.data(), words.data(), wb.size());
+        std::memcpy(sb.data(), scales.data(), sb.size());
+        m.data.emplace(wb);
+        m.scales.emplace(sb);
+        if (with_zeros) m.zeros.emplace(zeros);
+    } else {
+        const weights::Storage st = storage_of(fmt);
+        const std::size_t row_bytes = weights::storage_bytes(st, static_cast<std::size_t>(cols)).value();
+        std::vector<uint8_t> raw(static_cast<std::size_t>(rows) * row_bytes);
+        std::vector<float> tmp(static_cast<std::size_t>(cols));
+        for (int r = 0; r < rows; ++r) {
+            uint8_t* rp = raw.data() + static_cast<std::size_t>(r) * row_bytes;
+            if (fmt == weights::DenseFormat::q8_0) {
+                for (int b = 0; b < cols / 32; ++b) {
+                    kq::BlockQ8_0 blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 64.0 * rng.uniform(0.5, 1.5)));
+                    for (int j = 0; j < 32; ++j) {
+                        blk.qs[j] = static_cast<int8_t>(static_cast<int>(rng.next() % 255) - 127);
+                    }
+                    std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                }
+            } else if (fmt == weights::DenseFormat::q4_k) {
+                for (int b = 0; b < cols / 256; ++b) {
+                    kq::BlockQ4_K blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 8.0 * rng.uniform(0.5, 1.5)));
+                    blk.dmin = f32_to_f16(static_cast<float>(sd / 12.0 * rng.uniform(0.2, 1.0)));
+                    for (uint8_t& sc : blk.scales) sc = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                }
+            } else {  // q6_k
+                for (int b = 0; b < cols / 256; ++b) {
+                    kq::BlockQ6_K blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 16.0 * rng.uniform(0.5, 1.5)));
+                    for (uint8_t& x : blk.ql) x = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (uint8_t& x : blk.qh) x = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (int8_t& x : blk.scales) x = static_cast<int8_t>(static_cast<int>(rng.next() % 127) - 63);
+                    std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                }
+            }
+            model::dequant_row_f32(st, rp, cols, tmp.data());
+            for (int k = 0; k < cols; ++k) {
+                m.ref_vals[static_cast<std::size_t>(r) * cols + k] = tmp[k];
+            }
+        }
+        m.data.emplace(raw);
+    }
+    return m;
+}
+
+std::vector<int> proj_segments(bool full, bool single_input) {
+    const int rows[8] = {3072, 3072, 384, 24, 1024, 1024, 32, 32};
+    const int input[8] = {0, 0, 0, 0, 1, 2, 1, 2};
+    std::vector<int> seg;
+    int base = 0;
+    for (int s = 0; s < (full ? 8 : 6); ++s) {
+        seg.push_back(base);
+        seg.push_back(base + rows[s]);
+        seg.push_back(single_input ? 0 : input[s]);
+        base += rows[s];
+    }
+    return seg;
+}
+
+bool test_proj(const GpuContext& ctx, Rng& rng, int m, weights::DenseFormat fmt, bool full,
+               bool single_input, bool zeros = true) {
+    const std::vector<int> seg = proj_segments(full, single_input);
+    const int nseg = static_cast<int>(seg.size() / 3);
+    const int total_rows = seg[seg.size() - 2];
+    const DenseMat w = make_dense(rng, total_rows, k_h, fmt, 0.03, zeros);
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(3) * m * k_h, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<int> dseg(seg);
+    DeviceArray<float> out(static_cast<std::size_t>(m) * total_rows);
+
+    dense::proj(dx.get(), m, w.desc(), dseg.get(), nseg, out.get(), ctx.facts, ctx.paths,
+                ctx.stream.get());
+    ctx.sync();
+    const auto got = out.download();
+    std::vector<double> ref(got.size()), rnd(got.size());
+    for (int s = 0; s < nseg; ++s) {
+        for (int r = seg[3 * s]; r < seg[3 * s + 1]; ++r) {
+            for (int i = 0; i < m; ++i) {
+                const double v = w.dot(r, &x[(static_cast<std::size_t>(seg[3 * s + 2]) * m + i) * k_h]);
+                ref[static_cast<std::size_t>(i) * total_rows + r] = v;
+                rnd[static_cast<std::size_t>(i) * total_rows + r] = rbf(v);
+            }
+        }
+    }
+    char what[96];
+    std::snprintf(what, sizeof(what), "proj M=%d %.*s %s%s", m,
+                  static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data(),
+                  full ? "full" : "sliding", zeros ? "" : " nozeros");
+    return OracleCheck{what, 1.0 / 64.0, 2e-5, 0.02}(got, ref, &rnd);
+}
+
+bool test_proj_row_map(const GpuContext& ctx, Rng& rng, int m, weights::DenseFormat fmt) {
+    const int src_rows = 1024;
+    const int mapped_rows = 512;
+    DenseMat w = make_dense(rng, src_rows, k_h, fmt, 0.03);
+    std::vector<int32_t> map(mapped_rows);
+    for (int r = 0; r < mapped_rows; ++r) map[r] = static_cast<int32_t>(rng.next() % src_rows);
+    DeviceArray<int32_t> dmap(map);
+    w.row_map = dmap.get();
+
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(3) * m * k_h, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<int> dseg(std::vector<int>{0, mapped_rows, 0});
+    DeviceArray<float> out(static_cast<std::size_t>(m) * mapped_rows);
+
+    dense::proj(dx.get(), m, w.desc(mapped_rows), dseg.get(), 1, out.get(), ctx.facts, ctx.paths,
+                ctx.stream.get());
+    ctx.sync();
+    const auto got = out.download();
+    std::vector<double> ref(got.size()), rnd(got.size());
+    for (int r = 0; r < mapped_rows; ++r) {
+        for (int i = 0; i < m; ++i) {
+            const double v = w.dot(map[r], &x[static_cast<std::size_t>(i) * k_h]);
+            ref[static_cast<std::size_t>(i) * mapped_rows + r] = v;
+            rnd[static_cast<std::size_t>(i) * mapped_rows + r] = rbf(v);
+        }
+    }
+    char what[64];
+    std::snprintf(what, sizeof(what), "proj row_map M=%d %.*s", m,
+                  static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data());
+    return OracleCheck{what, 1.0 / 64.0, 2e-5, 0.02}(got, ref, &rnd);
+}
+
+bool test_gemv(const GpuContext& ctx, Rng& rng, int m, int rows, int k, weights::DenseFormat fmt) {
+    const DenseMat w = make_dense(rng, rows, k, fmt, 0.04);
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<float> out(static_cast<std::size_t>(m) * rows);
+
+    dense::gemv(dx.get(), m, k, w.desc(), out.get(), ctx.facts, ctx.paths, ctx.stream.get());
+    ctx.sync();
+    const auto got = out.download();
+    std::vector<double> ref(got.size()), rnd(got.size());
+    for (int i = 0; i < m; ++i) {
+        for (int r = 0; r < rows; ++r) {
+            const double v = w.dot(r, &x[static_cast<std::size_t>(i) * k]);
+            ref[static_cast<std::size_t>(i) * rows + r] = v;
+            rnd[static_cast<std::size_t>(i) * rows + r] = rbf(v);
+        }
+    }
+    char what[64];
+    std::snprintf(what, sizeof(what), "gemv M=%d k=%d %.*s", m, k,
+                  static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data());
+    return OracleCheck{what, 1.0 / 64.0, 2e-5, 0.02}(got, ref, &rnd);
+}
+
+bool test_dequant_and_quantize(const GpuContext& ctx, Rng& rng, weights::DenseFormat fmt) {
+    const int rows = 32;
+    const int cols = 512;
+    const DenseMat w = make_dense(rng, rows, cols, fmt, 0.05);
+    DeviceArray<uint16_t> out(static_cast<std::size_t>(rows) * cols);
+    dense::dequant_rows(w.desc(), out.get(), ctx.stream.get());
+    ctx.sync();
+    const auto got = bf16_download(out);
+    std::vector<double> rnd(got.size());
+    for (std::size_t i = 0; i < rnd.size(); ++i) rnd[i] = rbf(w.ref_vals[i]);
+    char what[64];
+    std::snprintf(what, sizeof(what), "dequant_rows %.*s",
+                  static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data());
+    bool ok = OracleCheck{what, 1.0 / 128.0, 1e-5, 0.01}(got, w.ref_vals, &rnd);
+
+    if (fmt == weights::DenseFormat::fp8) {
+        const std::vector<float> src = randn_bf16(rng, static_cast<std::size_t>(rows) * cols, 0.04);
+        DeviceArray<uint16_t> dsrc(to_bf16(src));
+        DeviceArray<uint8_t> dq(static_cast<std::size_t>(rows) * cols);
+        DeviceArray<float> ds(rows);
+        dense::quantize_fp8_rows(dsrc.get(), rows, cols, dq.get(), ds.get(), ctx.stream.get());
+        ctx.sync();
+        const auto gq = dq.download();
+        const auto gs = ds.download();
+        std::size_t bad = 0;
+        for (int r = 0; r < rows; ++r) {
+            float amax = 0.0f;
+            for (int c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(src[static_cast<std::size_t>(r) * cols + c]));
+            const float sc = amax / 448.0f;
+            if (gs[r] != sc) ++bad;
+            for (int c = 0; c < cols; ++c) {
+                const uint8_t want = sc > 0.0f ? f32_to_e4m3(src[static_cast<std::size_t>(r) * cols + c] / sc) : 0;
+                if (gq[static_cast<std::size_t>(r) * cols + c] != want) ++bad;
+            }
+        }
+        std::printf("%s quantize_fp8_rows: %zu mismatches\n", bad == 0 ? "PASS" : "FAIL", bad);
+        ok &= (bad == 0);
+    } else if (fmt == weights::DenseFormat::int8) {
+        const std::vector<float> src = randn_bf16(rng, static_cast<std::size_t>(rows) * cols, 0.04);
+        DeviceArray<uint16_t> dsrc(to_bf16(src));
+        DeviceArray<uint8_t> dq(static_cast<std::size_t>(rows) * cols);
+        DeviceArray<float> ds(rows);
+        dense::quantize_int8_rows(dsrc.get(), rows, cols, dq.get(), ds.get(), ctx.stream.get());
+        ctx.sync();
+        const auto gq = dq.download();
+        const auto gs = ds.download();
+        std::size_t bad = 0;
+        for (int r = 0; r < rows; ++r) {
+            float amax = 0.0f;
+            for (int c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(src[static_cast<std::size_t>(r) * cols + c]));
+            const float sc = amax / 127.0f;
+            if (gs[r] != sc) ++bad;
+            for (int c = 0; c < cols; c += 4) {
+                int want[4];
+                for (int j = 0; j < 4; ++j) {
+                    want[j] = sc > 0.0f ? static_cast<int>(std::clamp(
+                                              std::nearbyint(src[static_cast<std::size_t>(r) * cols + c + j] / sc),
+                                              -127.0f, 127.0f))
+                                        : 0;
+                }
+                uint8_t packed[4];
+                pack_int8_sm(want, packed);
+                for (int j = 0; j < 4; ++j) {
+                    if (gq[static_cast<std::size_t>(r) * cols + c + j] != packed[j]) ++bad;
+                }
+            }
+        }
+        std::printf("%s quantize_int8_rows: %zu mismatches\n", bad == 0 ? "PASS" : "FAIL", bad);
+        ok &= (bad == 0);
+    }
+    return ok;
+}
+
+struct MixCase {
+    int nb = 0;
+    int q = 1;
+    bool base = true;
+    bool write = true;
+    edit::AblationKind abl = edit::AblationKind::none;
+    float abl_offset = 0.0f;
+    float det_thresh = 0.0f;
+    float steer_alpha = 0.0f;
+    bool bf16 = true;
+    bool f32 = false;
+    bool partial = false;
+    bool side = false;
+};
+
+bool test_mix(const GpuContext& ctx, Rng& rng, int m, const MixCase& c) {
+    const std::size_t n = static_cast<std::size_t>(m) * k_h;
+    std::vector<std::vector<float>> blocks;
+    std::vector<DeviceArray<float>> dblocks;
+    for (int i = 0; i < c.nb; ++i) {
+        blocks.push_back(randn(rng, n, rng.uniform(0.5, 2.5)));
+        dblocks.emplace_back(blocks.back());
+    }
+    std::vector<uint64_t> ptr_bits(c.nb);
+    for (int i = 0; i < c.nb; ++i) {
+        const float* p = dblocks[i].get();
+        std::memcpy(&ptr_bits[i], &p, sizeof(p));
+    }
+    DeviceArray<uint64_t> table(ptr_bits.empty() ? std::vector<uint64_t>{0} : ptr_bits);
+
+    const std::vector<float> base = randn(rng, n, 1.0);
+    const std::vector<float> write = randn(rng, n, 0.7);
+    std::vector<float> r = randn(rng, k_h, 1.0);
+    double rn = 0.0;
+    for (float v : r) rn += static_cast<double>(v) * v;
+    for (float& v : r) v = static_cast<float>(v / std::sqrt(rn));
+    const std::vector<float> det = randn(rng, k_h, 0.05);
+    const std::vector<float> steer = randn(rng, k_h, 0.4);
+    const float abl_floor = (c.abl == edit::AblationKind::gated) ? 0.0f : std::numeric_limits<float>::lowest();
+    const std::vector<float> params = {0.8f, c.abl_offset, abl_floor, c.det_thresh};
+
+    const std::vector<float> q = randn(rng, static_cast<std::size_t>(c.q) * k_h, 0.05);
+    std::vector<float> nw = randn(rng, static_cast<std::size_t>(c.q) * k_h, 0.1, 1.0);
+    const std::vector<float> csrc = randn(rng, static_cast<std::size_t>(m) * 3 * k_h, 1.0);
+
+    DeviceArray<float> dbase(base), dwrite(write), dr(r), ddet(det), dsteer(steer), dparams(params);
+    DeviceArray<float> dq(q), dnw(nw), dpart(n), dof(static_cast<std::size_t>(c.q) * n);
+    DeviceArray<float> dcsrc(csrc), dcdst(static_cast<std::size_t>(m) * 2 * 1024);
+    DeviceArray<uint16_t> dob(static_cast<std::size_t>(c.q) * n), dnew16(static_cast<std::size_t>(m) * 2 * k_h),
+        dcopy16(static_cast<std::size_t>(m) * 2 * k_h);
+
+    dense::Mix args{};
+    args.blocks = c.nb ? reinterpret_cast<const float* const*>(table.get()) : nullptr;
+    args.nblocks = c.nb;
+    args.base = c.base ? dbase.get() : nullptr;
+    args.write = c.write ? dwrite.get() : nullptr;
+    args.visit.ablation = c.abl;
+    if (c.abl != edit::AblationKind::none) {
+        args.visit.ablation_dir = dr.get();
+        args.visit.ablation_params = dparams.get();
+        if (c.abl == edit::AblationKind::detected) args.visit.ablation_detector = ddet.get();
+    }
+    if (c.steer_alpha != 0.0f) {
+        args.visit.steer_vec = dsteer.get();
+        args.visit.steer_alpha = c.steer_alpha;
+    }
+    args.partial_out = c.partial ? dpart.get() : nullptr;
+    const bool skip = (c.nb == 0 && c.q == 1);
+    args.queries = skip ? nullptr : dq.get();
+    args.queries_count = c.q;
+    args.norm_w = dnw.get();
+    args.out_bf16 = c.bf16 ? dob.get() : nullptr;
+    args.out_f32 = c.f32 ? dof.get() : nullptr;
+    args.m = m;
+    const bool copy_out = c.side && c.bf16 && c.q == 1;
+    if (c.side) {
+        args.new_bf16 = dnew16.get() + k_h;
+        args.new_bf16_stride = 2 * k_h;
+        if (copy_out) {
+            args.out_copy = dcopy16.get();
+            args.out_copy_stride = 2 * k_h;
+        }
+        args.copies[0] = dense::MixRowCopy{dcsrc.get() + 400, 3 * k_h, dcdst.get(), 1024, 1024};
+        args.copies[1] = dense::MixRowCopy{dcsrc.get() + 4000, 3 * k_h,
+                                           dcdst.get() + static_cast<std::size_t>(m) * 1024, 1024, 1024};
+    }
+
+    dense::mix(args, ctx.paths, ctx.stream.get());
+    ctx.sync();
+
+    std::vector<double> ref_nw(n), ref_f32(static_cast<std::size_t>(c.q) * n),
+        ref_b(static_cast<std::size_t>(c.q) * n), ref_br(static_cast<std::size_t>(c.q) * n);
+    for (int i = 0; i < m; ++i) {
+        const float* y = &write[static_cast<std::size_t>(i) * k_h];
+        double d = 0.0, dd = 0.0;
+        for (int k = 0; k < k_h; ++k) {
+            d += static_cast<double>(y[k]) * r[k];
+            dd += static_cast<double>(y[k]) * det[k];
+        }
+        double coeff = 0.0;
+        if (c.abl == edit::AblationKind::plain || c.abl == edit::AblationKind::gated) {
+            coeff = params[0] * std::max(d - static_cast<double>(params[1]), static_cast<double>(params[2]));
+        } else if (c.abl == edit::AblationKind::detected) {
+            coeff = (dd > static_cast<double>(params[3]))
+                        ? params[0] * std::max(d - static_cast<double>(params[1]), static_cast<double>(params[2]))
+                        : 0.0;
+        }
+        for (int k = 0; k < k_h; ++k) {
+            double v = c.base ? base[static_cast<std::size_t>(i) * k_h + k] : 0.0;
+            if (c.write) {
+                v += (c.abl != edit::AblationKind::none) ? (y[k] - coeff * r[k]) : y[k];
+            }
+            if (c.steer_alpha != 0.0f) v += static_cast<double>(c.steer_alpha) * steer[k];
+            ref_nw[static_cast<std::size_t>(i) * k_h + k] = v;
+        }
+        std::vector<const double*> states;
+        std::vector<std::vector<double>> blk(c.nb);
+        for (int b = 0; b < c.nb; ++b) {
+            blk[b].assign(blocks[b].begin() + static_cast<std::ptrdiff_t>(i) * k_h,
+                          blocks[b].begin() + static_cast<std::ptrdiff_t>(i + 1) * k_h);
+            states.push_back(blk[b].data());
+        }
+        states.push_back(&ref_nw[static_cast<std::size_t>(i) * k_h]);
+        for (int j = 0; j < c.q; ++j) {
+            std::vector<double> mixv(k_h, 0.0);
+            if (skip) {
+                for (int k = 0; k < k_h; ++k) mixv[k] = ref_nw[static_cast<std::size_t>(i) * k_h + k];
+            } else {
+                const int ns = static_cast<int>(states.size());
+                std::vector<double> rinv(ns), lg(ns);
+                double mx = -1e300;
+                for (int s = 0; s < ns; ++s) {
+                    double ss = 0.0, dq_sum = 0.0;
+                    for (int k = 0; k < k_h; ++k) {
+                        ss += states[s][k] * states[s][k];
+                        dq_sum += static_cast<double>(q[static_cast<std::size_t>(j) * k_h + k]) * states[s][k];
+                    }
+                    rinv[s] = 1.0 / std::sqrt(ss / k_h + 1e-6);
+                    lg[s] = dq_sum * rinv[s] / 48.0;
+                    mx = std::max(mx, lg[s]);
+                }
+                double den = 0.0;
+                for (double& l : lg) {
+                    l = std::exp(l - mx);
+                    den += l;
+                }
+                for (int k = 0; k < k_h; ++k) {
+                    double ssum = 0.0;
+                    for (int s = 0; s < ns; ++s) ssum += (lg[s] / den) * states[s][k] * rinv[s];
+                    mixv[k] = ssum;
+                }
+            }
+            double ss = 0.0;
+            for (double v : mixv) ss += v * v;
+            const double ri = 1.0 / std::sqrt(ss / k_h + 1e-6);
+            for (int k = 0; k < k_h; ++k) {
+                const std::size_t o = (static_cast<std::size_t>(j) * m + i) * k_h + k;
+                ref_f32[o] = mixv[k];
+                ref_b[o] = mixv[k] * ri * nw[static_cast<std::size_t>(j) * k_h + k];
+                ref_br[o] = rbf(ref_b[o]);
+            }
+        }
+    }
+    bool ok = true;
+    if (c.partial) ok &= OracleCheck{"mix partial", 1e-5, 1e-5, 1.0}(dpart.download(), ref_nw);
+    if (c.f32) ok &= OracleCheck{"mix f32", 1e-4, 1e-5, 1.0}(dof.download(), ref_f32);
+    if (c.bf16) ok &= OracleCheck{"mix bf16", 1.0 / 128.0, 1e-5, 0.01}(bf16_download(dob), ref_b, &ref_br);
+    if (c.side) {
+        const auto gn = bf16_download(dnew16);
+        const auto gc = bf16_download(dcopy16);
+        const auto gb = bf16_download(dob);
+        std::size_t bad = 0;
+        for (int i = 0; i < m; ++i) {
+            for (int k = 0; k < k_h; ++k) {
+                if (gn[static_cast<std::size_t>(i) * 2 * k_h + k] != 0.0f) ++bad;
+                if (copy_out && gc[static_cast<std::size_t>(i) * 2 * k_h + k] != gb[static_cast<std::size_t>(i) * k_h + k]) ++bad;
+            }
+        }
+        const auto gd = dcdst.download();
+        for (int i = 0; i < m; ++i) {
+            for (int k = 0; k < 1024; ++k) {
+                if (gd[static_cast<std::size_t>(i) * 1024 + k] != csrc[static_cast<std::size_t>(i) * 3 * k_h + 400 + k]) ++bad;
+                if (gd[(static_cast<std::size_t>(m) + i) * 1024 + k] != csrc[static_cast<std::size_t>(i) * 3 * k_h + 4000 + k]) ++bad;
+            }
+        }
+        ok &= (bad == 0);
+    }
+    return ok;
+}
+
+bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared) {
+    const std::size_t n = static_cast<std::size_t>(g_cnt) * m * k_h;
+    const std::vector<float> h = randn(rng, h_shared ? static_cast<std::size_t>(m) * k_h : n, 1.0);
+    const std::vector<float> msg = randn(rng, n, 1.0);
+    const std::vector<float> wd = randn_bf16(rng, static_cast<std::size_t>(g_cnt) * 64 * 2 * k_h, 0.02);
+    const std::vector<float> wf = randn_bf16(rng, static_cast<std::size_t>(g_cnt) * k_h * 64, 0.1);
+    const std::vector<float> wg = randn_bf16(rng, static_cast<std::size_t>(g_cnt) * k_h * 64, 0.1);
+    const std::vector<float> nw = randn(rng, static_cast<std::size_t>(g_cnt) * k_h, 0.1, 1.0);
+
+    DeviceArray<float> dh(h), dm(msg), dnw(nw), dof(n);
+    DeviceArray<uint16_t> dwd(to_bf16(wd)), dwf(to_bf16(wf)), dwg(to_bf16(wg)), dob(n);
+    const dense::WorkspaceBytes wb = dense::workspace_bytes(ctx.facts, ctx.paths, 8);
+    DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+
+    dense::Gates args{};
+    args.h = dh.get();
+    args.h_shared = h_shared;
+    args.msg = dm.get();
+    args.num_gates = g_cnt;
+    args.m = m;
+    args.w_down = dwd.get();
+    args.w_forget = dwf.get();
+    args.w_gain = dwg.get();
+    args.norm_w = dnw.get();
+    args.out_bf16 = dob.get();
+    args.out_f32 = dof.get();
+    args.workspace = {scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+    dense::gates(args, ctx.facts, ctx.paths, ctx.stream.get());
+    ctx.sync();
+
+    std::vector<double> gated(n), out(n), outr(n);
+    for (int g = 0; g < g_cnt; ++g) {
+        for (int i = 0; i < m; ++i) {
+            const float* hv = &h[((h_shared ? 0 : static_cast<std::size_t>(g)) * m + i) * k_h];
+            const float* mv = &msg[(static_cast<std::size_t>(g) * m + i) * k_h];
+            double sh = 0.0, sm = 0.0;
+            for (int k = 0; k < k_h; ++k) {
+                sh += static_cast<double>(hv[k]) * hv[k];
+                sm += static_cast<double>(mv[k]) * mv[k];
+            }
+            const double rh = 1.0 / std::sqrt(sh / k_h + 1e-6);
+            const double rm = 1.0 / std::sqrt(sm / k_h + 1e-6);
+            std::vector<double> xs(2 * k_h), gd(64);
+            for (int k = 0; k < k_h; ++k) {
+                xs[k] = rbf(hv[k] * rh);
+                xs[k_h + k] = rbf(mv[k] * rm);
+            }
+            for (int d = 0; d < 64; ++d) {
+                double s = 0.0;
+                for (int k = 0; k < 2 * k_h; ++k) {
+                    s += static_cast<double>(wd[(static_cast<std::size_t>(g) * 64 + d) * 2 * k_h + k]) * xs[k];
+                }
+                gd[d] = rbf(s);
+            }
+            double ss = 0.0;
+            for (int c = 0; c < k_h; ++c) {
+                double df = 0.0, dg = 0.0;
+                for (int d = 0; d < 64; ++d) {
+                    df += static_cast<double>(wf[(static_cast<std::size_t>(g) * k_h + c) * 64 + d]) * gd[d];
+                    dg += static_cast<double>(wg[(static_cast<std::size_t>(g) * k_h + c) * 64 + d]) * gd[d];
+                }
+                const double v = (1.0 - std::tanh(df)) * hv[c] + std::tanh(dg) * mv[c];
+                gated[(static_cast<std::size_t>(g) * m + i) * k_h + c] = v;
+                ss += v * v;
+            }
+            const double r = 1.0 / std::sqrt(ss / k_h + 1e-6);
+            for (int c = 0; c < k_h; ++c) {
+                const std::size_t o = (static_cast<std::size_t>(g) * m + i) * k_h + c;
+                out[o] = gated[o] * r * nw[static_cast<std::size_t>(g) * k_h + c];
+                outr[o] = rbf(out[o]);
+            }
+        }
+    }
+    bool ok = OracleCheck{"gates gated", 2e-3, 2e-3, 1.0}(dof.download(), gated);
+    ok &= OracleCheck{"gates out", 1.0 / 64.0, 4e-3, 0.05}(bf16_download(dob), out, &outr);
+    return ok;
+}
+
+bool test_router_non_coop(const GpuContext& ctx, Rng& rng, int m, bool ties) {
+    std::vector<float> w = randn_bf16(rng, static_cast<std::size_t>(arch::k_experts) * k_h, 0.02);
+    std::vector<float> bias = randn(rng, arch::k_experts, 0.1);
+    if (ties) {
+        const int groups[2][4] = {{5, 40, 41, 127}, {0, 63, 64, 100}};
+        for (int g = 0; g < 2; ++g) {
+            for (int k = 1; k < 4; ++k) {
+                std::copy_n(&w[static_cast<std::size_t>(groups[g][0]) * k_h], k_h,
+                             &w[static_cast<std::size_t>(groups[g][k]) * k_h]);
+                bias[groups[g][k]] = bias[groups[g][0]];
+            }
+        }
+        for (int k = 0; k < 4; ++k) bias[groups[0][k]] = 2.0f;
+        bias[50] = 2.5f;
+        for (int k = 0; k < 4; ++k) bias[groups[1][k]] = 1.5f;
+    }
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_h, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x)), dw(to_bf16(w));
+    DeviceArray<float> db(bias), wts(static_cast<std::size_t>(m) * arch::k_top_k);
+    DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * arch::k_top_k);
+
+    gpu::Paths non_coop_paths = ctx.paths;
+    non_coop_paths.gates_router = gpu::GatesRouterPath::non_coop;
+    const dense::WorkspaceBytes wb = dense::workspace_bytes(ctx.facts, non_coop_paths, 8);
+    DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+
+    dense::Router args{};
+    args.x_bf16 = dx.get();
+    args.m = m;
+    args.w_bf16 = dw.get();
+    args.bias = db.get();
+    args.idx = idx.get();
+    args.wts = wts.get();
+    args.workspace = {scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+    dense::router(args, ctx.facts, non_coop_paths, ctx.stream.get());
+    ctx.sync();
+
+    const auto gi = idx.download();
+    const auto gw = wts.download();
+    bool ok = true;
+    std::vector<double> rw(gw.size());
+    for (int i = 0; i < m; ++i) {
+        std::vector<double> s(arch::k_experts), v(arch::k_experts);
+        for (int e = 0; e < arch::k_experts; ++e) {
+            double l = 0.0;
+            for (int k = 0; k < k_h; ++k) {
+                l += static_cast<double>(w[static_cast<std::size_t>(e) * k_h + k]) *
+                     x[static_cast<std::size_t>(i) * k_h + k];
+            }
+            s[e] = 1.0 / (1.0 + std::exp(-l));
+            v[e] = s[e] + bias[e];
+        }
+        std::vector<int> order(arch::k_experts);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return v[a] > v[b]; });
+        double sum = 0.0;
+        for (int k = 0; k < arch::k_top_k; ++k) sum += s[order[k]];
+        for (int k = 0; k < arch::k_top_k; ++k) {
+            if (gi[static_cast<std::size_t>(i) * arch::k_top_k + k] != order[k]) ok = false;
+            rw[static_cast<std::size_t>(i) * arch::k_top_k + k] = s[order[k]] / (sum + 1e-20) * 8.0;
+        }
+    }
+    std::printf("%s router non_coop M=%d%s: ids %s\n", ok ? "PASS" : "FAIL", m,
+                ties ? " ties" : "", ok ? "match" : "differ");
+    return OracleCheck{"router weights", 1e-5, 1e-6, 1.0}(gw, rw) && ok;
+}
+
+}  // namespace
+
+int main() {
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    return seppia::test::run("kernels_dense_gemv", [] {
+        GpuContext ctx;
+        Rng rng(20261201);
+        bool ok = true;
+
+        for (auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
+                         weights::DenseFormat::int8, weights::DenseFormat::int4,
+                         weights::DenseFormat::q4_k, weights::DenseFormat::q6_k,
+                         weights::DenseFormat::q8_0}) {
+            ok &= test_proj(ctx, rng, 1, fmt, false, true);
+            ok &= test_proj(ctx, rng, 3, fmt, true, false);
+            ok &= test_gemv(ctx, rng, 2, 256, k_h, fmt);
+            ok &= test_dequant_and_quantize(ctx, rng, fmt);
+        }
+        ok &= test_proj(ctx, rng, 8, weights::DenseFormat::bf16, false, false);
+        ok &= test_proj(ctx, rng, 4, weights::DenseFormat::int4, false, true, false);
+        ok &= test_proj_row_map(ctx, rng, 1, weights::DenseFormat::int8);
+        ok &= test_proj_row_map(ctx, rng, 3, weights::DenseFormat::q4_k);
+
+        for (auto fmt : {weights::DenseFormat::int4, weights::DenseFormat::q4_k,
+                         weights::DenseFormat::q6_k, weights::DenseFormat::q8_0}) {
+            ok &= test_gemv(ctx, rng, 4, 128, 512, fmt);
+        }
+
+        const MixCase mix_cases[] = {
+            {.nb = 0, .q = 1, .base = true, .write = false, .bf16 = true},
+            {.nb = 1, .q = 1, .base = true, .write = true, .abl = edit::AblationKind::plain, .partial = true},
+            {.nb = 2, .q = 3, .base = true, .write = true, .abl = edit::AblationKind::gated, .abl_offset = 0.2f, .f32 = true, .partial = true},
+            {.nb = 3, .q = 1, .base = false, .write = true, .abl = edit::AblationKind::detected, .det_thresh = 0.1f, .steer_alpha = 0.5f, .partial = true, .side = true},
+            {.nb = 5, .q = 4, .base = true, .write = true, .steer_alpha = -0.3f, .f32 = true},
+        };
+        for (int m : {1, 3}) {
+            for (const MixCase& mc : mix_cases) ok &= test_mix(ctx, rng, m, mc);
+        }
+
+        ok &= test_gates(ctx, rng, 1, 1, false);
+        ok &= test_gates(ctx, rng, 3, 4, true);
+        ok &= test_gates(ctx, rng, 3, 8, false);
+
+        for (int m : {1, 2, 3, 8}) ok &= test_router_non_coop(ctx, rng, m, m == 2);
+
+        SEPPIA_TEST_CHECK(ok);
+    });
+}

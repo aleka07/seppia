@@ -1,0 +1,516 @@
+#include "core/cuda/check.h"
+#include "core/host/check.h"
+#include "core/host/math.h"
+#include "kernels/control/control.h"
+#include "kernels/head/head.h"
+#include "model/cuda/data.h"
+#include "model/cuda/runtime.h"
+#include "model/cuda/workspace.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace seppia::model {
+namespace {
+
+namespace ctrl = kernels::control;
+namespace head = kernels::head;
+
+bool is_stop_token(int32_t tok, std::span<const int32_t> stop_ids) noexcept {
+    for (int32_t s : stop_ids) {
+        if (tok == s) return true;
+    }
+    return false;
+}
+
+head::SamplingParams make_sampling_params(const Sampling& sampling) noexcept {
+    head::SamplingParams p{};
+    p.temperature = sampling.temperature;
+    p.top_k = sampling.top_k.value_or(0);
+    p.top_p = sampling.top_p;
+    p.softcap = 0.0f;
+    return p;
+}
+
+void sample_one_logit_row(const float* logits_dev, const head::SamplingParams& params,
+                          head::SamplerRng& rng, int32_t* out_dev, const head::Workspace& ws,
+                          Stream stream) {
+    if (params.temperature <= 0.0f) {
+        head::argmax(logits_dev, 1, k_vocab_unpadded, k_logits_stride, out_dev, ws, stream);
+    } else {
+        head::sample(logits_dev, 1, k_vocab_unpadded, k_logits_stride, params, rng, out_dev, ws,
+                     stream);
+    }
+}
+
+ctrl::Widths pack_widths(std::span<const int> widths) noexcept {
+    ctrl::Widths w{};
+    w.n = static_cast<int>(widths.size());
+    for (int i = 0; i < w.n; ++i) w.w[i] = widths[static_cast<std::size_t>(i)];
+    return w;
+}
+
+int pick_host_width(int draft_count, int rem_ctx, std::span<const int> verify_widths) noexcept {
+    if (draft_count <= 0 || rem_ctx < 2 || verify_widths.empty()) return 1;
+    const int want = std::min(draft_count + 1, rem_ctx);
+    int chosen = 1;
+    for (int w : verify_widths) {
+        if (w > rem_ctx) break;
+        chosen = w;
+        if (w >= want) return w;
+    }
+    return chosen;
+}
+
+void hist_ptrs_for(const Buffers& b, const float* (&out)[4]) noexcept {
+    out[0] = b.hist_k;
+    out[1] = b.hist_v;
+    out[2] = b.hist_attn;
+    out[3] = b.hist_mlp;
+}
+
+}  // namespace
+
+SpecStats Runtime::run_plain_decode(
+    const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
+    std::span<const int32_t> stop_ids,
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    SEPPIA_CHECK(first_logits_dev != nullptr, "Runtime::run_plain_decode: null first_logits_dev");
+    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+
+    SpecStats stats{};
+    if (max_new_tokens <= 0) {
+        stats.finish = FinishReason::length;
+        return stats;
+    }
+    if (cancel.is_requested()) {
+        stats.finish = FinishReason::cancelled;
+        return stats;
+    }
+
+    const Stream s = stream_.get();
+    const DecodeSlice& ds = ws_->borrow_decode();
+    auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
+    auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
+    const head::SamplingParams sp = make_sampling_params(sampling);
+    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    const bool forced = !sampling.forced.empty();
+
+    if (forced) {
+        int pos = start_pos;
+        const float* cur_logits = first_logits_dev;
+        for (int i = 0; i < max_new_tokens; ++i) {
+            if (cancel.is_requested()) {
+                stats.finish = FinishReason::cancelled;
+                break;
+            }
+            int32_t tok = 0;
+            if (static_cast<std::size_t>(i) < sampling.forced.size()) {
+                tok = sampling.forced[static_cast<std::size_t>(i)];
+            } else {
+                sample_one_logit_row(cur_logits, sp, rng, &dev_blk->chain_tokens[0], ds.head, s);
+                chain_done_[0].record(s);
+                chain_done_[0].sync();
+                tok = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
+            }
+            ++stats.generated_tokens;
+            const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
+            if (!keep_going) {
+                stats.finish = FinishReason::cancelled;
+                break;
+            }
+            if (is_stop_token(tok, stop_ids)) {
+                stats.finish = FinishReason::stop;
+                break;
+            }
+            if (stats.generated_tokens >= max_new_tokens) {
+                stats.finish = FinishReason::length;
+                break;
+            }
+            if (pos >= cfg_.max_ctx_tokens) {
+                stats.finish = FinishReason::ctx_limit;
+                break;
+            }
+            cur_logits = decode_logits(tok, pos);
+            ++pos;
+            state_->length = pos;
+        }
+        return stats;
+    }
+
+    sample_one_logit_row(first_logits_dev, sp, rng, ws_->sampled_dev, ds.head, s);
+
+    int pos = start_pos;
+    bool inflight_step = false;
+    int inflight_pos = -1;
+
+    auto launch_speculative_step = [&](int step_pos) {
+        const int slot = step_pos & 1;
+        ctrl::chain_advance(ws_->sampled_dev, ws_->token_dev, ws_->pos_dev, step_pos,
+                            &dev_blk->chain_tokens[slot], state_->control_ptrs(), ws_->undo[slot],
+                            s);
+        chain_done_[slot].record(s);
+        const float* next_logits = run_step(1);
+        sample_one_logit_row(next_logits, sp, rng, ws_->sampled_dev, ds.head, s);
+        inflight_step = true;
+        inflight_pos = step_pos;
+    };
+
+    if (max_new_tokens > 1 && pos < cfg_.max_ctx_tokens) {
+        launch_speculative_step(pos);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[0], ws_->sampled_dev, sizeof(int32_t),
+                                   cudaMemcpyDeviceToDevice, s));
+        chain_done_[0].record(s);
+        inflight_step = false;
+    }
+
+    for (int i = 0; i < max_new_tokens; ++i) {
+        const int slot = inflight_step ? (inflight_pos & 1) : 0;
+        chain_done_[slot].sync();
+        const int32_t tok = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[slot];
+        ++stats.generated_tokens;
+
+        const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
+        const bool hit_stop = is_stop_token(tok, stop_ids);
+        const bool hit_len = (stats.generated_tokens >= max_new_tokens);
+        const bool hit_cancel = !keep_going || cancel.is_requested();
+        const bool hit_ctx = (pos >= cfg_.max_ctx_tokens);
+
+        if (hit_cancel || hit_stop || hit_len || hit_ctx) {
+            if (inflight_step) {
+                ctrl::chain_undo(state_->control_ptrs(), ws_->undo[inflight_pos & 1], inflight_pos,
+                                 s);
+                inflight_step = false;
+            }
+            stats.finish = hit_cancel ? FinishReason::cancelled
+                           : hit_stop ? FinishReason::stop
+                           : hit_len  ? FinishReason::length
+                                      : FinishReason::ctx_limit;
+            state_->length = pos;
+            break;
+        }
+
+        ++pos;
+        state_->length = pos;
+
+        if (stats.generated_tokens + 1 < max_new_tokens && pos < cfg_.max_ctx_tokens) {
+            launch_speculative_step(pos);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[0], ws_->sampled_dev, sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, s));
+            chain_done_[0].record(s);
+            inflight_step = false;
+        }
+    }
+
+    return stats;
+}
+
+SpecStats Runtime::run_spec_decode(
+    const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
+    std::span<const int32_t> stop_ids, draft::Drafter& drafter,
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    SEPPIA_CHECK(first_logits_dev != nullptr, "Runtime::run_spec_decode: null first_logits_dev");
+    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+
+    if (!cfg_.enable_spec || verify_widths_.empty()) {
+        return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
+                                on_tokens, cancel);
+    }
+
+    SpecStats stats{};
+    if (max_new_tokens <= 0) {
+        stats.finish = FinishReason::length;
+        return stats;
+    }
+    if (cancel.is_requested()) {
+        stats.finish = FinishReason::cancelled;
+        return stats;
+    }
+
+    const Stream s = stream_.get();
+    const DecodeSlice& ds = ws_->borrow_decode();
+    auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
+    auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
+    const head::SamplingParams sp = make_sampling_params(sampling);
+    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    auto next_draft_seed = [&]() noexcept {
+        return math::splitmix64(rng.seed ^ math::splitmix64(rng.counter++));
+    };
+
+    const bool forced = !sampling.forced.empty();
+    const bool greedy = (sp.temperature <= 0.0f) || forced;
+    const ctrl::Widths widths = pack_widths(verify_widths_);
+    const int max_verify_w = verify_widths_.back();
+
+    int32_t anchor = 0;
+    if (forced) {
+        anchor = sampling.forced[0];
+    } else {
+        sample_one_logit_row(first_logits_dev, sp, rng, &dev_blk->chain_tokens[0], ds.head, s);
+        chain_done_[0].record(s);
+        chain_done_[0].sync();
+        anchor = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
+    }
+
+    ++stats.generated_tokens;
+    const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
+    if (!go_initial || cancel.is_requested()) {
+        stats.finish = FinishReason::cancelled;
+        return stats;
+    }
+    if (is_stop_token(anchor, stop_ids)) {
+        stats.finish = FinishReason::stop;
+        return stats;
+    }
+    if (stats.generated_tokens >= max_new_tokens) {
+        stats.finish = FinishReason::length;
+        return stats;
+    }
+    if (start_pos >= cfg_.max_ctx_tokens) {
+        stats.finish = FinishReason::ctx_limit;
+        return stats;
+    }
+
+    const draft::Proposal fixed_prop = drafter.proposal_buffers();
+    const bool use_greedy_switch =
+        has_verify_switch_ && greedy && (drafter_ == &drafter) &&
+        (fixed_prop.tokens_dev != nullptr);
+
+#if CUDART_VERSION >= 12080
+    if (use_greedy_switch &&
+        (!ws_->has_greedy_accept_graph || ws_->greedy_accept_forced != forced)) {
+        ws_->greedy_accept_graph.reset();
+        const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f};
+        head::SamplerRng dummy_rng{};
+        head::VerifyScratch vsc{};
+        vsc.probs_f32 = ds.verify_probs;
+        vsc.resid_f32 = ds.verify_resid;
+        vsc.forced_target_dev = forced ? dev_blk->forced_window : nullptr;
+        ws_->greedy_accept_graph = cuda::Graph::capture_switch(
+            capture_stream_.get(), s, widths.n,
+            [&](Stream cs, cuda::Graph::ConditionalHandle h) {
+                ctrl::width_select(&dev_blk->selected_width, widths,
+                                   static_cast<ctrl::ConditionalHandle>(h), cs);
+            },
+            [&](Stream cs, int branch_idx) {
+                const int m = verify_widths_[static_cast<std::size_t>(branch_idx)];
+                const Buffers& b = ws_->buffers(m);
+                head::verify_accept(b.logits, m, k_vocab_unpadded, k_logits_stride, fixed_prop,
+                                    greedy_sp, dummy_rng, vsc, ws_->accept_result_dev, ds.head, cs);
+                const float* hist[4]{};
+                hist_ptrs_for(b, hist);
+                ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev, 0,
+                                      &ws_->accept_result_dev->accepted, 0, m, cs);
+                ctrl::verify_publish(&dev_blk->selected_width, &ws_->accept_result_dev->accepted,
+                                     &ws_->accept_result_dev->next, ws_->token_dev,
+                                     &dev_blk->verify_record, cs);
+            });
+        ws_->greedy_accept_forced = forced;
+        ws_->has_greedy_accept_graph = true;
+    }
+#endif
+
+    int pos = start_pos;
+    draft::Proposal prop = drafter.propose(anchor, pos, sp.temperature, next_draft_seed(), s);
+    std::array<int32_t, 8> round_tokens{};
+
+    for (;;) {
+        if (cancel.is_requested()) {
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
+        const int rem_ctx = cfg_.max_ctx_tokens - pos;
+        if (rem_ctx <= 0) {
+            stats.finish = FinishReason::ctx_limit;
+            break;
+        }
+
+        const int32_t anchor_in[1] = {anchor};
+        ctrl::set_step_inputs(anchor_in, 1, pos, ws_->token_dev, ws_->pos_dev, s);
+
+        if (forced) {
+            for (int i = 0; i < 8; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(stats.generated_tokens + i);
+                host_blk->forced_window[i] = idx < sampling.forced.size() ? sampling.forced[idx] : 0;
+            }
+        }
+
+        const bool can_switch = has_verify_switch_ && (drafter_ == &drafter) &&
+                                (rem_ctx >= max_verify_w) && (prop.host_count < 0);
+
+        int m = 1;
+        int acc = 0;
+        int32_t bonus = 0;
+
+        if (can_switch && use_greedy_switch) {
+            verify_switch_graph_.launch(s);
+            ws_->greedy_accept_graph.launch(s);
+            chain_done_[0].record(s);
+            chain_done_[0].sync();
+
+            ctrl::VerifyRecord rec{};
+            std::memcpy(&rec, &host_blk->verify_record, sizeof(rec));
+            m = rec.m;
+            acc = rec.accepted;
+            bonus = rec.next;
+            for (int i = 0; i < acc; ++i) round_tokens[static_cast<std::size_t>(i)] = rec.drafts[i];
+            round_tokens[static_cast<std::size_t>(acc)] = bonus;
+        } else {
+            if (can_switch) {
+                verify_switch_graph_.launch(s);
+                chain_done_[0].record(s);
+                chain_done_[0].sync();
+                m = static_cast<const volatile int32_t&>(host_blk->selected_width);
+            } else {
+                if (prop.host_count >= 0) {
+                    m = pick_host_width(prop.host_count, rem_ctx, verify_widths_);
+                    if (m > 1 && prop.tokens_dev != nullptr) {
+                        const int n_d = std::min(m - 1, prop.max_tokens);
+                        ctrl::verify_select(nullptr, prop.tokens_dev, prop.count_dev, n_d,
+                                            k_default_spec_threshold, widths, ws_->token_dev,
+                                            ws_->verify_width_dev, 0, s);
+                    }
+                } else if (rem_ctx >= 2 && prop.tokens_dev != nullptr && prop.max_tokens >= 1) {
+                    const int max_d = std::min(prop.max_tokens, ctrl::k_max_draft_tokens);
+                    ctrl::verify_select(prop.confidences_dev, prop.tokens_dev, prop.count_dev,
+                                        max_d, k_default_spec_threshold, widths, ws_->token_dev,
+                                        &dev_blk->selected_width, 0, s);
+                    chain_done_[0].record(s);
+                    chain_done_[0].sync();
+                    m = static_cast<const volatile int32_t&>(host_blk->selected_width);
+                    while (m > rem_ctx) {
+                        int smaller = 1;
+                        for (int w : verify_widths_) {
+                            if (w < m && w <= rem_ctx) smaller = w;
+                        }
+                        m = smaller;
+                    }
+                } else {
+                    m = 1;
+                }
+
+                host_blk->selected_width = m;
+                if (m > 1) {
+                    ctrl::verify_save(state_->control_ptrs(), ws_->backup, ws_->pos_dev, 0, m, s);
+                }
+                (void)run_step(m);
+            }
+
+            const Buffers& buf_m = ws_->buffers(m);
+            if (m == 1) {
+                if (forced && static_cast<std::size_t>(stats.generated_tokens) <
+                                  sampling.forced.size()) {
+                    bonus = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
+                } else {
+                    sample_one_logit_row(buf_m.logits, sp, rng, &dev_blk->chain_tokens[0], ds.head,
+                                         s);
+                    chain_done_[0].record(s);
+                    chain_done_[0].sync();
+                    bonus = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
+                }
+                acc = 0;
+                round_tokens[0] = bonus;
+            } else {
+                head::VerifyScratch vsc{};
+                vsc.probs_f32 = ds.verify_probs;
+                vsc.resid_f32 = ds.verify_resid;
+                vsc.forced_target_dev = forced ? dev_blk->forced_window : nullptr;
+                head::verify_accept(buf_m.logits, m, k_vocab_unpadded, k_logits_stride, prop, sp,
+                                    rng, vsc, ws_->accept_result_dev, ds.head, s);
+                const float* hist[4]{};
+                hist_ptrs_for(buf_m, hist);
+                ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, ws_->pos_dev, 0,
+                                      &ws_->accept_result_dev->accepted, 0, m, s);
+                ctrl::verify_publish(&dev_blk->selected_width, &ws_->accept_result_dev->accepted,
+                                     &ws_->accept_result_dev->next, ws_->token_dev,
+                                     &dev_blk->verify_record, s);
+                chain_done_[0].record(s);
+                chain_done_[0].sync();
+
+                ctrl::VerifyRecord rec{};
+                std::memcpy(&rec, &host_blk->verify_record, sizeof(rec));
+                acc = rec.accepted;
+                bonus = rec.next;
+                for (int i = 0; i < acc; ++i) {
+                    round_tokens[static_cast<std::size_t>(i)] = rec.drafts[i];
+                }
+                round_tokens[static_cast<std::size_t>(acc)] = bonus;
+            }
+        }
+
+        ++stats.rounds;
+        stats.accepted_tokens += acc;
+
+        const int round_len = acc + 1;
+        int emit_n = 0;
+        bool hit_stop = false;
+        bool hit_len = false;
+        while (emit_n < round_len) {
+            const int32_t tok = round_tokens[static_cast<std::size_t>(emit_n)];
+            ++emit_n;
+            ++stats.generated_tokens;
+            if (is_stop_token(tok, stop_ids)) {
+                hit_stop = true;
+                break;
+            }
+            if (stats.generated_tokens >= max_new_tokens) {
+                hit_len = true;
+                break;
+            }
+        }
+
+        const bool keep_going =
+            !on_tokens ||
+            on_tokens(std::span<const int32_t>(round_tokens.data(),
+                                               static_cast<std::size_t>(emit_n)));
+        const bool hit_cancel = !keep_going || cancel.is_requested();
+        const bool hit_ctx = (pos + emit_n >= cfg_.max_ctx_tokens);
+        const bool terminal = hit_stop || hit_len || hit_cancel || hit_ctx;
+
+        const uint16_t* taps_m = drafter.has_taps() ? ws_->buffers(m).taps : nullptr;
+
+        if (terminal) {
+            const int keep_acc = emit_n - 1;
+            if (m > 1 && keep_acc < acc) {
+                const float* hist[4]{};
+                hist_ptrs_for(ws_->buffers(m), hist);
+                ctrl::verify_rollback(state_->control_ptrs(), ws_->backup, hist, nullptr, pos,
+                                      nullptr, keep_acc + 1, m, s);
+            }
+            for (int i = 0; i < keep_acc; ++i) {
+                host_blk->verified_tokens[i] = round_tokens[static_cast<std::size_t>(i)];
+            }
+            drafter.finish_round(
+                std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(keep_acc)),
+                keep_acc > 0 ? dev_blk->verified_tokens : nullptr, taps_m, pos + 1, s);
+            state_->length = pos + keep_acc + 1;
+            stats.finish = hit_cancel ? FinishReason::cancelled
+                           : hit_stop ? FinishReason::stop
+                           : hit_len  ? FinishReason::length
+                                      : FinishReason::ctx_limit;
+            break;
+        }
+
+        for (int i = 0; i < round_len; ++i) {
+            host_blk->verified_tokens[i] = round_tokens[static_cast<std::size_t>(i)];
+        }
+        prop = drafter.advance(
+            std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)),
+            dev_blk->verified_tokens, taps_m, pos + 1, sp.temperature, next_draft_seed(), s);
+
+        pos += round_len;
+        state_->length = pos;
+        anchor = bonus;
+    }
+
+    return stats;
+}
+
+}  // namespace seppia::model
