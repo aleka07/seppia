@@ -50,16 +50,9 @@ __device__ __forceinline__ uint4 ld_u4_l2_first(const void* ptr, uint64_t pol) {
 }
 
 __device__ __forceinline__ int4 ld_i4_l2_first(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && SEPPIA_L2_HINTS
-    int4 r;
-    asm("ld.global.nc.L2::cache_hint.v4.s32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(ptr), "l"(pol));
-    return r;
-#else
-    (void)pol;
-    return __ldg(static_cast<const int4*>(ptr));
-#endif
+    const uint4 u = ld_u4_l2_first(ptr, pol);
+    return make_int4(static_cast<int>(u.x), static_cast<int>(u.y), static_cast<int>(u.z),
+                     static_cast<int>(u.w));
 }
 
 __device__ __forceinline__ uint4 pack_bf16x4_pair_to_u4(uint2 p0, uint2 p1, int lane) {
@@ -74,6 +67,12 @@ __device__ __forceinline__ uint4 pack_bf16x4_pair_to_u4(uint2 p0, uint2 p1, int 
     const uint32_t b2 = __shfl_sync(0xFFFFFFFFu, p1.x, s1);
     const uint32_t b3 = __shfl_sync(0xFFFFFFFFu, p1.y, s1);
     return lane < 16 ? make_uint4(a0, a1, a2, a3) : make_uint4(b0, b1, b2, b3);
+}
+
+__device__ __forceinline__ uint4 pack_scaled_bf16x8(float4 a, float4 b, float s, int lane) {
+    const uint2 p0 = make_uint2(pack_bf16x2(a.x * s, a.y * s), pack_bf16x2(a.z * s, a.w * s));
+    const uint2 p1 = make_uint2(pack_bf16x2(b.x * s, b.y * s), pack_bf16x2(b.z * s, b.w * s));
+    return pack_bf16x4_pair_to_u4(p0, p1, lane);
 }
 
 __global__ void __launch_bounds__(256) rms_norm_kernel(const float* __restrict__ x,
@@ -191,13 +190,9 @@ gate_inputs_kernel(const GateRows rows, int tokens, uint16_t* __restrict__ gin) 
     }
     const float rh = rsqrtf(tot_h * (1.0f / k_h) + k_eps);
     const float rm = rsqrtf(tot_m * (1.0f / k_h) + k_eps);
-    const uint2 ph0 = make_uint2(pack_bf16x2(h0.x * rh, h0.y * rh), pack_bf16x2(h0.z * rh, h0.w * rh));
-    const uint2 ph1 = make_uint2(pack_bf16x2(h1.x * rh, h1.y * rh), pack_bf16x2(h1.z * rh, h1.w * rh));
-    const uint2 pm0 = make_uint2(pack_bf16x2(m0.x * rm, m0.y * rm), pack_bf16x2(m0.z * rm, m0.w * rm));
-    const uint2 pm1 = make_uint2(pack_bf16x2(m1.x * rm, m1.y * rm), pack_bf16x2(m1.z * rm, m1.w * rm));
     uint16_t* o = gin + static_cast<std::size_t>(row) * 2 * k_h;
-    reinterpret_cast<uint4*>(o)[tid] = pack_bf16x4_pair_to_u4(ph0, ph1, lane);
-    reinterpret_cast<uint4*>(o + k_h)[tid] = pack_bf16x4_pair_to_u4(pm0, pm1, lane);
+    reinterpret_cast<uint4*>(o)[tid] = pack_scaled_bf16x8(h0, h1, rh, lane);
+    reinterpret_cast<uint4*>(o + k_h)[tid] = pack_scaled_bf16x8(m0, m1, rm, lane);
 }
 
 __global__ void __launch_bounds__(k_row_t8)
@@ -224,9 +219,7 @@ gate_inputs_shared_h_kernel(const GateRows rows, int tokens, uint16_t* __restric
 #pragma unroll
         for (int w = 0; w < k_row_w8; ++w) tot_h += red[w];
         const float rh = rsqrtf(tot_h * (1.0f / k_h) + k_eps);
-        const uint2 p0 = make_uint2(pack_bf16x2(h0.x * rh, h0.y * rh), pack_bf16x2(h0.z * rh, h0.w * rh));
-        const uint2 p1 = make_uint2(pack_bf16x2(h1.x * rh, h1.y * rh), pack_bf16x2(h1.z * rh, h1.w * rh));
-        const uint4 ho = pack_bf16x4_pair_to_u4(p0, p1, lane);
+        const uint4 ho = pack_scaled_bf16x8(h0, h1, rh, lane);
         uint16_t* o0 = gin + static_cast<std::size_t>(t) * 2 * k_h;
         reinterpret_cast<uint4*>(o0)[tid] = ho;
         reinterpret_cast<uint4*>(o0 + g_stride)[tid] = ho;
@@ -246,11 +239,9 @@ gate_inputs_shared_h_kernel(const GateRows rows, int tokens, uint16_t* __restric
 #pragma unroll
         for (int w = 0; w < k_row_w8; ++w) tot_m += red[w];
         const float rm = rsqrtf(tot_m * (1.0f / k_h) + k_eps);
-        const uint2 p0 = make_uint2(pack_bf16x2(m0.x * rm, m0.y * rm), pack_bf16x2(m0.z * rm, m0.w * rm));
-        const uint2 p1 = make_uint2(pack_bf16x2(m1.x * rm, m1.y * rm), pack_bf16x2(m1.z * rm, m1.w * rm));
         uint16_t* og = gin + static_cast<std::size_t>(g) * g_stride +
                        static_cast<std::size_t>(t) * 2 * k_h + k_h;
-        reinterpret_cast<uint4*>(og)[tid] = pack_bf16x4_pair_to_u4(p0, p1, lane);
+        reinterpret_cast<uint4*>(og)[tid] = pack_scaled_bf16x8(m0, m1, rm, lane);
     }
 }
 
@@ -615,6 +606,26 @@ scale_i32_to_bf16_kernel(const int32_t* __restrict__ src, int src_ld, uint16_t* 
                                 static_cast<float>(b.w) * (rs * cs1.w)));
 }
 
+template <bool IsFp8>
+void launch_quantize_act_8bit(const uint16_t* x, int slots, int slot_rows, int slot_stride,
+                              int cols, uint4* out_u4, float* out_scales, Stream stream) {
+    const int total_out = slots * slot_stride;
+    const int cols16 = cols >> 4;
+    if (cols16 <= 160) {
+        quantize_act_8bit_fast_kernel<IsFp8, 160><<<static_cast<unsigned>(total_out), 160, 0, stream>>>(
+            x, slots, slot_rows, slot_stride, cols, out_u4, out_scales);
+    } else if (cols16 <= 192) {
+        quantize_act_8bit_fast_kernel<IsFp8, 192><<<static_cast<unsigned>(total_out), 192, 0, stream>>>(
+            x, slots, slot_rows, slot_stride, cols, out_u4, out_scales);
+    } else if (cols16 <= 256) {
+        quantize_act_8bit_fast_kernel<IsFp8, 256><<<static_cast<unsigned>(total_out), 256, 0, stream>>>(
+            x, slots, slot_rows, slot_stride, cols, out_u4, out_scales);
+    } else {
+        quantize_act_8bit_kernel<IsFp8><<<static_cast<unsigned>((total_out + 7) / 8), 256, 0, stream>>>(
+            x, slots, slot_rows, slot_stride, cols, out_u4, out_scales);
+    }
+}
+
 }  // namespace
 
 void rms_norm(const float* x, const float* norm_w, int rows, int cols, void* out_bf16,
@@ -763,30 +774,6 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
     }
     CUDA_CHECK(cudaGetLastError());
 }
-
-namespace {
-
-template <bool IsFp8>
-void launch_quantize_act_8bit(const uint16_t* x, int slots, int slot_rows, int slot_stride,
-                              int cols, uint4* out_u4, float* out_scales, Stream stream) {
-    const int total_out = slots * slot_stride;
-    const int cols16 = cols >> 4;
-    if (cols16 <= 160) {
-        quantize_act_8bit_fast_kernel<IsFp8, 160><<<static_cast<unsigned>(total_out), 160, 0, stream>>>(
-            x, slots, slot_rows, slot_stride, cols, out_u4, out_scales);
-    } else if (cols16 <= 192) {
-        quantize_act_8bit_fast_kernel<IsFp8, 192><<<static_cast<unsigned>(total_out), 192, 0, stream>>>(
-            x, slots, slot_rows, slot_stride, cols, out_u4, out_scales);
-    } else if (cols16 <= 256) {
-        quantize_act_8bit_fast_kernel<IsFp8, 256><<<static_cast<unsigned>(total_out), 256, 0, stream>>>(
-            x, slots, slot_rows, slot_stride, cols, out_u4, out_scales);
-    } else {
-        quantize_act_8bit_kernel<IsFp8><<<static_cast<unsigned>((total_out + 7) / 8), 256, 0, stream>>>(
-            x, slots, slot_rows, slot_stride, cols, out_u4, out_scales);
-    }
-}
-
-}  // namespace
 
 void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                       Stream stream) {

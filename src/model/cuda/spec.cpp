@@ -592,28 +592,19 @@ TreePlan make_fork_tree(int32_t anchor, std::span<const int32_t> primary, int fo
     const int clamped_fork = std::clamp(fork_depth, 0, max_primary);
     const int reserve_alt = std::min(1 + static_cast<int>(alt_tail.size()), k_cap - 1 - clamped_fork);
     const int keep_primary = std::min(max_primary, k_cap - 1 - reserve_alt);
-    for (int i = 0; i < keep_primary; ++i) {
+    auto append = [&](int parent, int32_t tok) {
         const int idx = plan.m++;
-        plan.parent[idx] = static_cast<int8_t>(idx - 1);
-        plan.pos_delta[idx] = static_cast<int8_t>(idx);
-        plan.mask[idx] = static_cast<uint8_t>(plan.mask[idx - 1] | (1u << idx));
-        plan.tokens[idx] = primary[static_cast<std::size_t>(i)];
-    }
+        plan.parent[idx] = static_cast<int8_t>(parent);
+        plan.pos_delta[idx] = static_cast<int8_t>(plan.pos_delta[parent] + 1);
+        plan.mask[idx] = static_cast<uint8_t>(plan.mask[parent] | (1u << idx));
+        plan.tokens[idx] = tok;
+        return idx;
+    };
+    for (int i = 0; i < keep_primary; ++i) append(plan.m - 1, primary[static_cast<std::size_t>(i)]);
     if (plan.m < k_cap && clamped_fork < plan.m) {
-        int cur_parent = clamped_fork;
-        const int alt_root = plan.m++;
-        plan.parent[alt_root] = static_cast<int8_t>(cur_parent);
-        plan.pos_delta[alt_root] = static_cast<int8_t>(plan.pos_delta[cur_parent] + 1);
-        plan.mask[alt_root] = static_cast<uint8_t>(plan.mask[cur_parent] | (1u << alt_root));
-        plan.tokens[alt_root] = alt_token;
-        cur_parent = alt_root;
+        int cur_parent = append(clamped_fork, alt_token);
         for (int i = 0; i < static_cast<int>(alt_tail.size()) && plan.m < k_cap; ++i) {
-            const int idx = plan.m++;
-            plan.parent[idx] = static_cast<int8_t>(cur_parent);
-            plan.pos_delta[idx] = static_cast<int8_t>(plan.pos_delta[cur_parent] + 1);
-            plan.mask[idx] = static_cast<uint8_t>(plan.mask[cur_parent] | (1u << idx));
-            plan.tokens[idx] = alt_tail[static_cast<std::size_t>(i)];
-            cur_parent = idx;
+            cur_parent = append(cur_parent, alt_tail[static_cast<std::size_t>(i)]);
         }
     }
     return plan;

@@ -723,127 +723,88 @@ __global__ void __launch_bounds__(256, 2)
         float l_local = 0.0f;
         uint64_t best = 0ull;
 
-        auto push_local_softmax = [&](float logit) {
-            if (logit > m_local) {
+        auto score_candidate = [&](int at, int k, int fold_row, float acc) {
+            const float bias = round_bf16(
+                __fadd_rn(bf16_bits_to_f32(__ldg(fold_b + fold_row)), round_bf16(acc)));
+            const float t = round_bf16(__fadd_rn(__ldg(cand_val + at), bias));
+            const float logit = round_bf16(__fmul_rn(30.0f, tanh_approx(__fdiv_rn(t, 30.0f))));
+            if (store_logit) {
+                cand_logits[at] = logit;
+            } else if (logit > m_local) {
                 l_local = m_local == -INFINITY ? 1.0f : (l_local * __expf(m_local - logit) + 1.0f);
                 m_local = logit;
             } else {
                 l_local += __expf(logit - m_local);
             }
+            float score = logit;
+            if (!is_greedy) {
+                score = __fadd_rn(__fdiv_rn(logit, fmaxf(temp, 1e-6f)),
+                                  gumbel(p->seed, p->draws, static_cast<uint32_t>(step),
+                                         static_cast<uint32_t>(k)));
+            }
+            const uint64_t pk = pack_argmax(score, static_cast<uint32_t>(k));
+            if (pk > best) best = pk;
         };
 
+        constexpr int k_groups = k_is_int8 ? 16 : 8;
+        const int g_local = k_is_int8 ? (threadIdx.x >> 4) : warp_local;
+        const int g_lane = k_is_int8 ? (threadIdx.x & 15) : lane;
         if constexpr (k_is_int8) {
-            const int hw_local = threadIdx.x >> 4;
-            const int hlane = threadIdx.x & 15;
             float l_reg[16];
-            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 16 * hlane),
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 16 * g_lane),
                           reinterpret_cast<float (&)[8]>(l_reg[0]));
-            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 16 * hlane + 8),
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 16 * g_lane + 8),
                           reinterpret_cast<float (&)[8]>(l_reg[8]));
-            for (int k = static_cast<int>(blockIdx.x) + hw_local * n_ctas; k < k_candidates;
-                 k += n_ctas * 16) {
+            for (int k = static_cast<int>(blockIdx.x) + g_local * n_ctas; k < k_candidates;
+                 k += n_ctas * k_groups) {
                 const int at = step * k_candidates + k;
                 const int fold_row = __ldg(cand_row + at);
                 const uint4 q = __ldg(reinterpret_cast<const uint4*>(
                     static_cast<const uint8_t*>(fold_w) + std::size_t(fold_row) * k_rank +
-                    16 * hlane));
+                    16 * g_lane));
                 float w[16];
                 unpack_i8_sm_x16(q, w);
                 float acc = 0.0f;
 #pragma unroll
                 for (int e = 0; e < 16; ++e) acc = fmaf(w[e], l_reg[e], acc);
                 acc = half_warp_reduce_sum(acc) * __ldg(fold_scales + fold_row) * k_int8_sm_unit;
-                if (hlane == 0) {
-                    const float bias = round_bf16(
-                        __fadd_rn(bf16_bits_to_f32(__ldg(fold_b + fold_row)), round_bf16(acc)));
-                    const float t = round_bf16(__fadd_rn(__ldg(cand_val + at), bias));
-                    const float logit =
-                        round_bf16(__fmul_rn(30.0f, tanh_approx(__fdiv_rn(t, 30.0f))));
-                    if (store_logit) {
-                        cand_logits[at] = logit;
-                    } else {
-                        push_local_softmax(logit);
-                    }
-                    float score = logit;
-                    if (!is_greedy) {
-                        score = __fadd_rn(__fdiv_rn(logit, fmaxf(temp, 1e-6f)),
-                                          gumbel(p->seed, p->draws, static_cast<uint32_t>(step),
-                                                 static_cast<uint32_t>(k)));
-                    }
-                    const uint64_t pk = pack_argmax(score, static_cast<uint32_t>(k));
-                    if (pk > best) best = pk;
-                }
-            }
-            if (hlane == 0) sh_pick[hw_local] = best;
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                uint64_t cta_best = sh_pick[0];
-#pragma unroll
-                for (int u = 1; u < 16; ++u) {
-                    if (sh_pick[u] > cta_best) cta_best = sh_pick[u];
-                }
-                if (cta_best != 0ull) {
-                    atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
-                              static_cast<unsigned long long>(cta_best));
-                }
+                if (g_lane == 0) score_candidate(at, k, fold_row, acc);
             }
         } else {
             float l_reg[8];
-            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 8 * lane), l_reg);
-            for (int k = static_cast<int>(blockIdx.x) + warp_local * n_ctas; k < k_candidates;
-                 k += n_ctas * 8) {
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 8 * g_lane), l_reg);
+            for (int k = static_cast<int>(blockIdx.x) + g_local * n_ctas; k < k_candidates;
+                 k += n_ctas * k_groups) {
                 const int at = step * k_candidates + k;
                 const int fold_row = __ldg(cand_row + at);
                 float w[8];
                 unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(
                                   static_cast<const uint16_t*>(fold_w) +
-                                  std::size_t(fold_row) * k_rank + 8 * lane)),
+                                  std::size_t(fold_row) * k_rank + 8 * g_lane)),
                               w);
                 float acc = 0.0f;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc = fmaf(w[e], l_reg[e], acc);
                 acc = warp_reduce_sum(acc);
-                if (lane == 0) {
-                    const float bias = round_bf16(
-                        __fadd_rn(bf16_bits_to_f32(__ldg(fold_b + fold_row)), round_bf16(acc)));
-                    const float t = round_bf16(__fadd_rn(__ldg(cand_val + at), bias));
-                    const float logit =
-                        round_bf16(__fmul_rn(30.0f, tanh_approx(__fdiv_rn(t, 30.0f))));
-                    if (store_logit) {
-                        cand_logits[at] = logit;
-                    } else {
-                        push_local_softmax(logit);
-                    }
-                    float score = logit;
-                    if (!is_greedy) {
-                        score = __fadd_rn(__fdiv_rn(logit, fmaxf(temp, 1e-6f)),
-                                          gumbel(p->seed, p->draws, static_cast<uint32_t>(step),
-                                                 static_cast<uint32_t>(k)));
-                    }
-                    const uint64_t pk = pack_argmax(score, static_cast<uint32_t>(k));
-                    if (pk > best) best = pk;
-                }
+                if (g_lane == 0) score_candidate(at, k, fold_row, acc);
             }
-            if (lane == 0) sh_pick[warp_local] = best;
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                uint64_t cta_best = sh_pick[0];
+        }
+        if (g_lane == 0) sh_pick[g_local] = best;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint64_t cta_best = sh_pick[0];
 #pragma unroll
-                for (int u = 1; u < 8; ++u) {
-                    if (sh_pick[u] > cta_best) cta_best = sh_pick[u];
-                }
-                if (cta_best != 0ull) {
-                    atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
-                              static_cast<unsigned long long>(cta_best));
-                }
+            for (int u = 1; u < k_groups; ++u) {
+                if (sh_pick[u] > cta_best) cta_best = sh_pick[u];
+            }
+            if (cta_best != 0ull) {
+                atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
+                          static_cast<unsigned long long>(cta_best));
             }
         }
         grid_barrier(bar, gridDim.x, gen);
 
         if (is_greedy && step < k_gamma - 1) {
-            constexpr int k_groups = k_is_int8 ? 16 : 8;
-            const int g_local = k_is_int8 ? (threadIdx.x >> 4) : warp_local;
-            const int g_lane = k_is_int8 ? (threadIdx.x & 15) : lane;
             if (g_lane == 0) {
                 const float m_all = unpack_argmax_score(picks[step]);
                 scratch[g_local] =

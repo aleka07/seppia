@@ -38,6 +38,7 @@ struct alignas(256) ScratchHeader {
     uint32_t surv4_count;
     uint32_t done_ctas;
 };
+static_assert(sizeof(ScratchHeader) <= k_header_bytes);
 
 struct ScratchView {
     ScratchHeader* hdr;
@@ -90,7 +91,6 @@ __device__ __forceinline__ uint32_t ld_u32_stream(const uint32_t* ptr, uint64_t 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t r;
     if constexpr (l2::k_hinted<l2::Evict::first>) {
-        // Streaming L1-bypass + L2 evict_first keeps est_buf/meta hot in L2 across passes.
         asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
             : "=r"(r) : "l"(ptr), "l"(pol));
     } else {
@@ -870,6 +870,23 @@ void validate_index(const Index& idx, int rows) {
     SEPPIA_CHECK(idx.rows == rows && idx.cols == k_hidden, "head::pruned: index shape mismatch");
 }
 
+template <class Fn>
+void dispatch_format(weights::DenseFormat fmt, Fn&& fn) {
+    switch (fmt) {
+        case weights::DenseFormat::int8:
+            fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int8>{});
+            return;
+        case weights::DenseFormat::fp8:
+            fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8>{});
+            return;
+        case weights::DenseFormat::bf16:
+            fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
+            return;
+        default:
+            SEPPIA_CHECK(false, "head::pruned: unsupported format");
+    }
+}
+
 }  // namespace
 
 void build(const weights::Dense& w, const Index& idx, Stream stream) {
@@ -882,22 +899,10 @@ void build(const weights::Dense& w, const Index& idx, Stream stream) {
     auto* m01 = reinterpret_cast<float4*>(idx.meta01);
     auto* m23 = reinterpret_cast<float4*>(idx.meta23);
 
-    switch (w.format) {
-        case weights::DenseFormat::int8:
-            build_index_kernel<weights::DenseFormat::int8><<<grid, 128, 0, stream>>>(
-                w_data, w_scales, w.rows, p01, idx.plane2, idx.plane3, m01, m23);
-            break;
-        case weights::DenseFormat::fp8:
-            build_index_kernel<weights::DenseFormat::fp8><<<grid, 128, 0, stream>>>(
-                w_data, w_scales, w.rows, p01, idx.plane2, idx.plane3, m01, m23);
-            break;
-        case weights::DenseFormat::bf16:
-            build_index_kernel<weights::DenseFormat::bf16><<<grid, 128, 0, stream>>>(
-                w_data, w_scales, w.rows, p01, idx.plane2, idx.plane3, m01, m23);
-            break;
-        default:
-            SEPPIA_CHECK(false, "head::pruned::build: unsupported format");
-    }
+    dispatch_format(w.format, [&](auto fmt_tag) {
+        build_index_kernel<decltype(fmt_tag)::value><<<grid, 128, 0, stream>>>(
+            w_data, w_scales, w.rows, p01, idx.plane2, idx.plane3, m01, m23);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -913,19 +918,9 @@ void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx
     const ScratchView sv = bind_scratch(ws, m, w.rows);
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
 
-    switch (w.format) {
-        case weights::DenseFormat::int8:
-            launch_pipeline<weights::DenseFormat::int8>(x, m, w, idx, out, sv, stream, stats_dev);
-            break;
-        case weights::DenseFormat::fp8:
-            launch_pipeline<weights::DenseFormat::fp8>(x, m, w, idx, out, sv, stream, stats_dev);
-            break;
-        case weights::DenseFormat::bf16:
-            launch_pipeline<weights::DenseFormat::bf16>(x, m, w, idx, out, sv, stream, stats_dev);
-            break;
-        default:
-            SEPPIA_CHECK(false, "head::pruned::argmax: unsupported format");
-    }
+    dispatch_format(w.format, [&](auto fmt_tag) {
+        launch_pipeline<decltype(fmt_tag)::value>(x, m, w, idx, out, sv, stream, stats_dev);
+    });
 }
 
 }  // namespace seppia::kernels::head::pruned

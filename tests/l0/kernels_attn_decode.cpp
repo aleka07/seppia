@@ -117,7 +117,7 @@ struct Case {
     bool fp8 = false;
     int m = 1;
     int p0 = 0;
-    int override_sms = 0;  // 0 = use ctx.facts, 4 = single-split writethrough, 128 = multi-split
+    int override_sms = 0;
     std::vector<int64_t> kpos;
 };
 
@@ -193,7 +193,6 @@ bool run_case(const GpuContext& ctx, Rng& rng, const Case& cs) {
     ctx.sync();
     const auto out_first = dout.download();
 
-    // FP64 oracle
     std::vector<double> q(static_cast<std::size_t>(m) * k_hq * k_d),
         rl(static_cast<std::size_t>(m) * k_hq * k_ext);
     for (int mi = 0; mi < m; ++mi) {
@@ -464,7 +463,6 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
     DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
 
-    // 1. Run single 8-node tree decode
     DeviceArray<uint8_t> tree_dk(k_init_bytes), tree_dv(v_init_bytes);
     DeviceArray<float> tree_ck(ck0), tree_cv(cv0);
     DeviceArray<int64_t> tree_kpos(kpos_init), dpos(std::vector<int64_t>{p0});
@@ -519,7 +517,6 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
     ok &= (tree_ck.download() == ck0);
     ok &= (tree_cv.download() == cv0);
 
-    // 2. Compare every node 0..7 against independent sequential m=1 runs along each path
     std::vector<uint16_t> ref_tree_out(static_cast<std::size_t>(k_m) * k_hq * k_d, 0);
     std::vector<float> win_ck_ref, win_cv_ref;
     std::vector<uint16_t> win_followup_ref;
@@ -586,7 +583,6 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
     ok &= OracleCheck{(name + " tree_vs_seq").c_str(), rtol, 2e-3, off_tol}(
         got_f32, ref_f64, &ref_f64);
 
-    // 3. Compact winning non-contiguous path [0, 2, 6] and verify bit-exact follow-up decode
     DeviceArray<uint8_t> dbk_k(bk_k_bytes.empty() ? std::vector<uint8_t>(1, 0) : bk_k_bytes);
     DeviceArray<uint8_t> dbk_v(bk_v_bytes.empty() ? std::vector<uint8_t>(1, 0) : bk_v_bytes);
     DeviceArray<int64_t> dbk_pos(bk_pos);
@@ -678,7 +674,6 @@ int main() {
             }
         }
 
-        // Single-split writethrough (sms=4 -> cs=1) vs multi-split (sms=128 -> cs=16) for M=1
         for (bool full : {false, true}) {
             for (bool fp8 : {false, true}) {
                 if (!full && fp8) continue;

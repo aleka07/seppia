@@ -27,7 +27,7 @@ constexpr const char* k_model_safetensors =
     "/media/zuppif/Cancro/vllm-inkling/Inkling-2-Mini/model-00001-of-00001.safetensors";
 constexpr const char* k_real_xf_path = "/tmp/s4_07_real_decode_xf.bin";
 
-float median_ms(std::vector<float>& samples) {
+float median(std::vector<float>& samples) {
     std::sort(samples.begin(), samples.end());
     return samples[samples.size() / 2];
 }
@@ -48,23 +48,19 @@ WeightBundle make_weights(const DeviceArray<uint16_t>& w_bf16_dev, int rows,
         b.data = DeviceArray<uint8_t>(static_cast<std::size_t>(rows) * k_hidden * sizeof(uint16_t));
         CUDA_CHECK(cudaMemcpyAsync(b.data.get(), w_bf16_dev.get(), b.data.bytes(),
                                    cudaMemcpyDeviceToDevice, stream));
-        b.desc.data = b.data.get();
-        b.desc.scales = nullptr;
-    } else if (fmt == weights::DenseFormat::int8) {
-        b.data = DeviceArray<uint8_t>(static_cast<std::size_t>(rows) * k_hidden);
-        b.scales = DeviceArray<float>(static_cast<std::size_t>(rows));
-        dense::quantize_int8_rows(w_bf16_dev.get(), rows, k_hidden, b.data.get(), b.scales.get(),
-                                  stream);
-        b.desc.data = b.data.get();
-        b.desc.scales = b.scales.get();
     } else {
         b.data = DeviceArray<uint8_t>(static_cast<std::size_t>(rows) * k_hidden);
         b.scales = DeviceArray<float>(static_cast<std::size_t>(rows));
-        dense::quantize_fp8_rows(w_bf16_dev.get(), rows, k_hidden, b.data.get(), b.scales.get(),
-                                 stream);
-        b.desc.data = b.data.get();
+        if (fmt == weights::DenseFormat::int8) {
+            dense::quantize_int8_rows(w_bf16_dev.get(), rows, k_hidden, b.data.get(),
+                                      b.scales.get(), stream);
+        } else {
+            dense::quantize_fp8_rows(w_bf16_dev.get(), rows, k_hidden, b.data.get(), b.scales.get(),
+                                     stream);
+        }
         b.desc.scales = b.scales.get();
     }
+    b.desc.data = b.data.get();
     cuda::sync_setup(stream);
     return b;
 }
@@ -222,15 +218,14 @@ void run_real_inkling_suite(const GpuContext& ctx) {
     for (weights::DenseFormat fmt : {weights::DenseFormat::int8, weights::DenseFormat::fp8, weights::DenseFormat::bf16}) {
         WeightBundle wb = make_weights(w_bf16, rows, fmt, ctx.stream.get());
 
-        cudaEvent_t ev0{}, ev1{};
-        CUDA_CHECK(cudaEventCreate(&ev0));
-        CUDA_CHECK(cudaEventCreate(&ev1));
-        CUDA_CHECK(cudaEventRecord(ev0, ctx.stream.get()));
+        cuda::Event ev0 = cuda::Event::create(0);
+        cuda::Event ev1 = cuda::Event::create(0);
+        ev0.record(ctx.stream.get());
         head::pruned::build(wb.desc, idx, ctx.stream.get());
-        CUDA_CHECK(cudaEventRecord(ev1, ctx.stream.get()));
+        ev1.record(ctx.stream.get());
         ctx.sync();
         float build_ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&build_ms, ev0, ev1));
+        CUDA_CHECK(cudaEventElapsedTime(&build_ms, ev0.get(), ev1.get()));
 
         int total_checked = 0;
         int mismatches = 0;
@@ -306,28 +301,28 @@ void run_real_inkling_suite(const GpuContext& ctx) {
                 }
                 ctx.sync();
                 for (int it = 0; it < reps; ++it) {
-                    CUDA_CHECK(cudaEventRecord(ev0, ctx.stream.get()));
+                    ev0.record(ctx.stream.get());
                     dense::head(x_dev.get(), m, wb.desc, ref_logits.get(), ctx.facts, ctx.paths,
                                 ctx.stream.get());
                     head::argmax(ref_logits.get(), m, rows, rows, ref_out.get(), hws,
                                  ctx.stream.get());
-                    CUDA_CHECK(cudaEventRecord(ev1, ctx.stream.get()));
+                    ev1.record(ctx.stream.get());
                     ctx.sync();
                     float ms = 0.0f;
-                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.get(), ev1.get()));
                     base_samples.push_back(ms * 1000.0f);
 
-                    CUDA_CHECK(cudaEventRecord(ev0, ctx.stream.get()));
+                    ev0.record(ctx.stream.get());
                     head::pruned::argmax(x_dev.get(), m, wb.desc, idx, got_out.get(), ws,
                                          ctx.stream.get());
-                    CUDA_CHECK(cudaEventRecord(ev1, ctx.stream.get()));
+                    ev1.record(ctx.stream.get());
                     ctx.sync();
-                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.get(), ev1.get()));
                     pruned_samples.push_back(ms * 1000.0f);
                 }
             }
-            const float b_us = median_ms(base_samples);
-            const float p_us = median_ms(pruned_samples);
+            const float b_us = median(base_samples);
+            const float p_us = median(pruned_samples);
             std::printf("  fmt=%-4.*s M=%d | mismatch=0/%d | base=%6.1f us | pruned=%6.1f us | speedup=%.2fx\n",
                         static_cast<int>(weights::name_of(fmt).size()),
                         weights::name_of(fmt).data(), m, groups * m, b_us, p_us, b_us / p_us);
@@ -354,8 +349,6 @@ void run_real_inkling_suite(const GpuContext& ctx) {
                     static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data(),
                     build_ms, total_checked, 100.0 * sum_s2 / n_vecs, 100.0 * sum_s3 / n_vecs,
                     100.0 * sum_s4 / n_vecs, 100.0 * (1.0 - sum_s4 / n_vecs));
-        CUDA_CHECK(cudaEventDestroy(ev0));
-        CUDA_CHECK(cudaEventDestroy(ev1));
     }
 }
 

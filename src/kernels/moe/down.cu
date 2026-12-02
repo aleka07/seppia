@@ -275,15 +275,10 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
         constexpr l2::Evict k_evict = decltype(evict_c)::value;
         if (m == 1) {
             if constexpr (k_fmt == 0) {
-                if (small_sm_grid) {
-                    CUDA_CHECK(pdl_launch(moe_down_m1_stream4_pipe_kernel<k_evict>, dim3(k_h / 4),
-                                          dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc,
-                                          wf, conv_w, conv_state, out, conv_hist));
-                } else {
-                    CUDA_CHECK(pdl_launch(moe_down_m1_stream4_kernel<k_evict>, dim3(k_h / 4),
-                                          dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc,
-                                          wf, conv_w, conv_state, out, conv_hist));
-                }
+                auto* fn = small_sm_grid ? moe_down_m1_stream4_kernel<k_evict, true>
+                                         : moe_down_m1_stream4_kernel<k_evict, false>;
+                CUDA_CHECK(pdl_launch(fn, dim3(k_h / 4), dim3(128), 0, stream, enable_pdl, act, idx,
+                                      wts, w, sc, wf, conv_w, conv_state, out, conv_hist));
             } else {
                 if (small_sm_grid) {
                     CUDA_CHECK(pdl_launch(moe_down_m1_stream2_mxfp8_kernel<k_evict>, dim3(k_h / 2),

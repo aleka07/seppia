@@ -65,20 +65,21 @@ constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
     return IndexBytes{p01, p1, p1, m4, m4, p01 + 2 * p1 + 2 * m4};
 }
 
+inline constexpr std::size_t k_header_bytes = math::align_up(
+    sizeof(float) * (2 * k_max_rows + k_max_rows + k_max_rows * k_pass1_ctas) +
+        sizeof(uint64_t) * k_max_rows +
+        sizeof(int32_t) * (k_max_rows * k_pass1_ctas) +
+        sizeof(uint32_t) * 16,
+    k_align_bytes);
+
 constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     if (max_m <= 0 || max_m > k_max_rows || rows <= 0) return 0;
     const std::size_t v = static_cast<std::size_t>(rows);
-    const std::size_t hdr = math::align_up(
-        sizeof(float) * (2 * k_max_rows + k_max_rows + k_max_rows * k_pass1_ctas) +
-            sizeof(uint64_t) * k_max_rows +
-            sizeof(int32_t) * (k_max_rows * k_pass1_ctas) +
-            sizeof(uint32_t) * 16,
-        k_align_bytes);
     const std::size_t est =
         math::align_up(static_cast<std::size_t>(max_m) * v * sizeof(float), k_align_bytes);
     const std::size_t surv_rows = math::align_up(3 * v * sizeof(int32_t), k_align_bytes);
     const std::size_t surv_masks = math::align_up(3 * v * sizeof(uint8_t), k_align_bytes);
-    return hdr + est + surv_rows + surv_masks;
+    return k_header_bytes + est + surv_rows + surv_masks;
 }
 
 inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden) noexcept {

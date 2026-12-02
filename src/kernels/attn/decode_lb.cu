@@ -69,59 +69,6 @@ constexpr int lb_min_blocks() {
     return (M > 2 || sizeof(typename Codec::BlockRegs) > 100) ? 1 : 2;
 }
 
-// Explicit __fadd_rn / __fmul_rn prevents FMA contraction; reads st/x directly from SMEM to avoid local array spills.
-template <int M>
-__device__ __forceinline__ void owner_conv_tree_full(const float* st, const float* x, const float* w,
-                                                     const float* dyn, float* nkf, int tid,
-                                                     uint64_t tmask_pack) {
-    for (int idx = tid; idx < 2 * k_d; idx += k_nt) {
-        const int kv = idx / k_d;
-        const int ch = idx % k_d;
-        auto load_e = [&](int s) -> float {
-            return (s < 3) ? st[(s * 2 + kv) * k_d + ch]
-                           : x[((s - 3) * 2 + kv) * k_d + ch];
-        };
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            uint32_t anc =
-                static_cast<uint32_t>((tmask_pack >> (m * 8)) & 0xFFu) & ((1u << m) - 1u);
-            const int i0 = 3 + m;
-            int i1 = 2;
-            int i2 = 1;
-            int i3 = 0;
-            if (anc != 0u) {
-                const int p1 = 31 - __clz(anc);
-                i1 = 3 + p1;
-                anc ^= (1u << p1);
-                if (anc != 0u) {
-                    const int p2 = 31 - __clz(anc);
-                    i2 = 3 + p2;
-                    anc ^= (1u << p2);
-                    if (anc != 0u) {
-                        i3 = 3 + (31 - __clz(anc));
-                    } else {
-                        i3 = 2;
-                    }
-                } else {
-                    i2 = 2;
-                    i3 = 1;
-                }
-            }
-            const float v0 = load_e(i0);
-            const float v1 = load_e(i1);
-            const float v2 = load_e(i2);
-            const float v3 = load_e(i3);
-            const float* wk = w + kv * 4 * k_d + ch;
-            const float* dk = dyn + (m * 2 + kv) * 4;
-            float o = __fmul_rn(__fadd_rn(wk[0 * k_d], dk[0]), v0);
-            o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[1 * k_d], dk[1]), v1));
-            o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[2 * k_d], dk[2]), v2));
-            o = __fadd_rn(o, __fmul_rn(__fadd_rn(wk[3 * k_d], dk[3]), v3));
-            nkf[(kv * M + m) * k_d + ch] = round_bf16(__fmul_rn(__fadd_rn(o, v0), k_inv_3));
-        }
-    }
-}
-
 template <int M, class Codec, l2::Evict Evict, bool Tree>
 __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_kernel(const LbParams p) {
     using L = LbSmem<M, Codec>;
@@ -212,29 +159,8 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     auto blk_v = [&](int bi) { return p.v_cache + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_val_block_bytes; };
     if (b < nb) cur.template load<true, Evict>(blk_k(b), blk_v(b), lane, pol);
 
-    uint64_t tmask_pack = 0xFF7F3F1F0F070301ULL;
-    uint64_t pdelta_pack = 0x0706050403020100ULL;
-    if constexpr (Tree) {
-        tmask_pack = 0ULL;
-        pdelta_pack = 0ULL;
-#pragma unroll
-        for (int i = 0; i < M; ++i) {
-            tmask_pack |= static_cast<uint64_t>(__ldg(p.tree_mask + i)) << (8 * i);
-            pdelta_pack |=
-                static_cast<uint64_t>(static_cast<uint8_t>(__ldg(p.pos_delta + i))) << (8 * i);
-        }
-    }
-    auto tree_mask_of = [&](int idx) -> uint32_t {
-        return static_cast<uint32_t>((tmask_pack >> (idx * 8)) & 0xFFu);
-    };
-    auto pos_delta_of = [&](int idx) -> int {
-        if constexpr (Tree) {
-            return static_cast<int>(static_cast<int8_t>((pdelta_pack >> (idx * 8)) & 0xFFu));
-        } else {
-            return idx;
-        }
-    };
-    auto tau_of = [&](int t) { return log_scale_tau(p0 + pos_delta_of(t), true); };
+    const TreePack tree = TreePack::load<M, Tree>(p.tree_mask, p.pos_delta);
+    auto tau_of = [&](int t) { return log_scale_tau(p0 + tree.delta<Tree>(t), true); };
     auto* const qh = reinterpret_cast<__half*>(smc + L::k_qh);
     for (int row = warp; row < k_nrp; row += k_nw) {
         float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -261,8 +187,8 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     if (owner) {
         float* nkf = f32(L::k_nkf);
         if constexpr (Tree) {
-            owner_conv_tree_full<M>(f32(L::k_st), f32(L::k_x), f32(L::k_w), f32(L::k_dyn), nkf,
-                                    tid, tmask_pack);
+            owner_conv_tree<M, true>(f32(L::k_st), f32(L::k_x), f32(L::k_w), f32(L::k_dyn), nkf,
+                                     tid, tree.mask_bits);
         } else {
             owner_conv<M, true>(f32(L::k_st), f32(L::k_x), f32(L::k_w), f32(L::k_dyn), nkf,
                                 f32(L::k_nst), tid);
@@ -310,12 +236,12 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
                 int d;
                 bool ok;
                 if constexpr (Tree) {
-                    const int dt = pos_delta_of(t);
+                    const int dt = tree.delta<Tree>(t);
                     if (own) {
                         const bool valid_key = (key < M);
-                        d = valid_key ? (dt - pos_delta_of(key)) : -1;
+                        d = valid_key ? (dt - tree.delta<Tree>(key)) : -1;
                         ok = row < k_rows && valid_key &&
-                             (((tree_mask_of(t) >> key) & 1u) != 0u) && d >= 0;
+                             (((tree.mask(t) >> key) & 1u) != 0u) && d >= 0;
                     } else {
                         d = p0 + dt - (kbase + key);
                         ok = row < k_rows && (kbase + key < p0);

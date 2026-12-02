@@ -70,6 +70,10 @@ __device__ __forceinline__ void cp_async8(void* smem_dst, const void* gmem_src) 
                  : "memory");
 }
 
+__device__ __forceinline__ uint32_t ring_step(uint32_t off, uint32_t size, uint32_t count) {
+    return off + size == size * count ? 0u : off + size;
+}
+
 template <int k_mt, int k_tm, class After>
 __device__ __forceinline__ void mma_step(float (&acc)[k_tm / 16][2][4], uint32_t a_addr,
                                          const uint32_t (&a_off)[k_bk / 16],
@@ -175,9 +179,7 @@ __global__ void __launch_bounds__(k_nt, 1) wgemm_fast_kernel(const WgemmArgs g) 
             }
         }
     };
-    auto ring = [](uint32_t off, uint32_t size, uint32_t count) {
-        return off + size == size * count ? 0u : off + size;
-    };
+
 
     for (int id = tid; id < C::k_sc_bytes / 4; id += k_nt) {
         cp_async4(sc_smem + id * 4,
@@ -292,24 +294,24 @@ __global__ void __launch_bounds__(k_nt, 1) wgemm_fast_kernel(const WgemmArgs g) 
             __syncthreads();
             if (k_part == 0 && ks / C::k_r + C::k_ws - 1 < C::k_kc) {
                 load_w(w_wr);
-                w_wr = ring(w_wr, C::k_w_bytes, C::k_ws);
+                w_wr = ring_step(w_wr, C::k_w_bytes, C::k_ws);
             }
             if constexpr (!decltype(tail_c)::value) load_a(a_wr);
             cp_async_commit();
-            a_wr = ring(a_wr, C::k_a_bytes, k_as);
+            a_wr = ring_step(a_wr, C::k_a_bytes, k_as);
             if constexpr (decltype(first_c)::value) {
                 Scales sc0;
                 scales_of(0, 0, 0, sc0);
 #pragma unroll
                 for (int kk = 0; kk < k_bk / 16; ++kk) decode(0, 0, kk, sc0, bc);
             }
-            const uint32_t w_nx = k_part_n == 0 ? ring(w_rd, C::k_w_bytes, C::k_ws) : w_rd;
+            const uint32_t w_nx = k_part_n == 0 ? ring_step(w_rd, C::k_w_bytes, C::k_ws) : w_rd;
             Scales scn;
             if constexpr (k_dec) scales_of(ks + 1, w_nx, k_part_n, scn);
             mma_step<k_mt, k_tm>(acc, a_smem_addr + a_rd, a_off, bc, [&](int kk) {
                 if constexpr (k_dec) decode(w_nx, k_part_n, kk, scn, bn);
             });
-            a_rd = ring(a_rd, C::k_a_bytes, k_as);
+            a_rd = ring_step(a_rd, C::k_a_bytes, k_as);
             w_rd = w_nx;
         };
         using T0 = std::integral_constant<int, 0>;
@@ -1007,11 +1009,10 @@ wgemm_small_kernel(const WgemmArgs g) {
                 b[nt][0] = pack_bf16x2_rn(f0.x * s, f0.y * s);
                 b[nt][1] = pack_bf16x2_rn(f1.x * s, f1.y * s);
             }
+            // Fence keeps decoded B fragments in registers across interleaved MMA issue.
             asm volatile("" : "+r"(b[nt][0]), "+r"(b[nt][1]));
         }
     };
-
-    auto ring3 = [](uint32_t off, uint32_t sz) { return off + sz == sz * 3u ? 0u : off + sz; };
 
     auto kloop = [&](auto mt_c) __attribute__((always_inline)) {
         constexpr int k_mt = decltype(mt_c)::value;
@@ -1086,7 +1087,7 @@ wgemm_small_kernel(const WgemmArgs g) {
                 }
                 if (ks + 2 < k_ks) {
                     load_w(w_wr);
-                    w_wr = ring3(w_wr, static_cast<uint32_t>(C::k_w_bytes));
+                    w_wr = ring_step(w_wr, static_cast<uint32_t>(C::k_w_bytes), 3u);
                     cp_async_commit();
                 }
                 run_slice(ks, a_smem_addr + a_rd, w_smem + w_rd, 0);
@@ -1095,7 +1096,7 @@ wgemm_small_kernel(const WgemmArgs g) {
                     else cp_async_wait<0>();
                     __syncthreads();
                     a_rd = a_wr;
-                    w_rd = ring3(w_rd, static_cast<uint32_t>(C::k_w_bytes));
+                    w_rd = ring_step(w_rd, static_cast<uint32_t>(C::k_w_bytes), 3u);
                 }
             }
         }
@@ -1421,9 +1422,7 @@ wgemm_fp8_kernel(const WgemmFp8Args g) {
         code_tile + static_cast<int64_t>(tid / k_cpr) * C::k_code_row_bytes + (tid % k_cpr) * 16;
     const uint32_t wdst0 = static_cast<uint32_t>((tid / k_cpr) * C::k_wstride_bytes + (tid % k_cpr) * 16);
     const uint8_t* const ssrc_base = scale_tile + static_cast<int64_t>(tid) * C::k_scale_row_bytes;
-    auto ring = [](uint32_t off, uint32_t sz, uint32_t cnt) {
-        return off + sz == sz * cnt ? 0u : off + sz;
-    };
+
 
     if constexpr (k_fmt == k_fmt_mxfp8) {
         for (int id = tid; id < C::k_sc_bytes / 4; id += k_nt) {
@@ -1537,8 +1536,8 @@ wgemm_fp8_kernel(const WgemmFp8Args g) {
                     if (ks + 2 < k_ks) {
                         load_a(a_wr);
                         load_w(w_wr);
-                        a_wr = ring(a_wr, static_cast<uint32_t>(C::k_a_bytes), C::k_as);
-                        w_wr = ring(w_wr, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
+                        a_wr = ring_step(a_wr, static_cast<uint32_t>(C::k_a_bytes), C::k_as);
+                        w_wr = ring_step(w_wr, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
                     }
                     cp_async_commit();
                     const uint32_t a_stage = a_smem_addr + a_rd;
@@ -1617,8 +1616,8 @@ wgemm_fp8_kernel(const WgemmFp8Args g) {
                     run_kk(std::integral_constant<int, 1>{}, b0_b, b1_b, b0_a, b1_a);
                     run_kk(std::integral_constant<int, 2>{}, b0_a, b1_a, b0_b, b1_b);
                     run_kk(std::integral_constant<int, 3>{}, b0_b, b1_b, b0_a, b1_a);
-                    a_rd = ring(a_rd, static_cast<uint32_t>(C::k_a_bytes), C::k_as);
-                    w_rd = ring(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
+                    a_rd = ring_step(a_rd, static_cast<uint32_t>(C::k_a_bytes), C::k_as);
+                    w_rd = ring_step(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
                 } else {
                     const uint32_t a_stage = a_smem_addr + a_rd;
                     auto run_half = [&](int sub, const unsigned char* ws) __attribute__((always_inline)) {
@@ -1669,24 +1668,24 @@ wgemm_fp8_kernel(const WgemmFp8Args g) {
                     __syncthreads();
                     if (ks + 1 < k_ks) {
                         load_w(w_wr);
-                        w_wr = ring(w_wr, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
+                        w_wr = ring_step(w_wr, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
                     }
                     cp_async_commit();
                     run_half(0, w_smem + w_rd);
-                    w_rd = ring(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
+                    w_rd = ring_step(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
 
                     cp_async_wait<2>();
                     __syncthreads();
                     if (ks + 2 < k_ks) {
                         load_a(a_wr);
                         load_w(w_wr);
-                        a_wr = ring(a_wr, static_cast<uint32_t>(C::k_a_bytes), C::k_as);
-                        w_wr = ring(w_wr, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
+                        a_wr = ring_step(a_wr, static_cast<uint32_t>(C::k_a_bytes), C::k_as);
+                        w_wr = ring_step(w_wr, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
                     }
                     cp_async_commit();
                     run_half(1, w_smem + w_rd);
-                    w_rd = ring(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
-                    a_rd = ring(a_rd, static_cast<uint32_t>(C::k_a_bytes), C::k_as);
+                    w_rd = ring_step(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
+                    a_rd = ring_step(a_rd, static_cast<uint32_t>(C::k_a_bytes), C::k_as);
                 }
             }
             cp_async_wait<0>();

@@ -1427,7 +1427,26 @@ __device__ __forceinline__ float dot_nvfp4_chunk_u4(uint4 q, uint16_t s16, float
     return acc0 + acc1;
 }
 
-template <l2::Evict E>
+template <int k_rows>
+__device__ __forceinline__ void finish_down_m1_ybuf(int tile, const float (&ybuf)[k_topk][k_rows],
+                                                    const float* wts, const float* conv_w,
+                                                    float* conv_state, float* out,
+                                                    float* conv_hist) {
+    __syncthreads();
+    pdl_trigger();
+    if (threadIdx.x < k_rows) {
+        const int r = threadIdx.x;
+        float s = 0.0f;
+#pragma unroll
+        for (int u = 0; u < k_topk; ++u) {
+            s = __fadd_rn(s, __fmul_rn(load_ro_f32(wts + u), ybuf[u][r]));
+        }
+        apply_down_epilogue_m1(tile * k_rows + r, round_bf16(s), conv_w, conv_state, out,
+                               conv_hist);
+    }
+}
+
+template <l2::Evict E, bool Pipe>
 __global__ void __launch_bounds__(128, 8)
 moe_down_m1_stream4_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                            const float* __restrict__ wts, const uint8_t* __restrict__ w,
@@ -1463,37 +1482,55 @@ moe_down_m1_stream4_kernel(const uint16_t* __restrict__ act, const int32_t* __re
     if (hl < k_sc_u4 - 16) {
         sc_sh[exp_slot][16 + hl] = l2::ld_stream_256b<E>(sbase + 16 * (16 + hl), wpol);
     }
-    __syncwarp();
-    const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[exp_slot]);
 
     float a0 = 0.0f;
     float a1 = 0.0f;
     float a2 = 0.0f;
     float a3 = 0.0f;
+    const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[exp_slot]);
+    auto accum_chunk = [&](int s, uint4 q) {
+        const int ic = 16 * s + hl;
+        const int r_lo = (16 * s) / k_chunks;
+        const int split_lane = (r_lo + 1) * k_chunks - 16 * s;
+        const int c_idx = (split_lane >= 16)
+                              ? (ic - r_lo * k_chunks)
+                              : (hl < split_lane ? (ic - r_lo * k_chunks) : (hl - split_lane));
+        const float d = dot_nvfp4_chunk_u4(q, sc16[ic], factor, xrow + 32 * c_idx);
+        const int r = (split_lane >= 16 || hl < split_lane) ? r_lo : (r_lo + 1);
+        if (r == 0) a0 += d;
+        else if (r == 1) a1 += d;
+        else if (r == 2) a2 += d;
+        else a3 += d;
+    };
 
+    if constexpr (Pipe) {
+        uint4 ring[k_batch];
 #pragma unroll
-    for (int base = 0; base < 9; base += k_batch) {
-        uint4 qv[k_batch];
-#pragma unroll
-        for (int b = 0; b < k_batch; ++b) {
-            qv[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (base + b) + hl), wpol);
+        for (int s = 0; s < k_batch; ++s) {
+            ring[s] = l2::ld_stream_256b<E>(wbase + 16 * (16 * s + hl), wpol);
         }
-        if (base == 0) pdl_wait();
+        __syncwarp();
+        pdl_wait();
 #pragma unroll
-        for (int b = 0; b < k_batch; ++b) {
-            const int s = base + b;
-            const int ic = 16 * s + hl;
-            const int r_lo = (16 * s) / k_chunks;
-            const int split_lane = (r_lo + 1) * k_chunks - 16 * s;
-            const int c_idx = (split_lane >= 16)
-                                  ? (ic - r_lo * k_chunks)
-                                  : (hl < split_lane ? (ic - r_lo * k_chunks) : (hl - split_lane));
-            const float d = dot_nvfp4_chunk_u4(qv[b], sc16[ic], factor, xrow + 32 * c_idx);
-            const int r = (split_lane >= 16 || hl < split_lane) ? r_lo : (r_lo + 1);
-            if (r == 0) a0 += d;
-            else if (r == 1) a1 += d;
-            else if (r == 2) a2 += d;
-            else a3 += d;
+        for (int s = 0; s < 9; ++s) {
+            const uint4 q = ring[s % k_batch];
+            if (s + k_batch < 9) {
+                ring[s % k_batch] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + k_batch) + hl), wpol);
+            }
+            accum_chunk(s, q);
+        }
+    } else {
+        __syncwarp();
+#pragma unroll
+        for (int base = 0; base < 9; base += k_batch) {
+            uint4 qv[k_batch];
+#pragma unroll
+            for (int b = 0; b < k_batch; ++b) {
+                qv[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (base + b) + hl), wpol);
+            }
+            if (base == 0) pdl_wait();
+#pragma unroll
+            for (int b = 0; b < k_batch; ++b) accum_chunk(base + b, qv[b]);
         }
     }
 
@@ -1510,19 +1547,7 @@ moe_down_m1_stream4_kernel(const uint16_t* __restrict__ act, const int32_t* __re
         ybuf[exp_slot][2] = round_bf16(a2);
         ybuf[exp_slot][3] = round_bf16(a3);
     }
-    __syncthreads();
-    pdl_trigger();
-
-    if (threadIdx.x < k_rows) {
-        const int r = threadIdx.x;
-        float s = 0.0f;
-#pragma unroll
-        for (int u = 0; u < k_topk; ++u) {
-            s = __fadd_rn(s, __fmul_rn(load_ro_f32(wts + u), ybuf[u][r]));
-        }
-        apply_down_epilogue_m1(tile * k_rows + r, round_bf16(s), conv_w, conv_state, out,
-                               conv_hist);
-    }
+    finish_down_m1_ybuf<k_rows>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
 
 template <int k_fmt, l2::Evict E>
@@ -1782,104 +1807,6 @@ __device__ __forceinline__ float dot_mxfp8_u4_bf16(uint4 q, uint8_t s8, const ui
 
 template <l2::Evict E>
 __global__ void __launch_bounds__(128, 8)
-moe_down_m1_stream4_pipe_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
-                                const float* __restrict__ wts, const uint8_t* __restrict__ w,
-                                const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
-                                const float* __restrict__ conv_w, float* __restrict__ conv_state,
-                                float* __restrict__ out, float* __restrict__ conv_hist) {
-    constexpr int k_k = k_i;
-    constexpr int k_r = k_h;
-    constexpr int k_cb = FastLayout<0>::code_bytes(k_k);
-    constexpr int k_sb = FastLayout<0>::scale_bytes(k_k);
-    constexpr int k_chunks = k_k / 32;
-    constexpr int k_rows = 4;
-    constexpr int k_sc_u4 = (k_rows * k_sb) / 16;
-
-    __shared__ uint4 sc_sh[k_topk][k_sc_u4];
-    __shared__ float ybuf[k_topk][k_rows];
-
-    const int exp_slot = threadIdx.x >> 4;
-    const int hl = threadIdx.x & 15;
-    const int tile = blockIdx.x;
-    const uint64_t wpol = l2::policy<E>();
-
-    const int e = load_ro_i32(idx + exp_slot);
-    const float factor = load_ro_f32(wfactor + e);
-    const std::size_t row_base =
-        static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * k_rows;
-    const uint8_t* wbase = w + row_base * k_cb;
-    const uint8_t* sbase = ws + row_base * k_sb;
-    const uint16_t* xrow = act + static_cast<std::size_t>(exp_slot) * k_k;
-
-    sc_sh[exp_slot][hl] = l2::ld_stream_256b<E>(sbase + 16 * hl, wpol);
-    if (hl < k_sc_u4 - 16) {
-        sc_sh[exp_slot][16 + hl] = l2::ld_stream_256b<E>(sbase + 16 * (16 + hl), wpol);
-    }
-
-    uint4 ring[3];
-#pragma unroll
-    for (int s = 0; s < 3; ++s) {
-        ring[s] = l2::ld_stream_256b<E>(wbase + 16 * (16 * s + hl), wpol);
-    }
-    __syncwarp();
-    pdl_wait();
-    const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[exp_slot]);
-
-    float a0 = 0.0f;
-    float a1 = 0.0f;
-    float a2 = 0.0f;
-    float a3 = 0.0f;
-
-#pragma unroll
-    for (int s = 0; s < 9; ++s) {
-        const uint4 q = ring[s % 3];
-        if (s + 3 < 9) {
-            ring[s % 3] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + 3) + hl), wpol);
-        }
-        const int ic = 16 * s + hl;
-        const int r_lo = (16 * s) / k_chunks;
-        const int split_lane = (r_lo + 1) * k_chunks - 16 * s;
-        const int c_idx = (split_lane >= 16)
-                              ? (ic - r_lo * k_chunks)
-                              : (hl < split_lane ? (ic - r_lo * k_chunks) : (hl - split_lane));
-        const float d = dot_nvfp4_chunk_u4(q, sc16[ic], factor, xrow + 32 * c_idx);
-        const int r = (split_lane >= 16 || hl < split_lane) ? r_lo : (r_lo + 1);
-        if (r == 0) a0 += d;
-        else if (r == 1) a1 += d;
-        else if (r == 2) a2 += d;
-        else a3 += d;
-    }
-
-#pragma unroll
-    for (int off = 8; off > 0; off >>= 1) {
-        a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, off);
-        a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, off);
-        a2 += __shfl_xor_sync(0xFFFFFFFFu, a2, off);
-        a3 += __shfl_xor_sync(0xFFFFFFFFu, a3, off);
-    }
-    if (hl == 0) {
-        ybuf[exp_slot][0] = round_bf16(a0);
-        ybuf[exp_slot][1] = round_bf16(a1);
-        ybuf[exp_slot][2] = round_bf16(a2);
-        ybuf[exp_slot][3] = round_bf16(a3);
-    }
-    __syncthreads();
-    pdl_trigger();
-
-    if (threadIdx.x < k_rows) {
-        const int r = threadIdx.x;
-        float s = 0.0f;
-#pragma unroll
-        for (int u = 0; u < k_topk; ++u) {
-            s = __fadd_rn(s, __fmul_rn(load_ro_f32(wts + u), ybuf[u][r]));
-        }
-        apply_down_epilogue_m1(tile * k_rows + r, round_bf16(s), conv_w, conv_state, out,
-                               conv_hist);
-    }
-}
-
-template <l2::Evict E>
-__global__ void __launch_bounds__(128, 8)
 moe_down_m1_stream2_mxfp8_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                                  const float* __restrict__ wts, const uint8_t* __restrict__ w,
                                  const uint8_t* __restrict__ ws, const float* __restrict__ conv_w,
@@ -1946,19 +1873,7 @@ moe_down_m1_stream2_mxfp8_kernel(const uint16_t* __restrict__ act, const int32_t
         ybuf[exp_slot][0] = round_bf16(a0);
         ybuf[exp_slot][1] = round_bf16(a1);
     }
-    __syncthreads();
-    pdl_trigger();
-
-    if (threadIdx.x < k_rows) {
-        const int r = threadIdx.x;
-        float s = 0.0f;
-#pragma unroll
-        for (int u = 0; u < k_topk; ++u) {
-            s = __fadd_rn(s, __fmul_rn(load_ro_f32(wts + u), ybuf[u][r]));
-        }
-        apply_down_epilogue_m1(tile * k_rows + r, round_bf16(s), conv_w, conv_state, out,
-                               conv_hist);
-    }
+    finish_down_m1_ybuf<k_rows>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
 
 template <int k_fmt, l2::Evict E>
