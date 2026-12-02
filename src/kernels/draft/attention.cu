@@ -46,17 +46,26 @@ __global__ void __launch_bounds__(k_attn_threads)
     const int chunk = blockIdx.x;
     const int g = blockIdx.y;
     const int tid = threadIdx.x;
+    const int k0 = chunk * chunk_keys;
+    const int k1 = min(k0 + chunk_keys, num_keys);
+    const int pos = p->pos;
+    const int kend = k_local ? k1 : min(k1, pos + k_block_tokens);
+
+    if (k0 >= kend) {
+        if (tid < k_queries_per_kv) {
+            const std::size_t base = std::size_t(chunk) * k_kv_heads + g;
+            *reinterpret_cast<float2*>(ws_ml + (base * k_queries_per_kv + tid) * 2) =
+                make_float2(-INFINITY, 0.0f);
+        }
+        return;
+    }
+
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int gl = lane >> 2;
     const int t = lane & 3;
     const int lm = lane >> 3;
     const int lr = lane & 7;
-
-    const int k0 = chunk * chunk_keys;
-    const int k1 = min(k0 + chunk_keys, num_keys);
-    const int pos = p->pos;
-    const int kend = k_local ? k1 : min(k1, pos + k_block_tokens);
 
     auto load_tile = [&](TileRegs<k_fp8>& dst, int t0) {
 #pragma unroll
@@ -77,7 +86,7 @@ __global__ void __launch_bounds__(k_attn_threads)
 
     TileRegs<k_fp8> ra;
     TileRegs<k_fp8> rb;
-    if (k0 < kend) load_tile(ra, k0);
+    load_tile(ra, k0);
     if (k0 + k_attn_tile < kend) load_tile(rb, k0 + k_attn_tile);
 
     {
@@ -112,11 +121,32 @@ __global__ void __launch_bounds__(k_attn_threads)
     float oacc[k_head_dim / 16][4];
 #pragma unroll
     for (int d = 0; d < k_head_dim / 16; ++d) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) oacc[d][i] = 0.0f;
+        oacc[d][0] = 0.0f;
+        oacc[d][1] = 0.0f;
+        oacc[d][2] = 0.0f;
+        oacc[d][3] = 0.0f;
     }
 
     auto process_tile = [&](TileRegs<k_fp8>& src, int t0, int buf) {
+        if (warp == 0) {
+            const int j = t0 + lane;
+            bool valid_key = lane < k_attn_tile && j < kend;
+            if constexpr (k_local) {
+                if (j < k_window) {
+                    valid_key = valid_key && src.ctx_pos_val >= 0 && src.ctx_pos_val < pos &&
+                                src.ctx_pos_val >= pos - k_window;
+                }
+            }
+            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, valid_key);
+            if (lane == 0) vmask[buf] = mask;
+        }
+        __syncthreads();
+        const uint32_t mask = vmask[buf];
+        if (mask == 0u) {
+            if (t0 + 2 * k_attn_tile < kend) load_tile(src, t0 + 2 * k_attn_tile);
+            return;
+        }
+
 #pragma unroll
         for (int j = 0; j < k_loads; ++j) {
             const int idx = tid + k_attn_threads * j;
@@ -145,18 +175,6 @@ __global__ void __launch_bounds__(k_attn_threads)
                 *reinterpret_cast<uint4*>(&vt[buf][key][8 * piece]) = src.v[j];
             }
         }
-        if (warp == 0) {
-            const int j = t0 + lane;
-            bool valid_key = lane < k_attn_tile && j < kend;
-            if constexpr (k_local) {
-                if (j < k_window) {
-                    valid_key = valid_key && src.ctx_pos_val >= 0 && src.ctx_pos_val < pos &&
-                                src.ctx_pos_val >= pos - k_window;
-                }
-            }
-            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, valid_key);
-            if (lane == 0) vmask[buf] = mask;
-        }
         __syncthreads();
 
         if (t0 + 2 * k_attn_tile < kend) load_tile(src, t0 + 2 * k_attn_tile);
@@ -170,7 +188,6 @@ __global__ void __launch_bounds__(k_attn_threads)
             mma_m16n8k16_bf16(sc, a, qb[s]);
         }
 
-        const uint32_t mask = vmask[buf];
         const bool valid[2] = {((mask >> gl) & 1u) != 0, ((mask >> (gl + 8)) & 1u) != 0};
         float alpha[2];
         uint16_t pb16[2][2];
@@ -234,13 +251,15 @@ __global__ void __launch_bounds__(k_attn_threads)
 
     const std::size_t base = std::size_t(chunk) * k_kv_heads + g;
     const int qi = k_block_tokens * warp + 2 * t;
+    if (m_run[0] != -INFINITY || m_run[1] != -INFINITY) {
 #pragma unroll
-    for (int d = 0; d < k_head_dim / 16; ++d) {
-        float* at = ws_o + (base * k_queries_per_kv + qi) * k_head_dim + 16 * d + gl;
-        at[0] = oacc[d][0];
-        at[k_head_dim] = oacc[d][1];
-        at[8] = oacc[d][2];
-        at[k_head_dim + 8] = oacc[d][3];
+        for (int d = 0; d < k_head_dim / 16; ++d) {
+            float* at = ws_o + (base * k_queries_per_kv + qi) * k_head_dim + 16 * d + gl;
+            at[0] = oacc[d][0];
+            at[k_head_dim] = oacc[d][1];
+            at[8] = oacc[d][2];
+            at[k_head_dim + 8] = oacc[d][3];
+        }
     }
     if (gl == 0) {
         float* at = ws_ml + (base * k_queries_per_kv + qi) * 2;
@@ -267,14 +286,16 @@ __global__ void __launch_bounds__(k_head_dim)
         lc = ml.y;
     }
     const float m = block_reduce_max(mc, scratch);
-    const float fc = mc == -INFINITY ? 0.0f : __expf(mc - m);
+    const float fc = (mc == -INFINITY || lc == 0.0f) ? 0.0f : __expf(mc - m);
     f[d] = fc;
     const float l = block_reduce_sum(lc * fc, scratch);
     float o = 0.0f;
-#pragma unroll 8
     for (int c = 0; c < chunks; ++c) {
-        o += ws_o[((std::size_t(c) * k_kv_heads + g) * k_queries_per_kv + qi) * k_head_dim + d] *
-             f[c];
+        const float w = f[c];
+        if (w != 0.0f) {
+            o = fmaf(ws_o[((std::size_t(c) * k_kv_heads + g) * k_queries_per_kv + qi) * k_head_dim + d],
+                     w, o);
+        }
     }
     const int hh = qi / k_block_tokens;
     const int r = qi % k_block_tokens;

@@ -76,6 +76,10 @@ class Dspark final : public Drafter {
         weights::Dense gate_up{};
         weights::Dense wo{};
         weights::Dense w_down{};
+        kernels::draft::Int4Matrix qkv_i4{};
+        kernels::draft::Int4Matrix gate_up_i4{};
+        kernels::draft::Int4Matrix wo_i4{};
+        kernels::draft::Int4Matrix w_down_i4{};
         const uint16_t* wkv_ctx = nullptr;
         void* k_ctx = nullptr;
         void* v_ctx = nullptr;
@@ -94,6 +98,7 @@ class Dspark final : public Drafter {
     void run_layers(int bucket, Stream stream);
     void note_tokens(std::span<const int32_t> tokens, Stream stream);
     void upload_w1_and_map(std::span<const int32_t> ids, int row, int new_total_rows, Stream stream);
+    void fold_shortlist_rows(int dst_row, int count, Stream stream);
     void set_context_rows(int rows, Stream stream);
     void mark_global_written(int begin_pos, int end_pos) noexcept;
     int bucket_for(int pos) const noexcept;
@@ -106,6 +111,8 @@ class Dspark final : public Drafter {
     bool enable_pdl_ = false;
     bool use_cuda_graphs_ = true;
     bool compact_vram_ = false;
+    bool use_int4_ = false;
+    int markov_grid_ctas_ = 0;
     int ctx_ = 0;
     int vocab_ = 0;
     int inter_ = 0;
@@ -118,6 +125,7 @@ class Dspark final : public Drafter {
     SharedWeights shared_{};
     cuda::Heap heap_;
     cuda::MappedHost w1_host_;
+    std::optional<cuda::MappedHost> checkpoint_host_;
 
     std::array<Layer, kernels::draft::k_layers> layers_{};
     const uint16_t* alpha_ = nullptr;
@@ -126,15 +134,19 @@ class Dspark final : public Drafter {
     const uint16_t* f_norm_ = nullptr;
     const uint16_t* rnn_w_ = nullptr;
     const uint16_t* rnn_b_ = nullptr;
+    const uint16_t* hw_ = nullptr;
+    const uint16_t* hb_ = nullptr;
     uint16_t* w1_rows_ = nullptr;
     void* fold_w_ = nullptr;
     float* fold_s_ = nullptr;
     uint16_t* fold_b_ = nullptr;
     weights::Dense short_head_{};
     weights::Dense wkv_all_{};
+    kernels::draft::Int4Matrix wkv_all_i4_{};
     kernels::draft::CtxLayers ctx_layers_{};
 
     int32_t* short_map_ = nullptr;
+    int32_t* tok_to_row_ = nullptr;
     int short_k_ = 0;
     int short_extra_count_ = 0;
     std::vector<uint8_t> short_in_;
@@ -166,6 +178,7 @@ class Dspark final : public Drafter {
     float* cand_logits_ = nullptr;
     float* part_ = nullptr;
     void* topk_ws_ = nullptr;
+    uint32_t* markov_bar_ = nullptr;
     int32_t* cand_idx_ = nullptr;
     int32_t* cand_row_ = nullptr;
     int32_t* prev_cand_ = nullptr;
