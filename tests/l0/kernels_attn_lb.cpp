@@ -83,7 +83,7 @@ std::vector<double> rot_f64(const double* x) {
     return y;
 }
 
-enum class Code { i4, i8, f4 };
+enum class Code { i4, i8, f4, tq4, tq3 };
 
 struct LbFmt {
     kv::Format kv;
@@ -97,9 +97,49 @@ constexpr LbFmt k_formats[] = {
     {kv::Format::k8v4, "k8v4", Code::i8, Code::i4},
     {kv::Format::int4, "int4", Code::i4, Code::i4},
     {kv::Format::fp4, "fp4", Code::f4, Code::f4},
+    {kv::Format::tq4, "tq4", Code::tq4, Code::tq4},
+    {kv::Format::tq3, "tq3", Code::tq3, Code::tq3},
 };
 
-double bound_of(Code c) noexcept { return c == Code::i8 ? 0.015 : 0.15; }
+constexpr uint16_t k_tq4_fp16[8] = {
+    0x301Cu, 0x3636u, 0x3941u, 0x3B8Au, 0x3D06u, 0x3E79u, 0x4023u, 0x4177u};
+constexpr uint16_t k_tq3_fp16[4] = {0x33D8u, 0x3A0Cu, 0x3D60u, 0x404Eu};
+
+double bound_of(Code c) noexcept {
+    if (c == Code::i8) return 0.015;
+    if (c == Code::tq3) return 0.22;
+    return 0.15;
+}
+
+int tq4_code_of(float x) noexcept {
+    const float ax = std::fabs(x);
+    const int mag = static_cast<int>(ax > 0.2582f) + static_cast<int>(ax > 0.5224f) +
+                    static_cast<int>(ax > 0.7996f) + static_cast<int>(ax > 1.0993f) +
+                    static_cast<int>(ax > 1.4371f) + static_cast<int>(ax > 1.8435f) +
+                    static_cast<int>(ax > 2.4008f);
+    return (std::signbit(x) ? 8 : 0) | mag;
+}
+
+int tq3_code_of(float x) noexcept {
+    const float ax = std::fabs(x);
+    const int mag = static_cast<int>(ax > 0.5006f) + static_cast<int>(ax > 1.0500f) +
+                    static_cast<int>(ax > 1.7480f);
+    return (std::signbit(x) ? 4 : 0) | mag;
+}
+
+double tq4_val(int code) noexcept {
+    return ((code & 8) ? -1.0 : 1.0) * f16_to_f32(k_tq4_fp16[code & 7]);
+}
+
+double tq3_val(int code) noexcept {
+    return ((code & 4) ? -1.0 : 1.0) * f16_to_f32(k_tq3_fp16[code & 3]);
+}
+
+int ordered_level(Code c, int code) noexcept {
+    if (c == Code::tq4) return (code & 8) ? (7 - (code & 7)) : (8 + (code & 7));
+    if (c == Code::tq3) return (code & 4) ? (3 - (code & 3)) : (4 + (code & 3));
+    return code;
+}
 
 int block_bytes_of(kv::Format fmt, bool is_key) noexcept {
     const kv::Spec s = kv::spec(fmt);
@@ -136,6 +176,83 @@ std::pair<int, uint8_t> code_at(Code c, bool is_key, int j, int d) noexcept {
 
 int code_of_byte(uint8_t b, uint8_t mask) noexcept {
     return mask == 0xF0u ? (b >> 4) : (mask == 0x0Fu ? (b & 0x0Fu) : b);
+}
+
+int tq3_k_scale_off(int j) noexcept { return 768 + 2 * ((j & 7) * 2 + (j >> 3)); }
+
+int read_code(Code c, bool is_key, const uint8_t* blk, int j, int d) noexcept {
+    if (c == Code::tq3) {
+        if (is_key) {
+            const int kk = d >> 5;
+            const int t4 = (d & 7) >> 1;
+            const int q_idx = (d >> 3) & 3;
+            const int is_hi = d & 1;
+            const int lo_off = 16 * ((j & 7) * 4 + t4) + 8 * (j >> 3) + 2 * kk;
+            const int hi_off = 512 + 8 * ((j & 7) * 4 + t4) + 4 * (j >> 3);
+            uint16_t lo16 = 0;
+            uint32_t hi32 = 0;
+            std::memcpy(&lo16, blk + lo_off, 2);
+            std::memcpy(&hi32, blk + hi_off, 4);
+            const int lo_shift = 8 * (q_idx & 1) + 4 * is_hi + 2 * (q_idx >> 1);
+            const int hi_bit = 16 * is_hi + 4 * kk + q_idx;
+            return static_cast<int>(((lo16 >> lo_shift) & 3u) | (((hi32 >> hi_bit) & 1u) << 2));
+        }
+        const int dt = d >> 4;
+        const int gid = d & 7;
+        const int r = (d >> 3) & 1;
+        const int lane = gid * 4 + ((j & 7) >> 1);
+        const int tok = (j & 1) + 2 * (j >> 3);
+        uint32_t lo32 = 0;
+        uint16_t hi16 = 0;
+        std::memcpy(&lo32, blk + 16 * lane + 4 * tok, 4);
+        std::memcpy(&hi16, blk + 512 + 8 * lane + 2 * tok, 2);
+        return static_cast<int>(((lo32 >> (4 * dt + 2 * r)) & 3u) | (((hi16 >> (2 * dt + r)) & 1u) << 2));
+    }
+    const auto [byte, mask] = code_at(c, is_key, j, d);
+    return code_of_byte(blk[byte], mask);
+}
+
+void write_code(Code c, bool is_key, uint8_t* blk, int j, int d, int code) noexcept {
+    if (c == Code::tq3) {
+        if (is_key) {
+            const int kk = d >> 5;
+            const int t4 = (d & 7) >> 1;
+            const int q_idx = (d >> 3) & 3;
+            const int is_hi = d & 1;
+            const int lo_off = 16 * ((j & 7) * 4 + t4) + 8 * (j >> 3) + 2 * kk;
+            const int hi_off = 512 + 8 * ((j & 7) * 4 + t4) + 4 * (j >> 3);
+            uint16_t lo16 = 0;
+            uint32_t hi32 = 0;
+            std::memcpy(&lo16, blk + lo_off, 2);
+            std::memcpy(&hi32, blk + hi_off, 4);
+            const int lo_shift = 8 * (q_idx & 1) + 4 * is_hi + 2 * (q_idx >> 1);
+            const int hi_bit = 16 * is_hi + 4 * kk + q_idx;
+            lo16 = static_cast<uint16_t>((lo16 & ~(3u << lo_shift)) | ((code & 3u) << lo_shift));
+            hi32 = (hi32 & ~(1u << hi_bit)) | (static_cast<uint32_t>((code >> 2) & 1) << hi_bit);
+            std::memcpy(blk + lo_off, &lo16, 2);
+            std::memcpy(blk + hi_off, &hi32, 4);
+            return;
+        }
+        const int dt = d >> 4;
+        const int gid = d & 7;
+        const int r = (d >> 3) & 1;
+        const int lane = gid * 4 + ((j & 7) >> 1);
+        const int tok = (j & 1) + 2 * (j >> 3);
+        uint32_t lo32 = 0;
+        uint16_t hi16 = 0;
+        std::memcpy(&lo32, blk + 16 * lane + 4 * tok, 4);
+        std::memcpy(&hi16, blk + 512 + 8 * lane + 2 * tok, 2);
+        const int lo_shift = 4 * dt + 2 * r;
+        const int hi_bit = 2 * dt + r;
+        lo32 = (lo32 & ~(3u << lo_shift)) | (static_cast<uint32_t>(code & 3) << lo_shift);
+        hi16 = static_cast<uint16_t>((hi16 & ~(1u << hi_bit)) | (((code >> 2) & 1u) << hi_bit));
+        std::memcpy(blk + 16 * lane + 4 * tok, &lo32, 4);
+        std::memcpy(blk + 512 + 8 * lane + 2 * tok, &hi16, 2);
+        return;
+    }
+    const auto [byte, mask] = code_at(c, is_key, j, d);
+    const int shift = (mask == 0xF0u) ? 4 : 0;
+    blk[byte] = static_cast<uint8_t>((blk[byte] & ~mask) | ((code << shift) & mask));
 }
 
 int i4_k_scale_off(int j) noexcept { return k_blk * k_d / 2 + 2 * ((j & 7) * 2 + (j >> 3)); }
@@ -190,20 +307,22 @@ double half_at(const uint8_t* blk, int off) noexcept {
 }
 
 double key_at(const LbFmt& f, const uint8_t* blk, int j, int d) noexcept {
-    const auto [byte, mask] = code_at(f.k, true, j, d);
-    const int n = code_of_byte(blk[byte], mask);
+    const int n = read_code(f.k, true, blk, j, d);
     switch (f.k) {
         case Code::i4: return half_at(blk, i4_k_scale_off(j)) * (n - 7.5);
         case Code::i8: return half_at(blk, i8_k_scale_off(j)) * (n - 128);
+        case Code::tq4: return half_at(blk, i4_k_scale_off(j)) * tq4_val(n);
+        case Code::tq3: return half_at(blk, tq3_k_scale_off(j)) * tq3_val(n);
         default: return static_cast<double>(k_e2m1[n]) * f4_scale_val(blk[f4_k_scale_off(j, d >> 4)]);
     }
 }
 
 double value_at(const LbFmt& f, const uint8_t* blk, int j, int d) noexcept {
-    const auto [byte, mask] = code_at(f.v, false, j, d);
-    const int n = code_of_byte(blk[byte], mask);
+    const int n = read_code(f.v, false, blk, j, d);
     switch (f.v) {
         case Code::i4: return (n - 7.5) * k_i4_step * std::sqrt(128.0);
+        case Code::tq4: return tq4_val(n) * std::sqrt(128.0);
+        case Code::tq3: return tq3_val(n) * std::sqrt(128.0);
         case Code::i8: {
             const float raw_sc = static_cast<float>(half_at(blk, i8_v_scale_off(j)));
             const float sc = std::min(std::fabs(raw_sc), 2.0f);
@@ -214,9 +333,14 @@ double value_at(const LbFmt& f, const uint8_t* blk, int j, int d) noexcept {
 }
 
 std::vector<int> scale_bytes(Code c, bool is_key, int j) {
-    if (c == Code::i4) {
+    if (c == Code::i4 || c == Code::tq4) {
         if (!is_key) return {};
         const int o = i4_k_scale_off(j);
+        return {o, o + 1};
+    }
+    if (c == Code::tq3) {
+        if (!is_key) return {};
+        const int o = tq3_k_scale_off(j);
         return {o, o + 1};
     }
     if (c == Code::i8) {
@@ -234,11 +358,7 @@ void encode_slot(Code c, bool is_key, const float* row, uint8_t* blk, int j) {
     float n2 = 0.0f;
     for (int d = 0; d < k_d; ++d) n2 += x[d] * x[d];
     rot_f32(x);
-    auto put = [&](int d, int code) {
-        const auto [byte, mask] = code_at(c, is_key, j, d);
-        const int shift = (mask == 0xF0u) ? 4 : 0;
-        blk[byte] = static_cast<uint8_t>((blk[byte] & ~mask) | ((code << shift) & mask));
-    };
+    auto put = [&](int d, int code) { write_code(c, is_key, blk, j, d, code); };
     if (c == Code::i8) {
         float a = 0.0f;
         for (int d = 0; d < k_d; ++d) a = std::max(a, std::fabs(x[d]));
@@ -259,18 +379,23 @@ void encode_slot(Code c, bool is_key, const float* row, uint8_t* blk, int j) {
             blk[is_key ? f4_k_scale_off(j, g) : f4_v_scale_off(j, g)] = b;
         }
     } else if (!is_key) {
-        for (int d = 0; d < k_d; ++d) put(d, i4_code_of(x[d] * k_rsqrt_d));
+        for (int d = 0; d < k_d; ++d) {
+            const float z = x[d] * k_rsqrt_d;
+            put(d, c == Code::tq4 ? tq4_code_of(z) : (c == Code::tq3 ? tq3_code_of(z) : i4_code_of(z)));
+        }
     } else {
         const float inv = n2 > 0.0f ? 1.0f / std::sqrt(n2) : 0.0f;
         double num = 0.0, den = 0.0;
         for (int d = 0; d < k_d; ++d) {
-            const int n = i4_code_of(x[d] * inv);
+            const float z = x[d] * inv;
+            const int n = c == Code::tq4 ? tq4_code_of(z) : (c == Code::tq3 ? tq3_code_of(z) : i4_code_of(z));
             put(d, n);
-            num += x[d] * (n - 7.5);
-            den += (n - 7.5) * (n - 7.5);
+            const double val = c == Code::tq4 ? tq4_val(n) : (c == Code::tq3 ? tq3_val(n) : (n - 7.5));
+            num += x[d] * val;
+            den += val * val;
         }
         const uint16_t s = f32_to_f16(static_cast<float>(num / den));
-        std::memcpy(blk + i4_k_scale_off(j), &s, 2);
+        std::memcpy(blk + (c == Code::tq3 ? tq3_k_scale_off(j) : i4_k_scale_off(j)), &s, 2);
     }
 }
 
@@ -361,14 +486,13 @@ bool check_pack(const LbFmt& f, const std::vector<float>& rk, const std::vector<
                 const float* row = &(kv ? rv : rk)[(static_cast<std::size_t>(r) * k_hkv + g) * k_d];
                 std::fill(blk.begin(), blk.end(), uint8_t{0});
                 encode_slot(c, kv == 0, row, blk.data(), j);
-                const bool loose = (c == Code::i4 && kv == 0);
+                const bool loose = ((c == Code::i4 || c == Code::tq4 || c == Code::tq3) && kv == 0);
                 std::size_t flips = 0;
                 for (int d = 0; d < k_d; ++d) {
-                    const auto [byte, mask] = code_at(c, kv == 0, j, d);
-                    const int a = code_of_byte(got[byte] & mask, mask);
-                    const int b = code_of_byte(blk[byte] & mask, mask);
+                    const int a = read_code(c, kv == 0, got, j, d);
+                    const int b = read_code(c, kv == 0, blk.data(), j, d);
                     if (a != b) ++(loose ? flips : exact_off);
-                    if (loose && std::abs(a - b) > 1) ++loose_big;
+                    if (loose && std::abs(ordered_level(c, a) - ordered_level(c, b)) > 1) ++loose_big;
                 }
                 loose_off += flips;
                 if (!loose) {
@@ -376,8 +500,9 @@ bool check_pack(const LbFmt& f, const std::vector<float>& rk, const std::vector<
                         if (got[o] != blk[o]) ++exact_off;
                     }
                 } else if (flips == 0) {
-                    const double hs = half_at(got, i4_k_scale_off(j));
-                    const double ws = half_at(blk.data(), i4_k_scale_off(j));
+                    const int sc_off = (c == Code::tq3) ? tq3_k_scale_off(j) : i4_k_scale_off(j);
+                    const double hs = half_at(got, sc_off);
+                    const double ws = half_at(blk.data(), sc_off);
                     if (std::fabs(hs - ws) > 2e-3 * std::fabs(ws) + 1e-6) ++scales_bad;
                 }
                 const auto& deq = kv ? q.v : q.k;
@@ -618,6 +743,51 @@ int main() {
             ok &= run_decode_lb(ctx, rng, f, 3, 4637);
             ok &= run_prefill_lb(ctx, rng, f, 0, 77);
             ok &= run_prefill_lb(ctx, rng, f, 1500, 256);
+        }
+
+        {
+            constexpr int k_mse_rows = 256;
+            std::vector<float> rk, rv;
+            make_cache_rows(rng, k_mse_rows, rk, rv);
+            DeviceArray<uint16_t> drk(to_bf16(rk)), drv(to_bf16(rv));
+            auto measure_mse = [&](const LbFmt& fmt) {
+                DeviceArray<uint8_t> dk(kv::k_bytes(fmt.kv, k_mse_rows)),
+                    dv(kv::v_bytes(fmt.kv, k_mse_rows));
+                kv::CacheView view{};
+                view.k[0] = dk.get();
+                view.v[0] = dv.get();
+                view.capacity_tokens = k_mse_rows;
+                view.format = fmt.kv;
+                attn::pack_kv(view, 0, drk.get(), drv.get(), k_mse_rows, 0, ctx.stream.get());
+                ctx.sync();
+                const Deq q = dequant_cache(fmt, dk.download(), dv.download(), k_mse_rows);
+                double sek = 0.0, sev = 0.0, srk = 0.0, srv = 0.0;
+                for (int r = 0; r < k_mse_rows; ++r) {
+                    for (int g = 0; g < k_hkv; ++g) {
+                        const std::size_t base = (static_cast<std::size_t>(r) * k_hkv + g) * k_d;
+                        std::vector<double> xk(&rk[base], &rk[base] + k_d);
+                        std::vector<double> xv(&rv[base], &rv[base] + k_d);
+                        const auto yk = rot_f64(xk.data());
+                        const auto yv = rot_f64(xv.data());
+                        for (int d = 0; d < k_d; ++d) {
+                            const double ek = q.k[base + d] - yk[d];
+                            const double ev = q.v[base + d] - yv[d];
+                            sek += ek * ek;
+                            srk += yk[d] * yk[d];
+                            sev += ev * ev;
+                            srv += yv[d] * yv[d];
+                        }
+                    }
+                }
+                return std::pair<double, double>{sek / srk, sev / srv};
+            };
+            const auto [i4_k, i4_v] = measure_mse({kv::Format::int4, "int4", Code::i4, Code::i4});
+            const auto [tq4_k, tq4_v] = measure_mse({kv::Format::tq4, "tq4", Code::tq4, Code::tq4});
+            const bool mse_ok = (tq4_k < i4_k * 0.90) && (tq4_v < i4_v * 0.90);
+            std::printf("%s tq4 vs int4 MSE: K %.6f vs %.6f (%+.1f%%), V %.6f vs %.6f (%+.1f%%)\n",
+                        mse_ok ? "PASS" : "FAIL", tq4_k, i4_k, (tq4_k / i4_k - 1.0) * 100.0,
+                        tq4_v, i4_v, (tq4_v / i4_v - 1.0) * 100.0);
+            ok &= mse_ok;
         }
 
         SEPPIA_TEST_CHECK(ok);

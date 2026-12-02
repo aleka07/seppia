@@ -136,6 +136,82 @@ __device__ __forceinline__ constexpr int v_scale_off(int j, int g) {
 }
 }  // namespace f4
 
+namespace tq4 {
+inline constexpr int k_k_bytes = k_lb_blk * k_d / 2 + k_lb_blk * 2;
+inline constexpr int k_v_bytes = k_lb_blk * k_d / 2;
+inline constexpr uint32_t k_lo0 = 0x8A41361Cu;
+inline constexpr uint32_t k_lo1 = 0x77237906u;
+inline constexpr uint32_t k_hi0 = 0x3B393630u;
+inline constexpr uint32_t k_hi1 = 0x41403E3Du;
+
+__device__ __forceinline__ int mag_of(float ax) {
+    return static_cast<int>(ax > 0.2582f) + static_cast<int>(ax > 0.5224f) +
+           static_cast<int>(ax > 0.7996f) + static_cast<int>(ax > 1.0993f) +
+           static_cast<int>(ax > 1.4371f) + static_cast<int>(ax > 1.8435f) +
+           static_cast<int>(ax > 2.4008f);
+}
+
+__device__ __forceinline__ int code_of(float x) {
+    const uint32_t u = __float_as_uint(x);
+    const float ax = __uint_as_float(u & 0x7FFFFFFFu);
+    return static_cast<int>((u >> 28) & 8u) | mag_of(ax);
+}
+
+__device__ __forceinline__ float val_of(int code) {
+    const uint32_t m = static_cast<uint32_t>(code & 7);
+    const uint32_t lo = __byte_perm(k_lo0, k_lo1, m) & 0xFFu;
+    const uint32_t hi = __byte_perm(k_hi0, k_hi1, m) & 0xFFu;
+    return h2f(static_cast<uint16_t>(lo | (hi << 8) | (static_cast<uint32_t>(code & 8) << 12)));
+}
+}  // namespace tq4
+
+namespace tq3 {
+inline constexpr int k_lo_bytes = 32 * 16;
+inline constexpr int k_hi_bytes = 32 * 8;
+inline constexpr int k_k_bytes = k_lo_bytes + k_hi_bytes + k_lb_blk * 2;
+inline constexpr int k_v_bytes = k_lo_bytes + k_hi_bytes;
+inline constexpr uint32_t k_lo = 0x4E600CD8u;
+inline constexpr uint32_t k_hi = 0x403D3A33u;
+
+__device__ __forceinline__ int mag_of(float ax) {
+    return static_cast<int>(ax > 0.5006f) + static_cast<int>(ax > 1.0500f) +
+           static_cast<int>(ax > 1.7480f);
+}
+
+__device__ __forceinline__ int code_of(float x) {
+    const uint32_t u = __float_as_uint(x);
+    const float ax = __uint_as_float(u & 0x7FFFFFFFu);
+    return static_cast<int>((u >> 29) & 4u) | mag_of(ax);
+}
+
+__device__ __forceinline__ float val_of(int code) {
+    const uint32_t m = static_cast<uint32_t>(code & 3);
+    const uint32_t lo = __byte_perm(k_lo, 0u, m) & 0xFFu;
+    const uint32_t hi = __byte_perm(k_hi, 0u, m) & 0xFFu;
+    return h2f(static_cast<uint16_t>(lo | (hi << 8) | (static_cast<uint32_t>(code & 4) << 13)));
+}
+
+__device__ __forceinline__ constexpr int k_lo_off(int j, int t4) {
+    return 16 * ((j & 7) * 4 + t4) + 8 * (j >> 3);
+}
+
+__device__ __forceinline__ constexpr int k_hi_off(int j, int t4) {
+    return k_lo_bytes + 8 * ((j & 7) * 4 + t4) + 4 * (j >> 3);
+}
+
+__device__ __forceinline__ constexpr int k_scale_off(int j) {
+    return k_lo_bytes + k_hi_bytes + 2 * ((j & 7) * 2 + (j >> 3));
+}
+
+__device__ __forceinline__ constexpr int v_lo_off(int j, int gid) {
+    return 16 * (gid * 4 + ((j & 7) >> 1)) + 4 * ((j & 1) + 2 * (j >> 3));
+}
+
+__device__ __forceinline__ constexpr int v_hi_off(int j, int gid) {
+    return k_lo_bytes + 8 * (gid * 4 + ((j & 7) >> 1)) + 2 * ((j & 1) + 2 * (j >> 3));
+}
+}  // namespace tq3
+
 }  // namespace kvf
 
 __device__ __forceinline__ __half2 h2_of(uint32_t u) {
@@ -160,6 +236,33 @@ __device__ __forceinline__ uint4 ld_blk16(const char* p, uint64_t pol) {
         return l2::ld_kv<E>(p, pol);
     } else {
         return *reinterpret_cast<const uint4*>(p);
+    }
+}
+
+template <bool Global, l2::Evict E = l2::Evict::first>
+__device__ __forceinline__ uint2 ld_blk8(const char* p, uint64_t pol) {
+    if constexpr (Global) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint2 v;
+        if constexpr (l2::k_hinted<E>) {
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
+                         : "=r"(v.x), "=r"(v.y)
+                         : "l"(p), "l"(pol)
+                         : "memory");
+        } else {
+            asm volatile("ld.global.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+                         : "=r"(v.x), "=r"(v.y)
+                         : "l"(p)
+                         : "memory");
+        }
+        return v;
+#else
+        (void)pol;
+        return *reinterpret_cast<const uint2*>(p);
+#endif
+    } else {
+        (void)pol;
+        return *reinterpret_cast<const uint2*>(p);
     }
 }
 
@@ -223,6 +326,44 @@ __device__ __forceinline__ void dq4(uint32_t w, uint32_t (&h)[4]) {
     h[3] = u_of(__hfma2(h2_of(hi), mul, add));
 }
 
+__device__ __forceinline__ void dq_tq4(uint32_t w, uint32_t (&h)[4]) {
+    const uint32_t sa = __byte_perm(w, 0u, 0x0020u) & 0x7777u;
+    const uint32_t la = __byte_perm(kvf::tq4::k_lo0, kvf::tq4::k_lo1, sa);
+    const uint32_t ha = __byte_perm(kvf::tq4::k_hi0, kvf::tq4::k_hi1, sa);
+    h[0] = lop3_and_or(w << 12, 0x80008000u, __byte_perm(la, ha, 0x6240u));
+    h[1] = lop3_and_or(w << 8, 0x80008000u, __byte_perm(la, ha, 0x7351u));
+    const uint32_t sb = __byte_perm(w, 0u, 0x0031u) & 0x7777u;
+    const uint32_t lb = __byte_perm(kvf::tq4::k_lo0, kvf::tq4::k_lo1, sb);
+    const uint32_t hb = __byte_perm(kvf::tq4::k_hi0, kvf::tq4::k_hi1, sb);
+    h[2] = lop3_and_or(w << 4, 0x80008000u, __byte_perm(lb, hb, 0x6240u));
+    h[3] = lop3_and_or(w, 0x80008000u, __byte_perm(lb, hb, 0x7351u));
+}
+
+__device__ __forceinline__ void dq_tq3_8(uint32_t lo16, uint32_t s_word, int p_base,
+                                         uint32_t (&h)[4]) {
+    const uint32_t sa = lo16 & 0x3333u;
+    const uint32_t sb = (lo16 >> 2) & 0x3333u;
+    const uint32_t la = __byte_perm(kvf::tq3::k_lo, 0u, sa);
+    const uint32_t ha = __byte_perm(kvf::tq3::k_hi, 0u, sa);
+    const uint32_t lb = __byte_perm(kvf::tq3::k_lo, 0u, sb);
+    const uint32_t hb = __byte_perm(kvf::tq3::k_hi, 0u, sb);
+    h[0] = lop3_and_or(s_word << (15 - p_base), 0x80008000u, __byte_perm(la, ha, 0x5140u));
+    h[1] = lop3_and_or(s_word << (14 - p_base), 0x80008000u, __byte_perm(la, ha, 0x7362u));
+    h[2] = lop3_and_or(s_word << (13 - p_base), 0x80008000u, __byte_perm(lb, hb, 0x5140u));
+    h[3] = lop3_and_or(s_word << (12 - p_base), 0x80008000u, __byte_perm(lb, hb, 0x7362u));
+}
+
+__device__ __forceinline__ void dq_tq3_v2(uint32_t lo_a, uint32_t lo_b, uint32_t s_ab, int dt,
+                                          uint32_t& out0, uint32_t& out1) {
+    const uint32_t b = static_cast<uint32_t>(dt >> 1);
+    const uint32_t p = __byte_perm(lo_a, lo_b, 0x0040u + 0x0011u * b) >> (4 * (dt & 1));
+    const uint32_t sel = (p & 0x0303u) | ((p << 2) & 0x3030u);
+    const uint32_t lo = __byte_perm(kvf::tq3::k_lo, 0u, sel);
+    const uint32_t hi = __byte_perm(kvf::tq3::k_hi, 0u, sel);
+    out0 = lop3_and_or(s_ab << (15 - 2 * dt), 0x80008000u, __byte_perm(lo, hi, 0x6240u));
+    out1 = lop3_and_or(s_ab << (14 - 2 * dt), 0x80008000u, __byte_perm(lo, hi, 0x7351u));
+}
+
 // Places E2M1 sign/magnitude directly into FP16 bits [15, 11:9] (= exact value * 2^-14).
 __device__ __forceinline__ void e2m1x8(uint32_t w, uint32_t (&h)[4]) {
 #pragma unroll
@@ -272,6 +413,59 @@ __device__ __forceinline__ void pack_v4_shfl(uint32_t nibs4, int lane, int j, ch
             const uint8_t hi = static_cast<uint8_t>((hi_nibs >> (4 * e)) & 0xFu);
             v_blk[kvf::i4::v_byte(j, d0 + e)] = static_cast<char>(lo | (hi << 4));
         }
+    }
+}
+
+__device__ __forceinline__ void pack_ktq3_shfl(uint32_t c4, int lane, int j, char* k_blk) {
+    const int kk = (lane >> 2) & 3;
+    const int t4 = lane & 3;
+    const int base_lane = 8 * kk + (t4 >> 1);
+    const int sh_lo = (t4 & 1) * 8;
+    const uint32_t q0 = __shfl_sync(0xFFFFFFFFu, c4, base_lane + 0) >> sh_lo;
+    const uint32_t q1 = __shfl_sync(0xFFFFFFFFu, c4, base_lane + 2) >> sh_lo;
+    const uint32_t q2 = __shfl_sync(0xFFFFFFFFu, c4, base_lane + 4) >> sh_lo;
+    const uint32_t q3 = __shfl_sync(0xFFFFFFFFu, c4, base_lane + 6) >> sh_lo;
+    const uint16_t lo16 = static_cast<uint16_t>(
+        (q0 & 3u) | ((q2 & 3u) << 2) |
+        (((q0 >> 4) & 3u) << 4) | (((q2 >> 4) & 3u) << 6) |
+        ((q1 & 3u) << 8) | ((q3 & 3u) << 10) |
+        (((q1 >> 4) & 3u) << 12) | (((q3 >> 4) & 3u) << 14));
+    const uint32_t s_lo4 = ((q0 >> 2) & 1u) | (((q1 >> 2) & 1u) << 1) |
+                           (((q2 >> 2) & 1u) << 2) | (((q3 >> 2) & 1u) << 3);
+    const uint32_t s_hi4 = ((q0 >> 6) & 1u) | (((q1 >> 6) & 1u) << 1) |
+                           (((q2 >> 6) & 1u) << 2) | (((q3 >> 6) & 1u) << 3);
+    uint32_t s_all = (lane < 16) ? ((s_lo4 | (s_hi4 << 16)) << (4 * kk)) : 0u;
+    s_all |= __shfl_xor_sync(0xFFFFFFFFu, s_all, 4);
+    s_all |= __shfl_xor_sync(0xFFFFFFFFu, s_all, 8);
+    if (lane < 16) {
+        *reinterpret_cast<uint16_t*>(k_blk + kvf::tq3::k_lo_off(j, t4) + 2 * kk) = lo16;
+    }
+    if (lane < 4) {
+        *reinterpret_cast<uint32_t*>(k_blk + kvf::tq3::k_hi_off(j, t4)) = s_all;
+    }
+}
+
+__device__ __forceinline__ void pack_vtq3_shfl(uint32_t c4, int lane, int j, char* v_blk) {
+    const int q = lane >> 3;
+    const int gid = lane & 7;
+    const int src_base = 8 * q + (gid >> 2);
+    const int sh = 4 * (gid & 3);
+    const uint32_t c00 = (__shfl_sync(0xFFFFFFFFu, c4, src_base + 0) >> sh) & 7u;
+    const uint32_t c01 = (__shfl_sync(0xFFFFFFFFu, c4, src_base + 2) >> sh) & 7u;
+    const uint32_t c10 = (__shfl_sync(0xFFFFFFFFu, c4, src_base + 4) >> sh) & 7u;
+    const uint32_t c11 = (__shfl_sync(0xFFFFFFFFu, c4, src_base + 6) >> sh) & 7u;
+    const uint32_t b_lo = (c00 & 3u) | ((c01 & 3u) << 2) | ((c10 & 3u) << 4) | ((c11 & 3u) << 6);
+    const uint32_t b_hi = ((c00 >> 2) & 1u) | (((c01 >> 2) & 1u) << 1) |
+                          (((c10 >> 2) & 1u) << 2) | (((c11 >> 2) & 1u) << 3);
+    uint32_t w_lo = b_lo << (8 * q);
+    uint32_t w_hi = b_hi << (4 * q);
+    w_lo |= __shfl_xor_sync(0xFFFFFFFFu, w_lo, 8);
+    w_lo |= __shfl_xor_sync(0xFFFFFFFFu, w_lo, 16);
+    w_hi |= __shfl_xor_sync(0xFFFFFFFFu, w_hi, 8);
+    w_hi |= __shfl_xor_sync(0xFFFFFFFFu, w_hi, 16);
+    if (lane < 8) {
+        *reinterpret_cast<uint32_t*>(v_blk + kvf::tq3::v_lo_off(j, gid)) = w_lo;
+        *reinterpret_cast<uint16_t*>(v_blk + kvf::tq3::v_hi_off(j, gid)) = static_cast<uint16_t>(w_hi);
     }
 }
 
@@ -348,7 +542,8 @@ __device__ __forceinline__ uint32_t encode_fp4_nibs(const float (&y)[4], int lan
     return nibs4;
 }
 
-struct K4Regs {
+template <bool Tq>
+struct K4RegsBase {
     static constexpr int k_k_data_chunks = 64;
     static constexpr int k_k_lane_chunks = 2;
     uint32_t k[8];
@@ -363,8 +558,13 @@ struct K4Regs {
     __device__ __forceinline__ static void unpack_k(uint32_t w0, uint32_t w1,
                                                     uint32_t (&a0)[4], uint32_t (&a1)[4]) {
         uint32_t g[4], h[4];
-        dq4(w0, g);
-        dq4(w1, h);
+        if constexpr (Tq) {
+            dq_tq4(w0, g);
+            dq_tq4(w1, h);
+        } else {
+            dq4(w0, g);
+            dq4(w1, h);
+        }
         a0[0] = g[0]; a0[1] = h[0]; a0[2] = g[1]; a0[3] = h[1];
         a1[0] = g[2]; a1[1] = h[2]; a1[2] = g[3]; a1[3] = h[3];
     }
@@ -383,6 +583,53 @@ struct K4Regs {
     __device__ __forceinline__ static float2 k_scale_smem(const char* kb, int lane) {
         return __half22float2(
             h2_of(*reinterpret_cast<const uint32_t*>(kb + k_lb_blk * k_d / 2 + 4 * (lane >> 2))));
+    }
+
+    __device__ __forceinline__ float2 k_scale() const { return __half22float2(h2_of(ks)); }
+};
+using K4Regs = K4RegsBase<false>;
+using KTq4Regs = K4RegsBase<true>;
+
+struct KTq3Regs {
+    static constexpr int k_k_data_chunks = 32;
+    static constexpr int k_k_lane_chunks = 1;
+    uint32_t lo2[4];
+    uint32_t hi1[2];
+    uint32_t ks;
+
+    template <bool Global, l2::Evict E = l2::Evict::first>
+    __device__ __forceinline__ void load_k(const char* kb, int lane, uint64_t pol) {
+        load_u4_at<Global, E>(lo2, kb + 16 * lane, pol);
+        const uint2 h = ld_blk8<Global, E>(kb + kvf::tq3::k_lo_bytes + 8 * lane, pol);
+        hi1[0] = h.x;
+        hi1[1] = h.y;
+        ks = ld_blk4<Global, E>(kb + kvf::tq3::k_lo_bytes + kvf::tq3::k_hi_bytes + 4 * (lane >> 2), pol);
+    }
+
+    __device__ __forceinline__ static void unpack_k(uint32_t lo0, uint32_t lo1, uint32_t s0,
+                                                    uint32_t s1, int kk, uint32_t (&a0)[4],
+                                                    uint32_t (&a1)[4]) {
+        uint32_t g[4], h[4];
+        dq_tq3_8((kk & 1) ? (lo0 >> 16) : lo0, s0, 4 * kk, g);
+        dq_tq3_8((kk & 1) ? (lo1 >> 16) : lo1, s1, 4 * kk, h);
+        a0[0] = g[0]; a0[1] = h[0]; a0[2] = g[1]; a0[3] = h[1];
+        a1[0] = g[2]; a1[1] = h[2]; a1[2] = g[3]; a1[3] = h[3];
+    }
+
+    __device__ __forceinline__ void k_frags(int kk, uint32_t (&a0)[4], uint32_t (&a1)[4]) const {
+        unpack_k(lo2[kk >> 1], lo2[2 + (kk >> 1)], hi1[0], hi1[1], kk, a0, a1);
+    }
+
+    __device__ __forceinline__ static void k_frags_smem(const char* kb, int lane, int kk,
+                                                        uint32_t (&a0)[4], uint32_t (&a1)[4]) {
+        const uint4 lo = *reinterpret_cast<const uint4*>(kb + 16 * lane);
+        const uint2 hi = *reinterpret_cast<const uint2*>(kb + kvf::tq3::k_lo_bytes + 8 * lane);
+        unpack_k((kk >> 1) ? lo.y : lo.x, (kk >> 1) ? lo.w : lo.z, hi.x, hi.y, kk, a0, a1);
+    }
+
+    __device__ __forceinline__ static float2 k_scale_smem(const char* kb, int lane) {
+        return __half22float2(h2_of(*reinterpret_cast<const uint32_t*>(
+            kb + kvf::tq3::k_lo_bytes + kvf::tq3::k_hi_bytes + 4 * (lane >> 2))));
     }
 
     __device__ __forceinline__ float2 k_scale() const { return __half22float2(h2_of(ks)); }
@@ -477,7 +724,8 @@ struct KFRegs {
     __device__ __forceinline__ float2 k_scale() const { return make_float2(1.0f, 1.0f); }
 };
 
-struct V4Regs {
+template <bool Tq>
+struct V4RegsBase {
     static constexpr int k_v_data_chunks = 64;
     static constexpr int k_v_lane_chunks = 2;
     uint32_t v[8];
@@ -487,7 +735,12 @@ struct V4Regs {
         load_u4_chunks<2, Global, E>(v, vb, lane, pol);
     }
 
-    __device__ __forceinline__ void v_frag(int dt, uint32_t (&a)[4]) const { dq4(v[dt], a); }
+    __device__ __forceinline__ static void unpack_v(uint32_t w, uint32_t (&a)[4]) {
+        if constexpr (Tq) dq_tq4(w, a);
+        else dq4(w, a);
+    }
+
+    __device__ __forceinline__ void v_frag(int dt, uint32_t (&a)[4]) const { unpack_v(v[dt], a); }
 
     __device__ __forceinline__ static void v_half_smem(const char* vb, int lane, int half,
                                                        uint4* dst_stride32) {
@@ -496,7 +749,48 @@ struct V4Regs {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             uint32_t a[4];
-            dq4(w[e], a);
+            unpack_v(w[e], a);
+            dst_stride32[e * 32] = make_uint4(a[0], a[1], a[2], a[3]);
+        }
+    }
+};
+using V4Regs = V4RegsBase<false>;
+using VTq4Regs = V4RegsBase<true>;
+
+struct VTq3Regs {
+    static constexpr int k_v_data_chunks = 32;
+    static constexpr int k_v_lane_chunks = 1;
+    uint32_t lo2[4];
+    uint32_t hi1[2];
+
+    template <bool Global, l2::Evict E = l2::Evict::first>
+    __device__ __forceinline__ void load_v(const char* vb, int lane, uint64_t pol) {
+        load_u4_at<Global, E>(lo2, vb + 16 * lane, pol);
+        const uint2 h = ld_blk8<Global, E>(vb + kvf::tq3::k_lo_bytes + 8 * lane, pol);
+        hi1[0] = h.x;
+        hi1[1] = h.y;
+    }
+
+    __device__ __forceinline__ static void unpack_v(const uint32_t (&lo)[4], const uint32_t (&hi)[2],
+                                                    int dt, uint32_t (&a)[4]) {
+        dq_tq3_v2(lo[0], lo[1], hi[0], dt, a[0], a[1]);
+        dq_tq3_v2(lo[2], lo[3], hi[1], dt, a[2], a[3]);
+    }
+
+    __device__ __forceinline__ void v_frag(int dt, uint32_t (&a)[4]) const {
+        unpack_v(lo2, hi1, dt, a);
+    }
+
+    __device__ __forceinline__ static void v_half_smem(const char* vb, int lane, int half,
+                                                       uint4* dst_stride32) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(vb + 16 * lane);
+        const uint2 hraw = *reinterpret_cast<const uint2*>(vb + kvf::tq3::k_lo_bytes + 8 * lane);
+        const uint32_t lo[4] = {raw.x, raw.y, raw.z, raw.w};
+        const uint32_t hi[2] = {hraw.x, hraw.y};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            uint32_t a[4];
+            unpack_v(lo, hi, 4 * half + e, a);
             dst_stride32[e * 32] = make_uint4(a[0], a[1], a[2], a[3]);
         }
     }
@@ -791,6 +1085,148 @@ struct KvCodec<kv::Format::fp4> {
 
 };
 
+template <>
+struct KvCodec<kv::Format::tq4> {
+    static constexpr std::size_t k_key_block_bytes = kv::spec(kv::Format::tq4).k_block_bytes;
+    static constexpr std::size_t k_val_block_bytes = kv::spec(kv::Format::tq4).v_block_bytes;
+    static constexpr float k_key_offset = 0.0f;
+    static constexpr float k_val_offset = 0.0f;
+    static constexpr float k_score_scale = k_q_scale / 128.0f;
+    static constexpr float k_out_scale = k_rsqrt_d;
+    using BlockRegs = BlockPair<KTq4Regs, VTq4Regs>;
+    static_assert(sizeof(BlockRegs) == 68);
+    static_assert(k_key_block_bytes == kvf::tq4::k_k_bytes);
+    static_assert(k_val_block_bytes == kvf::tq4::k_v_bytes);
+
+    __device__ __forceinline__ static void pack_k_warp(const float (&k_reg)[4], int lane,
+                                                       int pos_in_blk, void* k_blk) {
+        float y[4] = {k_reg[0], k_reg[1], k_reg[2], k_reg[3]};
+        const float norm = sqrtf(warp_reduce_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]));
+        rotate_row(y, lane);
+        const float inv = norm > 0.0f ? (1.0f / norm) : 0.0f;
+        float num = 0.0f;
+        float den = 0.0f;
+        uint32_t nibs4 = 0;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int n = kvf::tq4::code_of(y[e] * inv);
+            nibs4 |= static_cast<uint32_t>(n) << (4 * e);
+            const float c = kvf::tq4::val_of(n);
+            num = fmaf(y[e], c, num);
+            den = fmaf(c, c, den);
+        }
+        num = warp_reduce_sum(num);
+        den = warp_reduce_sum(den);
+        auto* kb = static_cast<char*>(k_blk);
+        pack_k4_shfl(nibs4, lane, pos_in_blk, kb);
+        if (lane == 16) {
+            *reinterpret_cast<__half*>(kb + kvf::i4::k_scale_off(pos_in_blk)) = __float2half_rn(num / den);
+        }
+    }
+
+    __device__ __forceinline__ static void pack_v_warp(const float (&v_reg)[4], int lane,
+                                                       int pos_in_blk, void* v_blk) {
+        float y[4] = {v_reg[0], v_reg[1], v_reg[2], v_reg[3]};
+        rotate_row(y, lane);
+        uint32_t nibs4 = 0;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            nibs4 |= static_cast<uint32_t>(kvf::tq4::code_of(y[e] * k_rsqrt_d)) << (4 * e);
+        }
+        pack_v4_shfl(nibs4, lane, pos_in_blk, static_cast<char*>(v_blk));
+    }
+
+    __device__ __forceinline__ static void copy_k_slot(const void* src_blk, int js, void* dst_blk,
+                                                       int jd, int lane) {
+        KvCodec<kv::Format::int4>::copy_k_slot(src_blk, js, dst_blk, jd, lane);
+    }
+
+    __device__ __forceinline__ static void copy_v_slot(const void* src_blk, int js, void* dst_blk,
+                                                       int jd, int lane) {
+        copy_v4_slot(static_cast<const char*>(src_blk), js, static_cast<char*>(dst_blk), jd, lane);
+    }
+};
+
+template <>
+struct KvCodec<kv::Format::tq3> {
+    static constexpr std::size_t k_key_block_bytes = kv::spec(kv::Format::tq3).k_block_bytes;
+    static constexpr std::size_t k_val_block_bytes = kv::spec(kv::Format::tq3).v_block_bytes;
+    static constexpr float k_key_offset = 0.0f;
+    static constexpr float k_val_offset = 0.0f;
+    static constexpr float k_score_scale = k_q_scale / 128.0f;
+    static constexpr float k_out_scale = k_rsqrt_d;
+    using BlockRegs = BlockPair<KTq3Regs, VTq3Regs>;
+    static_assert(sizeof(BlockRegs) == 52);
+    static_assert(k_key_block_bytes == kvf::tq3::k_k_bytes);
+    static_assert(k_val_block_bytes == kvf::tq3::k_v_bytes);
+
+    __device__ __forceinline__ static void pack_k_warp(const float (&k_reg)[4], int lane,
+                                                       int pos_in_blk, void* k_blk) {
+        float y[4] = {k_reg[0], k_reg[1], k_reg[2], k_reg[3]};
+        const float norm = sqrtf(warp_reduce_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]));
+        rotate_row(y, lane);
+        const float inv = norm > 0.0f ? (1.0f / norm) : 0.0f;
+        float num = 0.0f;
+        float den = 0.0f;
+        uint32_t c4 = 0;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int n = kvf::tq3::code_of(y[e] * inv);
+            c4 |= static_cast<uint32_t>(n) << (4 * e);
+            const float c = kvf::tq3::val_of(n);
+            num = fmaf(y[e], c, num);
+            den = fmaf(c, c, den);
+        }
+        num = warp_reduce_sum(num);
+        den = warp_reduce_sum(den);
+        auto* kb = static_cast<char*>(k_blk);
+        pack_ktq3_shfl(c4, lane, pos_in_blk, kb);
+        if (lane == 16) {
+            *reinterpret_cast<__half*>(kb + kvf::tq3::k_scale_off(pos_in_blk)) = __float2half_rn(num / den);
+        }
+    }
+
+    __device__ __forceinline__ static void pack_v_warp(const float (&v_reg)[4], int lane,
+                                                       int pos_in_blk, void* v_blk) {
+        float y[4] = {v_reg[0], v_reg[1], v_reg[2], v_reg[3]};
+        rotate_row(y, lane);
+        uint32_t c4 = 0;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            c4 |= static_cast<uint32_t>(kvf::tq3::code_of(y[e] * k_rsqrt_d)) << (4 * e);
+        }
+        pack_vtq3_shfl(c4, lane, pos_in_blk, static_cast<char*>(v_blk));
+    }
+
+    __device__ __forceinline__ static void copy_k_slot(const void* src_blk, int js, void* dst_blk,
+                                                       int jd, int lane) {
+        const auto* sb = static_cast<const char*>(src_blk);
+        auto* db = static_cast<char*>(dst_blk);
+        if (lane < 4) {
+            *reinterpret_cast<uint2*>(db + kvf::tq3::k_lo_off(jd, lane)) =
+                *reinterpret_cast<const uint2*>(sb + kvf::tq3::k_lo_off(js, lane));
+            *reinterpret_cast<uint32_t*>(db + kvf::tq3::k_hi_off(jd, lane)) =
+                *reinterpret_cast<const uint32_t*>(sb + kvf::tq3::k_hi_off(js, lane));
+        }
+        if (lane == 4) {
+            *reinterpret_cast<__half*>(db + kvf::tq3::k_scale_off(jd)) =
+                *reinterpret_cast<const __half*>(sb + kvf::tq3::k_scale_off(js));
+        }
+    }
+
+    __device__ __forceinline__ static void copy_v_slot(const void* src_blk, int js, void* dst_blk,
+                                                       int jd, int lane) {
+        const auto* sb = static_cast<const char*>(src_blk);
+        auto* db = static_cast<char*>(dst_blk);
+        if (lane < 8) {
+            *reinterpret_cast<uint32_t*>(db + kvf::tq3::v_lo_off(jd, lane)) =
+                *reinterpret_cast<const uint32_t*>(sb + kvf::tq3::v_lo_off(js, lane));
+            *reinterpret_cast<uint16_t*>(db + kvf::tq3::v_hi_off(jd, lane)) =
+                *reinterpret_cast<const uint16_t*>(sb + kvf::tq3::v_hi_off(js, lane));
+        }
+    }
+};
+
 template <class Codec>
 __device__ __forceinline__ float koff_of(float qsum) {
     if constexpr (Codec::k_key_offset != 0.0f) return qsum * Codec::k_key_offset;
@@ -939,6 +1375,8 @@ void dispatch_lb_format(kv::Format fmt, Fn&& fn) {
         case kv::Format::k8v4: fn(KvCodec<kv::Format::k8v4>{}); return;
         case kv::Format::int4: fn(KvCodec<kv::Format::int4>{}); return;
         case kv::Format::fp4:  fn(KvCodec<kv::Format::fp4>{}); return;
+        case kv::Format::tq4:  fn(KvCodec<kv::Format::tq4>{}); return;
+        case kv::Format::tq3:  fn(KvCodec<kv::Format::tq3>{}); return;
         default: SEPPIA_CHECK(false, "attn: not a low-bit KV format");
     }
 }
