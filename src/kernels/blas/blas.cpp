@@ -109,15 +109,21 @@ bool try_pinned_bf16_algo(cublasLtHandle_t h, const Descs& d, std::size_t ws_byt
     const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_NONE;
     const uint32_t swizzle = 0;
     const uint32_t custom = 0;
-    cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile));
-    cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages, sizeof(stages));
-    cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk));
-    cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &reduction,
-                                         sizeof(reduction));
-    cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swizzle,
-                                         sizeof(swizzle));
-    cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom,
-                                         sizeof(custom));
+    if (cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile,
+                                             sizeof(tile)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages,
+                                             sizeof(stages)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk,
+                                             sizeof(splitk)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                             &reduction, sizeof(reduction)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+                                             &swizzle, sizeof(swizzle)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(&out_algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom,
+                                             sizeof(custom)) != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
     cublasLtMatmulHeuristicResult_t check_res{};
     return cublasLtMatmulAlgoCheck(h, d.op, d.w, d.x, d.y, d.y, &out_algo, &check_res) ==
                CUBLAS_STATUS_SUCCESS &&

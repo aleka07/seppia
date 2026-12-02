@@ -69,8 +69,13 @@ Facts read(int device_index) {
     const int cc = f.cc();
     f.has_fp8 = (cc >= 89);
     f.has_pdl = (cc >= 90);
+
+#if CUDART_VERSION >= 13040
     f.has_l2_evict_first =
-        (cc >= 80 && f.cuda_runtime_version >= 12040 && f.cuda_driver_version >= 12040);
+        (cc >= 80 && f.cuda_runtime_version >= 13040 && f.cuda_driver_version >= 12040);
+#else
+    f.has_l2_evict_first = false;
+#endif
 
     int cluster_attr = 0;
 #if CUDART_VERSION >= 11080
@@ -79,8 +84,7 @@ Facts read(int device_index) {
         cluster_attr = 0;
     }
 #endif
-    // Consumer sm_120 reports ClusterLaunch=1 but caps portable cluster size at 1 CTA.
-    f.has_clusters = (cc >= 90 && cc != 120 && cluster_attr != 0);
+    f.has_clusters = (cc >= 90 && cluster_attr != 0);
 
 #if CUDART_VERSION >= 12080
     f.has_graph_conditionals =

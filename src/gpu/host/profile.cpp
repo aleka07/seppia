@@ -11,6 +11,10 @@ namespace {
 
 constexpr std::size_t k_gib = std::size_t{1} << 30;
 constexpr int k_min_ctx_tokens = 16;
+constexpr int k_moe_down_tiles = arch::k_hidden / 16;
+constexpr std::size_t k_slide_bias_1024_bytes =
+    std::size_t{1024} * static_cast<std::size_t>(arch::k_q_heads) * std::size_t{1024} *
+    sizeof(uint16_t);
 
 bool matches_rtx_3090(const Facts& f) noexcept {
     return f.cc() == 86 && f.vram_bytes >= 20 * k_gib && f.vram_bytes <= 28 * k_gib &&
@@ -34,19 +38,64 @@ std::optional<Preset> detect_preset(const Facts& f) noexcept {
     return std::nullopt;
 }
 
+bool split_mxfp8_down(const Facts& f) noexcept {
+    if (f.has_clusters || f.cc() >= 90 || f.sms <= 0) return false;
+    return (k_moe_down_tiles % f.sms) < (f.sms / 2);
+}
+
+Paths default_paths(const Facts& facts) noexcept {
+    Paths paths{};
+    paths.attn = facts.has_clusters ? AttnPath::cluster_reduce : AttnPath::atomic_reduce;
+    paths.dense_m1 = DenseM1Path::cuda_core;
+    paths.moe_down_nvfp4 = (facts.has_clusters || facts.cc() >= 90)
+                               ? MoeDownPath::fused_persistent
+                               : MoeDownPath::split_k;
+    paths.moe_down_mxfp8 =
+        split_mxfp8_down(facts) ? MoeDownPath::split_k : MoeDownPath::fused_persistent;
+    paths.moe_mma = facts.has_block_scaled_mma ? MoeMmaPath::block_scaled_120a
+                                               : MoeMmaPath::bf16_dequant;
+    paths.prefill_gemm =
+        (facts.cc() == 89) ? PrefillGemmPath::pinned_algo : PrefillGemmPath::heuristic;
+    paths.sliding_prefill = (facts.l2_bytes >= k_slide_bias_1024_bytes)
+                                ? SlidingPrefillPath::split_1024_l2
+                                : SlidingPrefillPath::whole_chunk;
+    paths.gates_router =
+        facts.has_clusters ? GatesRouterPath::cluster_reduce : GatesRouterPath::non_coop;
+    paths.l2_hints = facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
+    paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
+    return paths;
+}
+
 Profile build_preset(const Facts& facts, Preset preset, Support support) noexcept {
     Profile p{};
     p.support = support;
     p.precision.w13_expert = weights::ExpertFormat::nvfp4;
     p.precision.w2_expert = weights::ExpertFormat::nvfp4;
-    p.precision.paths.gates_router = GatesRouterPath::non_coop;
-    p.precision.paths.l2_hints =
-        facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
+
+    if (preset == Preset::none) {
+        p.precision.dense = weights::DenseFormat::bf16;
+        p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
+        p.precision.paths.gates_router = GatesRouterPath::non_coop;
+        p.precision.paths.l2_hints =
+            facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
+        p.ctx = CtxLimit{CtxMode::fixed, 65536};
+        p.prefill_chunk_tokens = 2048;
+        p.drafter = draft::Kind::none;
+        p.is_embed_host = false;
+        p.has_vision = true;
+        return p;
+    }
+
+    p.precision.paths = default_paths(facts);
 
     switch (preset) {
         case Preset::rtx_3090:
             p.precision.dense = weights::DenseFormat::int8;
             p.precision.kv = kv::Format::k8v4;
+            p.precision.paths.moe_down_nvfp4 = MoeDownPath::split_k;
+            p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
+            p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
+            p.precision.paths.sliding_prefill = SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
             p.prefill_chunk_tokens = 2048;
             p.drafter = draft::Kind::dspark;
@@ -57,8 +106,10 @@ Profile build_preset(const Facts& facts, Preset preset, Support support) noexcep
         case Preset::rtx_4090:
             p.precision.dense = weights::DenseFormat::int8;
             p.precision.kv = kv::Format::k8v4;
-            p.precision.paths.sliding_prefill = SlidingPrefillPath::split_1024_l2;
+            p.precision.paths.moe_down_nvfp4 = MoeDownPath::split_k;
+            p.precision.paths.moe_down_mxfp8 = MoeDownPath::split_k;
             p.precision.paths.prefill_gemm = PrefillGemmPath::pinned_algo;
+            p.precision.paths.sliding_prefill = SlidingPrefillPath::split_1024_l2;
             p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
             p.prefill_chunk_tokens = 2048;
             p.drafter = draft::Kind::dspark;
@@ -69,22 +120,16 @@ Profile build_preset(const Facts& facts, Preset preset, Support support) noexcep
         case Preset::rtx_5090:
             p.precision.dense = weights::DenseFormat::fp8;
             p.precision.kv = kv::Format::fp8;
-            p.precision.paths.moe_mma = facts.has_block_scaled_mma ? MoeMmaPath::block_scaled_120a
-                                                                   : MoeMmaPath::bf16_dequant;
-            p.precision.paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
+            p.precision.paths.moe_down_nvfp4 = MoeDownPath::fused_persistent;
+            p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
+            p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
+            p.precision.paths.sliding_prefill =
+                (facts.l2_bytes == 0 || facts.l2_bytes >= k_slide_bias_1024_bytes)
+                    ? SlidingPrefillPath::split_1024_l2
+                    : SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::fixed, 262144};
             p.prefill_chunk_tokens = 3072;
             p.drafter = draft::Kind::dspark;
-            p.is_embed_host = false;
-            p.has_vision = true;
-            break;
-
-        case Preset::none:
-            p.precision.dense = weights::DenseFormat::bf16;
-            p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
-            p.ctx = CtxLimit{CtxMode::fixed, 65536};
-            p.prefill_chunk_tokens = 2048;
-            p.drafter = draft::Kind::none;
             p.is_embed_host = false;
             p.has_vision = true;
             break;
@@ -108,9 +153,9 @@ Profile build_preset(const Facts& facts, Preset preset, Support support) noexcep
                 p.is_embed_host = true;
                 p.has_vision = false;
             }
-            p.precision.paths.moe_mma = facts.has_block_scaled_mma ? MoeMmaPath::block_scaled_120a
-                                                                   : MoeMmaPath::bf16_dequant;
-            p.precision.paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
+            break;
+
+        case Preset::none:
             break;
     }
     return p;

@@ -99,10 +99,13 @@ constexpr std::size_t route_scratch_bytes(int max_prefill_tokens) noexcept {
 constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
                                          int max_m, int max_prefill_tokens) noexcept {
     (void)facts;
-    (void)paths;
-    const std::size_t dec = decode_scratch_bytes(max_m);
+    const bool need_decode_split =
+        paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k ||
+        paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k;
+    const std::size_t dec = need_decode_split ? decode_scratch_bytes(max_m) : 0;
     const std::size_t pre = route_scratch_bytes(max_prefill_tokens);
-    return WorkspaceBytes{dec > pre ? dec : pre, decode_counter_bytes(max_m)};
+    return WorkspaceBytes{dec > pre ? dec : pre,
+                          need_decode_split ? decode_counter_bytes(max_m) : 0};
 }
 
 inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens) {
