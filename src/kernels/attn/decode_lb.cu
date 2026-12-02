@@ -302,10 +302,10 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
             for (int w = 0; w < k_nw; ++w) mx = fmaxf(mx, ml[w * k_nrp + row].x);
             float l = 0.0f;
 #pragma unroll
-            for (int w = 0; w < k_nw; ++w) l += ml[w * k_nrp + row].y * exp2f(ml[w * k_nrp + row].x - mx);
+            for (int w = 0; w < k_nw; ++w) l += ml[w * k_nrp + row].y * ex2_approx_ftz(ml[w * k_nrp + row].x - mx);
             bm[nn][h] = mx;
             bl[nn][h] = l;
-            const float f = exp2f(st.m[nn][h] - mx);
+            const float f = ex2_approx_ftz(st.m[nn][h] - mx);
 #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
                 st.acc[dt][nn][h] = voff_add<Codec>(st.acc[dt][nn][h], st.l[nn][h]) * f;
@@ -366,8 +366,8 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
                     if (row < k_rows) {
                         const float sink = f32(L::k_sink)[row] * k_log2e;
                         const float mx = fmaxf(sink, bm[nn][h]);
-                        const float f = exp2f(bm[nn][h] - mx);
-                        const float inv_l = 1.0f / (exp2f(sink - mx) + bl[nn][h] * f);
+                        const float f = ex2_approx_ftz(bm[nn][h] - mx);
+                        const float inv_l = 1.0f / (ex2_approx_ftz(sink - mx) + bl[nn][h] * f);
 #pragma unroll
                         for (int dt = 0; dt < 8; ++dt) {
                             red[row * k_d + 16 * dt + gid] = st.acc[dt][nn][h] * f * inv_l;
@@ -448,11 +448,11 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
         for (int q = 0; q < active_cs; ++q) {
             mx = fmaxf(mx, __ldcg(src + q * k_rows * k_pstr + k_d));
         }
-        float l = exp2f(sink - mx);
+        float l = ex2_approx_ftz(sink - mx);
         float* const wr = w_merge + row * k_max_splits;
         for (int q = 0; q < active_cs; ++q) {
             const float2 ql = __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d));
-            const float f = exp2f(ql.x - mx);
+            const float f = ex2_approx_ftz(ql.x - mx);
             wr[q] = f;
             l += ql.y * f;
         }

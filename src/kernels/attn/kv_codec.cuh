@@ -364,6 +364,8 @@ __device__ __forceinline__ uint32_t encode_fp4_nibs(const float (&y)[4], int lan
 }
 
 struct K4Regs {
+    static constexpr int k_k_data_chunks = 64;
+    static constexpr int k_k_lane_chunks = 2;
     uint32_t k[8];
     uint32_t ks;
 
@@ -382,10 +384,28 @@ struct K4Regs {
         a1[0] = g[2]; a1[1] = h[2]; a1[2] = g[3]; a1[3] = h[3];
     }
 
+    __device__ __forceinline__ static void k_frags_smem(const char* kb, int lane, int kk,
+                                                        uint32_t (&a0)[4], uint32_t (&a1)[4]) {
+        const uint2 v = *reinterpret_cast<const uint2*>(
+            kb + ((kk >> 1) * 32 + lane) * 16 + (kk & 1) * 8);
+        uint32_t g[4], h[4];
+        dq4(v.x, g);
+        dq4(v.y, h);
+        a0[0] = g[0]; a0[1] = h[0]; a0[2] = g[1]; a0[3] = h[1];
+        a1[0] = g[2]; a1[1] = h[2]; a1[2] = g[3]; a1[3] = h[3];
+    }
+
+    __device__ __forceinline__ static float2 k_scale_smem(const char* kb, int lane) {
+        return __half22float2(
+            h2_of(*reinterpret_cast<const uint32_t*>(kb + k_lb_blk * k_d / 2 + 4 * (lane >> 2))));
+    }
+
     __device__ __forceinline__ float2 k_scale() const { return __half22float2(h2_of(ks)); }
 };
 
 struct K8Regs {
+    static constexpr int k_k_data_chunks = 128;
+    static constexpr int k_k_lane_chunks = 4;
     uint32_t k[16];
     uint32_t ks;
 
@@ -409,10 +429,30 @@ struct K8Regs {
         a1[3] = i8_hi_f16x2(k[4 * kk + 3]);
     }
 
+    __device__ __forceinline__ static void k_frags_smem(const char* kb, int lane, int kk,
+                                                        uint32_t (&a0)[4], uint32_t (&a1)[4]) {
+        const uint4 v = *reinterpret_cast<const uint4*>(kb + (kk * 32 + lane) * 16);
+        a0[0] = i8_lo_f16x2(v.x);
+        a0[1] = i8_lo_f16x2(v.y);
+        a0[2] = i8_hi_f16x2(v.x);
+        a0[3] = i8_hi_f16x2(v.y);
+        a1[0] = i8_lo_f16x2(v.z);
+        a1[1] = i8_lo_f16x2(v.w);
+        a1[2] = i8_hi_f16x2(v.z);
+        a1[3] = i8_hi_f16x2(v.w);
+    }
+
+    __device__ __forceinline__ static float2 k_scale_smem(const char* kb, int lane) {
+        return __half22float2(
+            h2_of(*reinterpret_cast<const uint32_t*>(kb + kvf::i8::k_scale_off(lane >> 2))));
+    }
+
     __device__ __forceinline__ float2 k_scale() const { return __half22float2(h2_of(ks)); }
 };
 
 struct KFRegs {
+    static constexpr int k_k_data_chunks = 64;
+    static constexpr int k_k_lane_chunks = 2;
     uint32_t k[8];
     uint32_t ks[4];
 
@@ -439,10 +479,37 @@ struct KFRegs {
         a1[2] = hmul2_u(g[3], sg1); a1[3] = hmul2_u(h[3], sh1);
     }
 
+    __device__ __forceinline__ static void k_frags_smem(const char* kb, int lane, int kk,
+                                                        uint32_t (&a0)[4], uint32_t (&a1)[4]) {
+        const uint2 v = *reinterpret_cast<const uint2*>(
+            kb + ((kk >> 1) * 32 + lane) * 16 + (kk & 1) * 8);
+        const uint4 ksv = *reinterpret_cast<const uint4*>(kb + kvf::f4::k_scale_off(lane >> 2, 0));
+        const uint32_t ksa[4] = {ksv.x, ksv.y, ksv.z, ksv.w};
+        uint32_t g[4], h[4];
+        e2m1x8(v.x, g);
+        e2m1x8(v.y, h);
+        const int w = kk >> 1;
+        const int b = 2 * (kk & 1);
+        const uint32_t sg0 = sbcast_fp4(ksa[w], b);
+        const uint32_t sg1 = sbcast_fp4(ksa[w], b + 1);
+        const uint32_t sh0 = sbcast_fp4(ksa[2 + w], b);
+        const uint32_t sh1 = sbcast_fp4(ksa[2 + w], b + 1);
+        a0[0] = hmul2_u(g[0], sg0); a0[1] = hmul2_u(h[0], sh0);
+        a0[2] = hmul2_u(g[1], sg0); a0[3] = hmul2_u(h[1], sh0);
+        a1[0] = hmul2_u(g[2], sg1); a1[1] = hmul2_u(h[2], sh1);
+        a1[2] = hmul2_u(g[3], sg1); a1[3] = hmul2_u(h[3], sh1);
+    }
+
+    __device__ __forceinline__ static float2 k_scale_smem(const char*, int) {
+        return make_float2(1.0f, 1.0f);
+    }
+
     __device__ __forceinline__ float2 k_scale() const { return make_float2(1.0f, 1.0f); }
 };
 
 struct V4Regs {
+    static constexpr int k_v_data_chunks = 64;
+    static constexpr int k_v_lane_chunks = 2;
     uint32_t v[8];
 
     template <bool Global, l2::Evict E = l2::Evict::first>
@@ -452,9 +519,23 @@ struct V4Regs {
     }
 
     __device__ __forceinline__ void v_frag(int dt, uint32_t (&a)[4]) const { dq4(v[dt], a); }
+
+    __device__ __forceinline__ static void v_half_smem(const char* vb, int lane, int half,
+                                                       uint4* dst_stride32) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(vb + (half * 32 + lane) * 16);
+        const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            uint32_t a[4];
+            dq4(w[e], a);
+            dst_stride32[e * 32] = make_uint4(a[0], a[1], a[2], a[3]);
+        }
+    }
 };
 
 struct V8Regs {
+    static constexpr int k_v_data_chunks = 128;
+    static constexpr int k_v_lane_chunks = 4;
     uint32_t v[16];
     uint32_t vs[2];
 
@@ -478,9 +559,29 @@ struct V8Regs {
         a[2] = hmul2_u(i8_hi_f16x2(v[2 * dt]), s1);
         a[3] = hmul2_u(i8_hi_f16x2(v[2 * dt + 1]), s1);
     }
+
+    __device__ __forceinline__ static void v_half_smem(const char* vb, int lane, int half,
+                                                       uint4* dst_stride32) {
+        constexpr uint32_t k_cap = static_cast<uint32_t>(kvf::i8::k_v_scale_cap) * 0x10001u;
+        const uint2 s = *reinterpret_cast<const uint2*>(vb + kvf::i8::v_scale_off(2 * (lane & 3)));
+        const uint32_t s0 = vclamp_u(s.x, k_cap);
+        const uint32_t s1 = vclamp_u(s.y, k_cap);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(vb + ((2 * half + i) * 32 + lane) * 16);
+            dst_stride32[(2 * i) * 32] = make_uint4(
+                hmul2_u(i8_lo_f16x2(raw.x), s0), hmul2_u(i8_lo_f16x2(raw.y), s0),
+                hmul2_u(i8_hi_f16x2(raw.x), s1), hmul2_u(i8_hi_f16x2(raw.y), s1));
+            dst_stride32[(2 * i + 1) * 32] = make_uint4(
+                hmul2_u(i8_lo_f16x2(raw.z), s0), hmul2_u(i8_lo_f16x2(raw.w), s0),
+                hmul2_u(i8_hi_f16x2(raw.z), s1), hmul2_u(i8_hi_f16x2(raw.w), s1));
+        }
+    }
 };
 
 struct VFRegs {
+    static constexpr int k_v_data_chunks = 64;
+    static constexpr int k_v_lane_chunks = 2;
     uint32_t v[8];
     uint32_t vs[8];
 
@@ -502,6 +603,25 @@ struct VFRegs {
         a[1] = hmul2_u(h[1], s0);
         a[2] = hmul2_u(h[2], s1);
         a[3] = hmul2_u(h[3], s1);
+    }
+
+    __device__ __forceinline__ static void v_half_smem(const char* vb, int lane, int half,
+                                                       uint4* dst_stride32) {
+        constexpr uint32_t k_cap = static_cast<uint32_t>(kvf::f4::k_v_scale_cap) * 0x10001u;
+        const uint4 raw = *reinterpret_cast<const uint4*>(vb + (half * 32 + lane) * 16);
+        const uint4 vsv = *reinterpret_cast<const uint4*>(
+            vb + kvf::f4::v_scale_off(2 * (lane & 3), 4 * half));
+        const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+        const uint32_t sv[4] = {vsv.x, vsv.y, vsv.z, vsv.w};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            uint32_t h[4];
+            e2m1x8(w[e], h);
+            const uint32_t s0 = vclamp_u(__byte_perm(sv[e], 0u, 0x1404u) >> 1, k_cap);
+            const uint32_t s1 = vclamp_u(__byte_perm(sv[e], 0u, 0x3424u) >> 1, k_cap);
+            dst_stride32[e * 32] = make_uint4(hmul2_u(h[0], s0), hmul2_u(h[1], s0),
+                                              hmul2_u(h[2], s1), hmul2_u(h[3], s1));
+        }
     }
 };
 
@@ -1000,7 +1120,9 @@ __device__ __forceinline__ void attend_lb_block(const typename Codec::BlockRegs&
             mma_m16n8k16_f16(s[nn], a1, qfrag(nn, 2 * kk + 1, 0), qfrag(nn, 2 * kk + 1, 1));
         }
     }
-    const float2 ks = r.k_scale();
+    const float2 ks_raw = r.k_scale();
+    const float ks0 = ks_raw.x * Codec::k_score_scale;
+    const float ks1 = ks_raw.y * Codec::k_score_scale;
 #pragma unroll
     for (int nn = 0; nn < Ntn; ++nn) {
 #pragma unroll
@@ -1009,7 +1131,7 @@ __device__ __forceinline__ void attend_lb_block(const typename Codec::BlockRegs&
             const int row = 8 * nn + 2 * t4 + (v & 1);
             float sc = s[nn][v];
             if constexpr (Codec::k_key_offset != 0.0f) sc += st.qsum[nn][v & 1];
-            s[nn][v] = fix(key, row, sc * ((v >> 1) ? ks.y : ks.x) * Codec::k_score_scale);
+            s[nn][v] = fix(key, row, sc * ((v >> 1) ? ks1 : ks0));
         }
     }
     bool grow = false;
@@ -1022,7 +1144,7 @@ __device__ __forceinline__ void attend_lb_block(const typename Codec::BlockRegs&
 #pragma unroll
             for (int o = 4; o < 32; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
             const float mn = fmaxf(st.m[nn][h], mx);
-            fac[nn][h] = exp2f(st.m[nn][h] - mn);
+            fac[nn][h] = ex2_approx_ftz(st.m[nn][h] - mn);
             grow |= (mn > st.m[nn][h]);
             st.m[nn][h] = mn;
             st.l[nn][h] *= fac[nn][h];
@@ -1036,25 +1158,19 @@ __device__ __forceinline__ void attend_lb_block(const typename Codec::BlockRegs&
 #pragma unroll
                 for (int v = 0; v < 4; ++v) st.acc[dt][nn][v] *= fac[nn][v & 1];
     }
-    // Warp-register transpose of 16x8 FP16 P-tile from MMA D-fragment (key=gid+8*h, row=2*t4+r) to B-fragment (row=gid, key=2*t4+8*h+{0,1}).
-    const int src0 = (t4 << 3) | (gid >> 1);
-    const int src1 = src0 + 4;
-    const uint32_t sel = (gid & 1) ? 0x7632u : 0x5410u;
     uint32_t pb[Ntn][2];
 #pragma unroll
     for (int nn = 0; nn < Ntn; ++nn) {
-        const __half h0 = __float2half_rn(exp2f(s[nn][0] - st.m[nn][0]));
-        const __half h1 = __float2half_rn(exp2f(s[nn][1] - st.m[nn][1]));
-        const __half h2 = __float2half_rn(exp2f(s[nn][2] - st.m[nn][0]));
-        const __half h3 = __float2half_rn(exp2f(s[nn][3] - st.m[nn][1]));
-        st.l[nn][0] += __half2float(h0) + __half2float(h2);
-        st.l[nn][1] += __half2float(h1) + __half2float(h3);
-        const uint32_t p01 = u_of(__halves2half2(h0, h1));
-        const uint32_t p23 = u_of(__halves2half2(h2, h3));
-        pb[nn][0] = __byte_perm(__shfl_sync(0xFFFFFFFFu, p01, src0),
-                                __shfl_sync(0xFFFFFFFFu, p01, src1), sel);
-        pb[nn][1] = __byte_perm(__shfl_sync(0xFFFFFFFFu, p23, src0),
-                                __shfl_sync(0xFFFFFFFFu, p23, src1), sel);
+        const uint32_t p01 = pack_f16x2(ex2_approx_ftz(s[nn][0] - st.m[nn][0]),
+                                        ex2_approx_ftz(s[nn][1] - st.m[nn][1]));
+        const uint32_t p23 = pack_f16x2(ex2_approx_ftz(s[nn][2] - st.m[nn][0]),
+                                        ex2_approx_ftz(s[nn][3] - st.m[nn][1]));
+        const float2 f01 = unpack_f16x2(p01);
+        const float2 f23 = unpack_f16x2(p23);
+        st.l[nn][0] += f01.x + f23.x;
+        st.l[nn][1] += f01.y + f23.y;
+        pb[nn][0] = movmatrix_x1(p01);
+        pb[nn][1] = movmatrix_x1(p23);
     }
 #pragma unroll
     for (int dt = 0; dt < 8; ++dt) {
@@ -1069,12 +1185,14 @@ template <class Codec, class GateFn>
 __device__ __forceinline__ void write_lb_row(float (&x)[4], __nv_bfloat16* out,
                                              GateFn&& gate_logit, int lane) {
     unrotate_row(x, lane);
+    float y[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const int dim = 4 * lane + e;
-        out[dim] = __float2bfloat16_rn(
-            round_bf16(x[e] * Codec::k_out_scale) * (1.0f / (1.0f + expf(-gate_logit(dim)))));
+        y[e] = round_bf16(x[e] * Codec::k_out_scale) *
+               (1.0f / (1.0f + ex2_approx_ftz(-gate_logit(dim) * k_log2e)));
     }
+    reinterpret_cast<uint2*>(out)[lane] = make_uint2(pack_bf16x2(y[0], y[1]), pack_bf16x2(y[2], y[3]));
 }
 
 template <class Fn>
