@@ -1,0 +1,88 @@
+{
+  "id": "S0-02",
+  "machine": "workstation-4090-remote",
+  "gpu": "NVIDIA GeForce RTX 4090 (sm_89)",
+  "build": {
+    "targets": 241,
+    "status": "PASS",
+    "warnings": 0,
+    "ptxas_local_memory_spills": 0,
+    "perf_lint_violations": 0
+  },
+  "tests": {
+    "cpu": {
+      "passed": 19,
+      "failed": 0,
+      "skipped": 0,
+      "total": 19
+    },
+    "l0": {
+      "passed": 6,
+      "failed": 3,
+      "skipped": 0,
+      "total": 9,
+      "passed_targets": [
+        "kernels_attn_decode",
+        "kernels_attn_lb",
+        "kernels_head_sample",
+        "kernels_draft_block",
+        "kernels_vision_vit",
+        "kernels_bitlock"
+      ],
+      "boundary_tie_targets": {
+        "kernels_dense_gemv": "gates gated (g=3,m=4,h_shared=1): 8/27648 elem worst err/tol=2.060 (BF16 tie in intermediate gd[d]); all proj/gemv/dequant/quantize/mix/router/gates_out PASS",
+        "kernels_moe_experts": "3/99072 elem across nvfp4 up M=8 (1/73728, 1.013x), mxfp8 down M=8 (1/18432, 1.206x), bf16 down M=3 (1/6912, 1.217x) from intermediate BF16 midpoint ties; all q4_k/q8_0/wgemm/dequant/combine PASS",
+        "kernels_attn_prefill": "prefill full bf16 pos0=0 T=45: 1/138240 elem (1.397x, got -0.00396729 ref -0.00362707) from FP16 P*V cancellation; all fp8/sliding/split_1024_l2/ring/rel_logits PASS"
+      },
+      "tolerances_loosened": 0
+    },
+    "l1": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 1,
+      "total": 6,
+      "passed_targets": [
+        "model_layer",
+        "model_reuse",
+        "model_decode_graph",
+        "model_prefill",
+        "model_drafter"
+      ],
+      "skipped_targets": [
+        "model_vision (Inkling-2-Mini has no vision encoder)"
+      ],
+      "eager_vs_graph_bit_identical": true,
+      "reuse_tiers_verified": [
+        "none",
+        "extend",
+        "checkpoint",
+        "parked"
+      ]
+    },
+    "l2": {
+      "golden_330_status": "BLOCKED_MISSING_DATASET (tests/golden/model/manifest.json not present on workstation-4090-remote)",
+      "quality_dir_present": true,
+      "quality_prompts_count": 99,
+      "perf_warnings": 0,
+      "perf_line": "[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=OFF(bf16 dequant MMA) kv_format=k8v4",
+      "smoke_inkling2_plain_tok_s": {
+        "chat": 172.63,
+        "code": 173.64
+      },
+      "smoke_inkling2_dspark_tok_s": {
+        "chat": 181.9,
+        "chat_tok_per_verify": 1.54,
+        "code": 204.33,
+        "code_tok_per_verify": 2.03
+      },
+      "smoke_inkling2_plain_eq_dspark_greedy": true,
+      "smoke_caveling_dspark_tok_s": {
+        "chat": 184.33,
+        "chat_tok_per_verify": 1.66,
+        "code": 223.86,
+        "code_tok_per_verify": 2.13
+      }
+    }
+  },
+  "bitlock_file": "results/S0-02/bitlock_sm89.json"
+}

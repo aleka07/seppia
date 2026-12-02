@@ -252,8 +252,8 @@ struct State {
     std::size_t full_rows_bytes(int tokens) const;
     void save_checkpoint(void* dst_dev, Stream stream) const;
     void restore_checkpoint(const void* src_dev, Stream stream);
-    std::vector<ConstDeviceSpan> park_read_spans(int tokens) const;
-    std::vector<DeviceSpan> park_write_spans(int tokens);
+    std::vector<ConstDeviceSpan> park_read_spans(const void* ckpt_dev, int tokens) const;
+    std::vector<DeviceSpan> park_write_spans(void* ckpt_dev, int tokens);
 };
 
 struct Buffers {

@@ -303,11 +303,11 @@ void Runtime::restore_device_checkpoint() {
 }
 
 std::vector<ConstDeviceSpan> Runtime::park_read_spans(int tokens) const {
-    return state_->park_read_spans(tokens);
+    return state_->park_read_spans(ws_->borrow_checkpoint().ptr, tokens);
 }
 
 std::vector<DeviceSpan> Runtime::park_write_spans(int tokens) {
-    return state_->park_write_spans(tokens);
+    return state_->park_write_spans(ws_->borrow_checkpoint().ptr, tokens);
 }
 
 const float* Runtime::checkpoint_logits_dev() const noexcept {

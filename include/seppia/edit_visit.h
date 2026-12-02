@@ -28,8 +28,17 @@ struct Visit {
     float steer_alpha = 0.0f;
     AblationKind ablation = AblationKind::none;
 
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
     constexpr bool has_ablation() const noexcept { return ablation != AblationKind::none; }
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
     constexpr bool has_steer() const noexcept { return steer_vec != nullptr && steer_alpha != 0.0f; }
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
     constexpr bool is_active() const noexcept { return has_ablation() || has_steer(); }
 };
 

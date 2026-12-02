@@ -44,13 +44,17 @@ class DeviceArray {
     DeviceArray() noexcept = default;
     explicit DeviceArray(std::size_t n)
         : buf_(std::max<std::size_t>(n * sizeof(T), 16)), count_(n) {
-        if (n > 0) CUDA_CHECK(cudaMemset(buf_.data(), 0, n * sizeof(T)));
+        if (n > 0) {
+            CUDA_CHECK(cudaMemset(buf_.data(), 0, n * sizeof(T)));
+            cuda::sync_setup(nullptr);
+        }
     }
     explicit DeviceArray(std::span<const T> src)
         : buf_(std::max<std::size_t>(src.size() * sizeof(T), 16)), count_(src.size()) {
         if (!src.empty()) {
             CUDA_CHECK(cudaMemcpy(buf_.data(), src.data(), src.size() * sizeof(T),
                                   cudaMemcpyHostToDevice));
+            cuda::sync_setup(nullptr);
         }
     }
     explicit DeviceArray(const std::vector<T>& src) : DeviceArray(std::span<const T>(src)) {}
@@ -69,6 +73,7 @@ class DeviceArray {
         if (count_ > 0) {
             CUDA_CHECK(cudaMemcpy(buf_.data(), src.data(), count_ * sizeof(T),
                                   cudaMemcpyHostToDevice));
+            cuda::sync_setup(nullptr);
         }
     }
 
@@ -176,6 +181,22 @@ struct LockGen {
 
 inline float round_bf16_f32(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }
 inline double rbf(double x) noexcept { return static_cast<double>(round_bf16_f32(static_cast<float>(x))); }
+
+inline std::pair<double, double> bf16_tie_pair(double x) noexcept {
+    const double r = rbf(x);
+    const float xf = static_cast<float>(x);
+    uint32_t u = 0;
+    std::memcpy(&u, &xf, sizeof(u));
+    if ((u & 0x7FFFFFFFu) >= 0x7F800000u) return {r, r};
+    if (std::abs(static_cast<int>(u & 0xFFFFu) - 0x8000) > 16) return {r, r};
+    const uint32_t lo_bits = u & 0xFFFF0000u;
+    const uint32_t hi_bits = lo_bits + 0x00010000u;
+    float a = 0.0f;
+    float b = 0.0f;
+    std::memcpy(&a, &lo_bits, sizeof(a));
+    std::memcpy(&b, &hi_bits, sizeof(b));
+    return a <= b ? std::pair<double, double>{a, b} : std::pair<double, double>{b, a};
+}
 
 inline std::vector<uint16_t> to_bf16(std::span<const float> v) {
     std::vector<uint16_t> out(v.size());

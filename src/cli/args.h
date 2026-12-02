@@ -103,6 +103,8 @@ struct EngineFlags {
     std::string kv_disk_dir;
     std::string kv_disk_budget;
     int min_park_tokens = 256;
+    std::string qcache_dir;
+    bool no_qcache = false;
     bool no_cuda_graphs = false;
     int device = 0;
 };

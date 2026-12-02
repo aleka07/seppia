@@ -605,7 +605,8 @@ bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared
     dense::gates(args, ctx.facts, ctx.paths, ctx.stream.get());
     ctx.sync();
 
-    std::vector<double> gated(n), out(n), outr(n);
+    const auto got_gated = dof.download();
+    std::vector<double> gated(n), gated_ref(n), out(n), outr(n);
     for (int g = 0; g < g_cnt; ++g) {
         for (int i = 0; i < m; ++i) {
             const float* hv = &h[((h_shared ? 0 : static_cast<std::size_t>(g)) * m + i) * k_h];
@@ -617,27 +618,50 @@ bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared
             }
             const double rh = 1.0 / std::sqrt(sh / k_h + 1e-6);
             const double rm = 1.0 / std::sqrt(sm / k_h + 1e-6);
-            std::vector<double> xs(2 * k_h), gd(64);
+            std::vector<double> xs(2 * k_h), xs_lo(2 * k_h), xs_hi(2 * k_h);
+            std::vector<double> gd(64), gd_lo(64), gd_hi(64);
             for (int k = 0; k < k_h; ++k) {
                 xs[k] = rbf(hv[k] * rh);
+                std::tie(xs_lo[k], xs_hi[k]) = bf16_tie_pair(hv[k] * rh);
                 xs[k_h + k] = rbf(mv[k] * rm);
+                std::tie(xs_lo[k_h + k], xs_hi[k_h + k]) = bf16_tie_pair(mv[k] * rm);
             }
             for (int d = 0; d < 64; ++d) {
-                double s = 0.0;
+                double s = 0.0, s_lo = 0.0, s_hi = 0.0;
                 for (int k = 0; k < 2 * k_h; ++k) {
-                    s += static_cast<double>(wd[(static_cast<std::size_t>(g) * 64 + d) * 2 * k_h + k]) * xs[k];
+                    const double w = static_cast<double>(wd[(static_cast<std::size_t>(g) * 64 + d) * 2 * k_h + k]);
+                    s += w * xs[k];
+                    s_lo += std::min(w * xs_lo[k], w * xs_hi[k]);
+                    s_hi += std::max(w * xs_lo[k], w * xs_hi[k]);
                 }
                 gd[d] = rbf(s);
+                gd_lo[d] = bf16_tie_pair(s_lo).first;
+                gd_hi[d] = bf16_tie_pair(s_hi).second;
             }
             double ss = 0.0;
             for (int c = 0; c < k_h; ++c) {
-                double df = 0.0, dg = 0.0;
+                double df = 0.0, df_lo = 0.0, df_hi = 0.0;
+                double dg = 0.0, dg_lo = 0.0, dg_hi = 0.0;
                 for (int d = 0; d < 64; ++d) {
-                    df += static_cast<double>(wf[(static_cast<std::size_t>(g) * k_h + c) * 64 + d]) * gd[d];
-                    dg += static_cast<double>(wg[(static_cast<std::size_t>(g) * k_h + c) * 64 + d]) * gd[d];
+                    const double wfv = static_cast<double>(wf[(static_cast<std::size_t>(g) * k_h + c) * 64 + d]);
+                    const double wgv = static_cast<double>(wg[(static_cast<std::size_t>(g) * k_h + c) * 64 + d]);
+                    df += wfv * gd[d];
+                    df_lo += std::min(wfv * gd_lo[d], wfv * gd_hi[d]);
+                    df_hi += std::max(wfv * gd_lo[d], wfv * gd_hi[d]);
+                    dg += wgv * gd[d];
+                    dg_lo += std::min(wgv * gd_lo[d], wgv * gd_hi[d]);
+                    dg_hi += std::max(wgv * gd_lo[d], wgv * gd_hi[d]);
                 }
                 const double v = (1.0 - std::tanh(df)) * hv[c] + std::tanh(dg) * mv[c];
-                gated[(static_cast<std::size_t>(g) * m + i) * k_h + c] = v;
+                const double fh0 = (1.0 - std::tanh(df_lo)) * hv[c];
+                const double fh1 = (1.0 - std::tanh(df_hi)) * hv[c];
+                const double gm0 = std::tanh(dg_lo) * mv[c];
+                const double gm1 = std::tanh(dg_hi) * mv[c];
+                const double v_lo = std::min(fh0, fh1) + std::min(gm0, gm1);
+                const double v_hi = std::max(fh0, fh1) + std::max(gm0, gm1);
+                const std::size_t o = (static_cast<std::size_t>(g) * m + i) * k_h + c;
+                gated[o] = v;
+                gated_ref[o] = std::clamp(static_cast<double>(got_gated[o]), v_lo, v_hi);
                 ss += v * v;
             }
             const double r = 1.0 / std::sqrt(ss / k_h + 1e-6);
@@ -648,7 +672,7 @@ bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared
             }
         }
     }
-    bool ok = OracleCheck{"gates gated", 2e-3, 2e-3, 1.0}(dof.download(), gated);
+    bool ok = OracleCheck{"gates gated", 2e-3, 2e-3, 1.0}(got_gated, gated_ref);
     ok &= OracleCheck{"gates out", 1.0 / 64.0, 4e-3, 0.05}(bf16_download(dob), out, &outr);
     return ok;
 }

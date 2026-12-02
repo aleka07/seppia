@@ -1,0 +1,245 @@
+[0/2] Re-checking globbed directories...
+[1/2] Cleaning all built files...
+Cleaning... 241 files.
+[0/2] Re-checking globbed directories...
+[1/242] Building CXX object CMakeFiles/seppia_core_host.dir/src/core/host/tensor.cpp.o
+[2/242] Building CXX object CMakeFiles/seppia_core_cuda.dir/src/core/cuda/arena.cpp.o
+[3/242] Building CXX object CMakeFiles/seppia_core_host.dir/src/core/host/layout.cpp.o
+[4/242] Building CXX object CMakeFiles/seppia_core_host.dir/src/core/host/perf.cpp.o
+[5/242] Building CXX object CMakeFiles/seppia_core_cuda.dir/src/core/cuda/graph.cpp.o
+[6/242] Building CXX object CMakeFiles/seppia_core_host.dir/src/core/host/os.cpp.o
+[7/242] Building CXX object CMakeFiles/seppia_core_cuda.dir/src/core/cuda/heap.cpp.o
+[8/242] Building CXX object CMakeFiles/seppia_core_host.dir/src/core/host/log.cpp.o
+[9/242] Building CXX object third_party/spdlog/CMakeFiles/seppia_third_party_spdlog.dir/src/cfg.cpp.o
+[10/242] Building C object third_party/CMakeFiles/seppia_utf8proc.dir/utf8proc/utf8proc.c.o
+[11/242] Building CXX object CMakeFiles/seppia_core_host.dir/src/core/host/checkpoint.cpp.o
+[12/242] Linking C static library third_party/libseppia_utf8proc.a
+[13/242] Building CXX object third_party/spdlog/CMakeFiles/seppia_third_party_spdlog.dir/src/async.cpp.o
+[14/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/alpha_dec.c.o
+[15/242] Building CXX object third_party/spdlog/CMakeFiles/seppia_third_party_spdlog.dir/src/file_sinks.cpp.o
+[16/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/buffer_dec.c.o
+[17/242] Building CXX object third_party/spdlog/CMakeFiles/seppia_third_party_spdlog.dir/src/stdout_sinks.cpp.o
+[18/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/quant_dec.c.o
+[19/242] Building CXX object CMakeFiles/seppia_gpu_host.dir/src/gpu/host/profile.cpp.o
+[20/242] Building CXX object CMakeFiles/seppia_weights.dir/src/weights/policy.cpp.o
+[21/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/idec_dec.c.o
+[22/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/io_dec.c.o
+[23/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/frame_dec.c.o
+[24/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/tree_dec.c.o
+[25/242] Building CXX object CMakeFiles/seppia_core_cuda.dir/src/core/cuda/memory.cpp.o
+[26/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/demux/anim_decode.c.o
+[27/242] Building CXX object third_party/spdlog/CMakeFiles/seppia_third_party_spdlog.dir/src/color_sinks.cpp.o
+[28/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/alpha_processing_sse41.c.o
+[29/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/cpu.c.o
+[30/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/webp_dec.c.o
+[31/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/dec_clip_tables.c.o
+[32/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/vp8_dec.c.o
+[33/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/dec_sse41.c.o
+[34/242] Building CXX object CMakeFiles/seppia_tier_host.dir/src/tier/host/slab.cpp.o
+[35/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/demux/demux.c.o
+[36/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/alpha_processing.c.o
+[37/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/lossless_avx2.c.o
+[38/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/lossless_sse41.c.o
+[39/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/alpha_processing_sse2.c.o
+[40/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/filters.c.o
+[41/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dec/vp8l_dec.c.o
+[42/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/filters_sse2.c.o
+[43/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/rescaler.c.o
+[44/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/upsampling_sse41.c.o
+[45/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/rescaler_sse2.c.o
+[46/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/yuv_sse41.c.o
+[47/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/lossless_sse2.c.o
+[48/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/color_cache_utils.c.o
+[49/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/dec_sse2.c.o
+[50/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/dec.c.o
+[51/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/bit_reader_utils.c.o
+[52/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/lossless.c.o
+[53/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/filters_utils.c.o
+[54/242] Building CXX object CMakeFiles/seppia_edit_host.dir/src/edit/host/parser.cpp.o
+[55/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/random_utils.c.o
+[56/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/thread_utils.c.o
+[57/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/rescaler_utils.c.o
+[58/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/utils.c.o
+[59/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/huffman_utils.c.o
+[60/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/palette.c.o
+[61/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/utils/quant_levels_dec_utils.c.o
+[62/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/yuv_sse2.c.o
+[63/242] Building CXX object CMakeFiles/seppia_core_host.dir/src/core/host/gguf.cpp.o
+[64/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/upsampling_sse2.c.o
+[65/242] Building CXX object CMakeFiles/seppia_core_cuda.dir/src/core/cuda/uploader.cpp.o
+[66/242] Building CXX object CMakeFiles/seppia_kernels_blas.dir/src/kernels/blas/blas.cpp.o
+[67/242] Building CXX object third_party/llama-jinja/CMakeFiles/seppia_jinja.dir/jinja/utf8_support.cpp.o
+[68/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/yuv.c.o
+[69/242] Building CXX object third_party/llama-jinja/CMakeFiles/seppia_jinja.dir/jinja/unicode.cpp.o
+[70/242] Building CXX object third_party/spdlog/CMakeFiles/seppia_third_party_spdlog.dir/src/bundled_fmtlib_format.cpp.o
+[71/242] Building C object third_party/CMakeFiles/seppia_webp.dir/libwebp/src/dsp/upsampling.c.o
+[72/242] Building CXX object third_party/llama-jinja/CMakeFiles/seppia_jinja.dir/jinja/string.cpp.o
+[73/242] Building CXX object CMakeFiles/seppia_text.dir/src/text/unicode.cpp.o
+[74/242] Building CXX object CMakeFiles/seppia_image.dir/src/image/resize.cpp.o
+[75/242] Building CXX object CMakeFiles/seppia_image.dir/src/image/image.cpp.o
+[76/242] Building CXX object third_party/llama-jinja/CMakeFiles/seppia_jinja.dir/jinja/lexer.cpp.o
+[77/242] Building CXX object CMakeFiles/seppia_engine_host.dir/src/engine/host/fake.cpp.o
+[78/242] Building CXX object CMakeFiles/seppia_engine_host.dir/src/engine/host/options.cpp.o
+[79/242] Building CXX object third_party/llama-jinja/CMakeFiles/seppia_jinja.dir/jinja/json.cpp.o
+[80/242] Building CXX object third_party/spdlog/CMakeFiles/seppia_third_party_spdlog.dir/src/spdlog.cpp.o
+[81/242] Linking CXX static library third_party/spdlog/libseppia_third_party_spdlog.a
+[82/242] Linking C static library third_party/libseppia_webp.a
+[83/242] Building CXX object third_party/llama-jinja/CMakeFiles/seppia_jinja.dir/jinja/parser.cpp.o
+[84/242] Building CXX object CMakeFiles/seppia_engine_host.dir/src/engine/host/scheduler.cpp.o
+[85/242] Building CXX object CMakeFiles/seppia_text.dir/src/text/jinja.cpp.o
+[86/242] Building CXX object CMakeFiles/seppia_image.dir/src/image/stb_image_impl.cpp.o
+[87/242] Building CXX object CMakeFiles/seppia_text.dir/src/text/pyjson.cpp.o
+[88/242] Building CXX object CMakeFiles/seppia_model_host.dir/src/model/host/name_map.cpp.o
+[89/242] Building CXX object CMakeFiles/seppia_model_host.dir/src/model/host/nvfp4_reorder.cpp.o
+[90/242] Building CXX object CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/dispatch.cpp.o
+[91/242] Building CXX object third_party/llama-jinja/CMakeFiles/seppia_jinja.dir/jinja/runtime.cpp.o
+[92/242] Building CUDA object CMakeFiles/seppia_kernels_draft.dir/src/kernels/draft/accept.cu.o
+[93/242] Building CUDA object CMakeFiles/seppia_kernels_draft.dir/src/kernels/draft/attention.cu.o
+[94/242] Building CXX object CMakeFiles/seppia_core_host.dir/src/core/host/safetensors.cpp.o
+[95/242] Linking CXX static library libseppia_core_host.a
+[96/242] Linking CXX static library libseppia_core_cuda.a
+[97/242] Linking CXX static library libseppia_weights.a
+[98/242] Linking CXX static library libseppia_gpu_host.a
+[99/242] Building CUDA object CMakeFiles/seppia_kernels_draft.dir/src/kernels/draft/fold.cu.o
+[100/242] Linking CXX static library libseppia_tier_host.a
+[101/242] Linking CXX static library libseppia_edit_host.a
+[102/242] Building CXX object third_party/llama-jinja/CMakeFiles/seppia_jinja.dir/jinja/value.cpp.o
+[103/242] Linking CXX static library libseppia_kernels_blas.a
+[104/242] Linking CXX static library libseppia_image.a
+[105/242] Linking CXX static library libseppia_engine_host.a
+[106/242] Linking CXX static library third_party/llama-jinja/libseppia_jinja.a
+[107/242] Building CUDA object CMakeFiles/seppia_kernels_draft.dir/src/kernels/draft/markov.cu.o
+[108/242] Building CUDA object CMakeFiles/seppia_kernels_draft.dir/src/kernels/draft/block.cu.o
+[109/242] Building CXX object CMakeFiles/seppia_text.dir/src/text/chat.cpp.o
+[110/242] Building CXX object CMakeFiles/seppia_text.dir/src/text/tokenizer.cpp.o
+[111/242] Linking CXX static library libseppia_text.a
+[112/242] Building CUDA object CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/dequant.cu.o
+[113/242] Building CUDA object CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/route.cu.o
+[114/242] Building CUDA object CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill_lb.cu.o
+[115/242] Linking CXX static library libseppia_kernels_draft.a
+[116/242] Building CUDA object CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/rows.cu.o
+[117/242] Building CUDA object CMakeFiles/seppia_kernels_control.dir/src/kernels/control/ops.cu.o
+[118/242] Building CUDA object CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill.cu.o
+[119/242] Linking CXX static library libseppia_model_host.a
+[120/242] Linking CXX static library libseppia_kernels_control.a
+[121/242] Building CXX object CMakeFiles/seppia_gpu_cuda.dir/src/gpu/cuda/device.cpp.o
+[122/242] Building CUDA object CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/decode_m1.cu.o
+[123/242] Building CXX object CMakeFiles/seppia_draft_cuda.dir/src/draft/cuda/make.cpp.o
+[124/242] Building CUDA object CMakeFiles/seppia_kernels_head.dir/src/kernels/head/radix.cu.o
+[125/242] Building CUDA object CMakeFiles/seppia_kernels_vision.dir/src/kernels/vision/vision.cu.o
+[126/242] Linking CXX static library libseppia_kernels_vision.a
+[127/242] Building CUDA object CMakeFiles/seppia_kernels_head.dir/src/kernels/head/select.cu.o
+[128/242] Linking CXX static library libseppia_kernels_head.a
+[129/242] Building CXX object CMakeFiles/seppia_edit_cuda.dir/src/edit/cuda/load.cpp.o
+[130/242] Building CXX object CMakeFiles/seppia_tier_cuda.dir/src/tier/cuda/make.cpp.o
+[131/242] Building CXX object CMakeFiles/seppia_tier_cuda.dir/src/tier/cuda/host_ram.cpp.o
+[132/242] Building CXX object CMakeFiles/seppia_draft_cuda.dir/src/draft/cuda/dspark.cpp.o
+[133/242] Linking CXX static library libseppia_draft_cuda.a
+[134/242] Building CXX object CMakeFiles/seppia_model_cuda.dir/src/model/cuda/decoder.cpp.o
+[135/242] Generating serve/web_ui.h from web/index.html
+[136/242] Building CXX object CMakeFiles/seppia_model_cuda.dir/src/model/cuda/state.cpp.o
+[137/242] Building CUDA object CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o
+[138/242] Building CXX object CMakeFiles/seppia_model_cuda.dir/src/model/cuda/spec.cpp.o
+[139/242] Linking CXX static library libseppia_gpu_cuda.a
+[140/242] Linking CXX static library libseppia_tier_cuda.a
+[141/242] Building CXX object CMakeFiles/seppia_model_cuda.dir/src/model/cuda/prefill.cpp.o
+[142/242] Linking CXX static library libseppia_edit_cuda.a
+[143/242] Building CXX object CMakeFiles/seppia_model_cuda.dir/src/model/cuda/graphs.cpp.o
+[144/242] Building CXX object CMakeFiles/seppia_model_cuda.dir/src/model/cuda/vision.cpp.o
+[145/242] Building CXX object CMakeFiles/seppia_engine_cuda.dir/src/engine/cuda/validate.cpp.o
+[146/242] Building CXX object CMakeFiles/seppia_engine_cuda.dir/src/engine/cuda/session.cpp.o
+[147/242] Building CXX object CMakeFiles/seppia_model_cuda.dir/src/model/cuda/weights.cpp.o
+[148/242] Building CUDA object CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/up.cu.o
+[149/242] Building CXX object CMakeFiles/seppia.dir/src/cli/main.cpp.o
+[150/242] Building CXX object CMakeFiles/seppia_engine_cuda.dir/src/engine/cuda/live.cpp.o
+[151/242] Building CXX object CMakeFiles/seppia.dir/src/cli/banner.cpp.o
+[152/242] Building CUDA object CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/router.cu.o
+[153/242] Building CXX object CMakeFiles/test_design_headers.dir/tests/cpu/design_headers.cpp.o
+[154/242] Building CXX object CMakeFiles/seppia.dir/src/cli/args.cpp.o
+[155/242] Building CUDA object CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gates.cu.o
+[156/242] Building CXX object CMakeFiles/test_core_parse_math.dir/tests/cpu/core_parse_math.cpp.o
+[157/242] Building CXX object CMakeFiles/test_core_safetensors.dir/tests/cpu/core_safetensors.cpp.o
+[158/242] Building CXX object CMakeFiles/seppia_serve.dir/src/serve/openai.cpp.o
+[159/242] Building CXX object CMakeFiles/test_core_layout_pack.dir/tests/cpu/core_layout_pack.cpp.o
+[160/242] Building CXX object CMakeFiles/test_kv_math.dir/tests/cpu/kv_math.cpp.o
+[161/242] Building CXX object CMakeFiles/test_weights_policy.dir/tests/cpu/weights_policy.cpp.o
+[162/242] Building CXX object CMakeFiles/seppia.dir/src/cli/bench.cpp.o
+[163/242] Building CXX object CMakeFiles/test_core_gguf.dir/tests/cpu/core_gguf.cpp.o
+[164/242] Building CXX object CMakeFiles/test_gpu_profile.dir/tests/cpu/gpu_profile.cpp.o
+[165/242] Building CXX object CMakeFiles/seppia.dir/src/cli/forced.cpp.o
+[166/242] Building CXX object CMakeFiles/test_tier_host.dir/tests/cpu/tier_host.cpp.o
+[167/242] Building CXX object CMakeFiles/test_model_nvfp4_reorder.dir/tests/cpu/model_nvfp4_reorder.cpp.o
+[168/242] Building CXX object CMakeFiles/seppia.dir/src/cli/validate.cpp.o
+[169/242] Building CXX object CMakeFiles/test_edit_parser.dir/tests/cpu/edit_parser.cpp.o
+[170/242] Building CXX object CMakeFiles/seppia.dir/src/cli/serve.cpp.o
+[171/242] Building CXX object CMakeFiles/test_model_name_map.dir/tests/cpu/model_name_map.cpp.o
+[172/242] Building CXX object CMakeFiles/test_engine_options.dir/tests/cpu/engine_options.cpp.o
+[173/242] Building CXX object CMakeFiles/test_image_decode.dir/tests/cpu/image_decode.cpp.o
+[174/242] Building CXX object CMakeFiles/test_engine_scheduler.dir/tests/cpu/engine_scheduler.cpp.o
+[175/242] Building CXX object CMakeFiles/test_text_pyjson.dir/tests/cpu/text_pyjson.cpp.o
+[176/242] Building CXX object CMakeFiles/test_kernels_moe_experts.dir/tests/l0/kernels_moe_experts.cpp.o
+[177/242] Building CXX object CMakeFiles/test_kernels_attn_prefill.dir/tests/l0/kernels_attn_prefill.cpp.o
+[178/242] Building CXX object CMakeFiles/test_text_stream.dir/tests/cpu/text_stream.cpp.o
+[179/242] Building CXX object CMakeFiles/test_text_tokenizer.dir/tests/cpu/text_tokenizer.cpp.o
+[180/242] Building CXX object CMakeFiles/test_kernels_attn_lb.dir/tests/l0/kernels_attn_lb.cpp.o
+[181/242] Building CXX object CMakeFiles/test_kernels_dense_gemv.dir/tests/l0/kernels_dense_gemv.cpp.o
+[182/242] Building CXX object CMakeFiles/test_kernels_attn_decode.dir/tests/l0/kernels_attn_decode.cpp.o
+[183/242] Building CXX object CMakeFiles/test_kernels_head_sample.dir/tests/l0/kernels_head_sample.cpp.o
+[184/242] Building CXX object CMakeFiles/test_kernels_vision_vit.dir/tests/l0/kernels_vision_vit.cpp.o
+[185/242] Building CXX object CMakeFiles/test_model_decode_graph.dir/tests/l1/model_decode_graph.cpp.o
+[186/242] Building CXX object CMakeFiles/test_model_layer.dir/tests/l1/model_layer.cpp.o
+[187/242] Linking CXX executable test_design_headers
+[188/242] Linking CXX executable test_core_parse_math
+[189/242] Linking CXX executable test_core_safetensors
+[190/242] Building CXX object CMakeFiles/test_model_reuse.dir/tests/l1/model_reuse.cpp.o
+[191/242] Linking CXX executable test_core_gguf
+[192/242] Linking CXX executable test_core_layout_pack
+[193/242] Linking CXX executable test_weights_policy
+[194/242] Linking CXX executable test_kv_math
+[195/242] Linking CXX executable test_gpu_profile
+[196/242] Linking CXX executable test_tier_host
+[197/242] Linking CXX executable test_model_name_map
+[198/242] Linking CXX executable test_edit_parser
+[199/242] Building CXX object CMakeFiles/test_model_prefill.dir/tests/l1/model_prefill.cpp.o
+[200/242] Building CXX object CMakeFiles/test_kernels_draft_block.dir/tests/l0/kernels_draft_block.cpp.o
+[201/242] Linking CXX executable test_model_nvfp4_reorder
+[202/242] Linking CXX executable test_text_pyjson
+[203/242] Linking CXX executable test_engine_options
+[204/242] Linking CXX executable test_image_decode
+[205/242] Linking CXX executable test_text_tokenizer
+[206/242] Linking CXX executable test_text_stream
+[207/242] Linking CXX executable test_engine_scheduler
+[208/242] Linking CXX executable test_kernels_head_sample
+[209/242] Linking CXX executable test_kernels_draft_block
+[210/242] Linking CXX executable test_kernels_vision_vit
+[211/242] Building CXX object CMakeFiles/test_kernels_bitlock.dir/tests/l0/kernels_bitlock.cpp.o
+[212/242] Building CXX object CMakeFiles/seppia_serve.dir/src/serve/http.cpp.o
+[213/242] Building CXX object CMakeFiles/test_model_drafter.dir/tests/l1/model_drafter.cpp.o
+[214/242] Building CUDA object CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix.cu.o
+[215/242] Building CXX object CMakeFiles/seppia_serve.dir/src/serve/chat.cpp.o
+[216/242] Linking CXX static library libseppia_serve.a
+[217/242] Building CXX object CMakeFiles/test_model_vision.dir/tests/l1/model_vision.cpp.o
+[218/242] Building CXX object CMakeFiles/test_serve_stats_http.dir/tests/cpu/serve_stats_http.cpp.o
+[219/242] Linking CXX executable test_serve_stats_http
+[220/242] Building CUDA object CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/decode_tc.cu.o
+[221/242] Building CUDA object CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/wgemm.cu.o
+[222/242] Linking CXX static library libseppia_kernels_moe.a
+[223/242] Linking CXX executable test_kernels_moe_experts
+[224/242] Building CUDA object CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gemv.cu.o
+[225/242] Linking CXX static library libseppia_kernels_dense.a
+[226/242] Linking CXX executable test_kernels_dense_gemv
+[227/242] Building CUDA object CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/decode_lb.cu.o
+[228/242] Linking CXX static library libseppia_kernels_attn.a
+[229/242] Linking CXX static library libseppia_model_cuda.a
+[230/242] Linking CXX static library libseppia_engine_cuda.a
+[231/242] Linking CXX executable test_kernels_attn_lb
+[232/242] Linking CXX executable test_kernels_attn_decode
+[233/242] Linking CXX executable test_kernels_attn_prefill
+[234/242] Linking CXX executable test_kernels_bitlock
+[235/242] Linking CXX executable test_model_decode_graph
+[236/242] Linking CXX executable test_model_prefill
+[237/242] Linking CXX executable test_model_drafter
+[238/242] Linking CXX executable test_model_reuse
+[239/242] Linking CXX executable test_model_vision
+[240/242] Linking CXX executable test_model_layer
+[241/242] Linking CXX executable seppia

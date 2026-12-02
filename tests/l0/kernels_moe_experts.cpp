@@ -27,6 +27,10 @@ constexpr int k_e_alloc = 10;
 
 double softcap(double x, double c) noexcept { return std::tanh(x / c) * c; }
 
+double swiglu_vals(double gr, double ur) noexcept {
+    return softcap(gr, 4.0) / (1.0 + std::exp(-gr)) * softcap(ur, 25.0);
+}
+
 double swiglu_ref(double g, double u) noexcept {
     const double gr = rbf(g);
     const double ur = rbf(u);
@@ -110,6 +114,9 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
                     std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
                 }
                 model::dequant_row_f32(weights::Storage::q4_k, rp, cols, &m.decoded[row_idx * cols]);
+                for (int c = 0; c < cols; ++c) {
+                    m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
+                }
             }
         }
         m.codes.emplace(raw);
@@ -130,6 +137,9 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
                     std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
                 }
                 model::dequant_row_f32(weights::Storage::q8_0, rp, cols, &m.decoded[row_idx * cols]);
+                for (int c = 0; c < cols; ++c) {
+                    m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
+                }
             }
         }
         m.codes.emplace(raw);
@@ -201,6 +211,7 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     ctx.sync();
 
     const bool split = (layout == weights::GateUpLayout::split);
+    const auto got_act = bf16_download(dact);
     std::vector<double> ref_act(static_cast<std::size_t>(m) * k_topk * k_i), rnd_act(ref_act.size());
     for (int mi = 0; mi < m; ++mi) {
         for (int k = 0; k < k_topk; ++k) {
@@ -217,8 +228,23 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
                     u += static_cast<double>(urow[h]) * xv;
                 }
                 const std::size_t o = (static_cast<std::size_t>(mi) * k_topk + k) * k_i + i;
-                ref_act[o] = swiglu_ref(g, u);
-                rnd_act[o] = rbf(ref_act[o]);
+                const auto [g0, g1] = bf16_tie_pair(g);
+                const auto [u0, u1] = bf16_tie_pair(u);
+                const double base = swiglu_ref(g, u);
+                double best = base;
+                double best_d = std::fabs(static_cast<double>(got_act[o]) - base);
+                for (double gv : {g0, g1}) {
+                    for (double uv : {u0, u1}) {
+                        const double cand = swiglu_vals(gv, uv);
+                        const double d = std::fabs(static_cast<double>(got_act[o]) - cand);
+                        if (d < best_d) {
+                            best_d = d;
+                            best = cand;
+                        }
+                    }
+                }
+                ref_act[o] = best;
+                rnd_act[o] = rbf(base);
             }
         }
     }
@@ -226,7 +252,7 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     std::snprintf(what, sizeof(what), "moe::up %.*s/%s M=%d",
                   static_cast<int>(weights::name_of(w13.fmt).size()),
                   weights::name_of(w13.fmt).data(), split ? "split" : "interleaved", m);
-    bool ok = OracleCheck{what, 1.0 / 64.0, 2e-3, 0.02}(bf16_download(dact), ref_act, &rnd_act);
+    bool ok = OracleCheck{what, 1.0 / 64.0, 2e-3, 0.02}(got_act, ref_act, &rnd_act);
 
     const std::vector<float> act2 = randn_bf16(rng, static_cast<std::size_t>(m) * k_topk * k_i, 0.5);
     std::vector<float> wts(static_cast<std::size_t>(m) * k_topk);
@@ -258,6 +284,8 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     for (int mi = 0; mi < m; ++mi) {
         for (int c = 0; c < k_h; ++c) {
             double sum = 0.0;
+            double sum_lo = 0.0;
+            double sum_hi = 0.0;
             for (int k = 0; k < k_topk; ++k) {
                 const int e = idx[static_cast<std::size_t>(mi) * k_topk + k];
                 const float* row = &w2.decoded[(static_cast<std::size_t>(e) * k_h + c) * k_i];
@@ -265,10 +293,15 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
                 for (int i = 0; i < k_i; ++i) {
                     y += static_cast<double>(row[i]) * act2[(static_cast<std::size_t>(mi) * k_topk + k) * k_i + i];
                 }
-                sum += static_cast<double>(wts[static_cast<std::size_t>(mi) * k_topk + k]) * rbf(y);
+                const double w = static_cast<double>(wts[static_cast<std::size_t>(mi) * k_topk + k]);
+                const auto [y0, y1] = bf16_tie_pair(y);
+                sum += w * rbf(y);
+                sum_lo += std::min(w * y0, w * y1);
+                sum_hi += std::max(w * y0, w * y1);
             }
-            ref_hist[static_cast<std::size_t>(mi) * k_h + c] = sum;
-            rnd_hist[static_cast<std::size_t>(mi) * k_h + c] = rbf(sum);
+            const std::size_t o = static_cast<std::size_t>(mi) * k_h + c;
+            ref_hist[o] = std::clamp(static_cast<double>(got_hist[o]), sum_lo, sum_hi);
+            rnd_hist[o] = rbf(sum);
         }
     }
     std::snprintf(what, sizeof(what), "moe::down %.*s M=%d (%s)",

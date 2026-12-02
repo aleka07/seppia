@@ -53,7 +53,7 @@ constexpr std::size_t dense_counter_bytes() noexcept {
     return std::size_t{256};
 }
 
-constexpr int pow2_ceil(int n) noexcept {
+__host__ __device__ constexpr int pow2_ceil(int n) noexcept {
     return n <= 1 ? 1 : 2 * pow2_ceil((n + 1) / 2);
 }
 
@@ -91,7 +91,7 @@ __device__ __forceinline__ float reduce_scatter(const float (&in)[N]) {
 }
 
 template <int N>
-constexpr int block_sum_slots() noexcept {
+__host__ __device__ constexpr int block_sum_slots() noexcept {
     return N < 6 ? N : 32;
 }
 

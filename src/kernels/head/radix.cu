@@ -613,7 +613,7 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
                  "head::sample: invalid dimensions");
     if (rows == 0) return;
     SEPPIA_CHECK(logits != nullptr && out != nullptr, "head::sample: null pointer");
-    if (params.temperature <= 0.0f) {
+    if (params.temperature <= 0.0f || params.top_k == 1) {
         argmax(logits, rows, vocab, logits_stride_elems, out, ws, stream);
         return;
     }

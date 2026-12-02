@@ -99,7 +99,7 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
                          a.visit.ablation_detector != nullptr;
     const bool has_steer = a.visit.has_steer();
 
-    float4 s[Ns][k_mix_v], q[Q][k_mix_v], r4[k_mix_v], dt4[k_mix_v], st4[k_mix_v], g4[Q][k_mix_v];
+    float4 s[Ns][k_mix_v], q[Q][k_mix_v], r4[k_mix_v], g4[Q][k_mix_v];
     const float* bp[Ns > 1 ? Ns - 1 : 1];
 #pragma unroll
     for (int i = 0; i < Ns - 1; ++i) bp[i] = a.blocks[i];
@@ -112,8 +112,6 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
             for (int j = 0; j < Q; ++j) q[j][u] = ld4(a.queries + static_cast<std::size_t>(j) * k_h + ch(u));
         }
         r4[u] = has_abl ? ld4(a.visit.ablation_dir + ch(u)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        dt4[u] = has_det ? ld4(a.visit.ablation_detector + ch(u)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        st4[u] = has_steer ? ld4(a.visit.steer_vec + ch(u)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (a.out_bf16) {
 #pragma unroll
             for (int j = 0; j < Q; ++j) g4[j][u] = ld4(a.norm_w + static_cast<std::size_t>(j) * k_h + ch(u));
@@ -175,7 +173,8 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
             if (has_det) {
 #pragma unroll
                 for (int u = 0; u < k_mix_v; ++u) {
-                    float d[2] = {dot4(y[u], r4[u]), dot4(y[u], dt4[u])};
+                    const float4 dt = ld4(a.visit.ablation_detector + ch(u));
+                    float d[2] = {dot4(y[u], r4[u]), dot4(y[u], dt)};
                     mix_sum_part(d, red1, u);
                 }
                 float d[2];
@@ -213,8 +212,9 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
         const float sa = a.visit.steer_alpha;
 #pragma unroll
         for (int u = 0; u < k_mix_v; ++u) {
-            nw[u] = make_float4(nw[u].x + sa * st4[u].x, nw[u].y + sa * st4[u].y,
-                                nw[u].z + sa * st4[u].z, nw[u].w + sa * st4[u].w);
+            const float4 st = ld4(a.visit.steer_vec + ch(u));
+            nw[u] = make_float4(nw[u].x + sa * st.x, nw[u].y + sa * st.y,
+                                nw[u].z + sa * st.z, nw[u].w + sa * st.w);
         }
     }
 

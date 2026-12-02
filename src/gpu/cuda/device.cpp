@@ -4,7 +4,8 @@
 
 #include <cuda_runtime.h>
 
-#include <cstdio>
+#include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -24,7 +25,9 @@ Facts read(int device_index) {
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device_index));
 
     Facts f{};
-    std::snprintf(f.name.data(), f.name.size(), "%s", prop.name);
+    const std::size_t name_len = std::min(std::strlen(prop.name), f.name.size() - 1);
+    std::memcpy(f.name.data(), prop.name, name_len);
+    f.name[name_len] = '\0';
     f.cc_major = prop.major;
     f.cc_minor = prop.minor;
     f.sms = prop.multiProcessorCount;
@@ -66,8 +69,13 @@ Facts read(int device_index) {
     const int cc = f.cc();
     f.has_fp8 = (cc >= 89);
     f.has_pdl = (cc >= 90);
+
+#if CUDART_VERSION >= 13040
     f.has_l2_evict_first =
-        (cc >= 80 && f.cuda_runtime_version >= 12040 && f.cuda_driver_version >= 12040);
+        (cc >= 80 && f.cuda_runtime_version >= 13040 && f.cuda_driver_version >= 12040);
+#else
+    f.has_l2_evict_first = false;
+#endif
 
     int cluster_attr = 0;
 #if CUDART_VERSION >= 11080
@@ -76,8 +84,7 @@ Facts read(int device_index) {
         cluster_attr = 0;
     }
 #endif
-    // Consumer sm_120 reports ClusterLaunch=1 but caps portable cluster size at 1 CTA.
-    f.has_clusters = (cc >= 90 && cc != 120 && cluster_attr != 0);
+    f.has_clusters = (cc >= 90 && cluster_attr != 0);
 
 #if CUDART_VERSION >= 12080
     f.has_graph_conditionals =

@@ -29,6 +29,18 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
     return total;
 }
 
+__device__ __forceinline__ double block_sum_f64(double v, double* smem) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = v;
+    __syncthreads();
+    double total = 0.0;
+#pragma unroll
+    for (int w = 0; w < k_row_threads / 32; ++w) total += smem[w];
+    __syncthreads();
+    return total;
+}
+
 __device__ __forceinline__ void patch_position(int p, int cols, int& row, int& col) {
     const int tile = p >> 2;
     const int in = p & 3;
@@ -120,23 +132,28 @@ embed_kernel(const float* __restrict__ patches, const float* __restrict__ pos_ta
 __global__ void __launch_bounds__(k_row_threads)
 layernorm_kernel(const float* x, const float* __restrict__ w, const float* __restrict__ b,
                  void* out, bool out_fp32) {
-    __shared__ float smem[k_row_threads / 32];
+    __shared__ double smem[k_row_threads / 32];
     const int c = threadIdx.x * 4;
     const std::size_t off = static_cast<std::size_t>(blockIdx.x) * k_hidden + c;
     const float4 v = *reinterpret_cast<const float4*>(x + off);
-    const float mean = block_sum((v.x + v.y) + (v.z + v.w), smem) * (1.0f / k_hidden);
-    const float d0 = v.x - mean;
-    const float d1 = v.y - mean;
-    const float d2 = v.z - mean;
-    const float d3 = v.w - mean;
-    const float var = block_sum((d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3), smem) * (1.0f / k_hidden);
-    const float r = 1.0f / sqrtf(var + k_ln_eps);
+    const double mean =
+        block_sum_f64((static_cast<double>(v.x) + static_cast<double>(v.y)) +
+                          (static_cast<double>(v.z) + static_cast<double>(v.w)),
+                      smem) *
+        (1.0 / k_hidden);
+    const double d0 = static_cast<double>(v.x) - mean;
+    const double d1 = static_cast<double>(v.y) - mean;
+    const double d2 = static_cast<double>(v.z) - mean;
+    const double d3 = static_cast<double>(v.w) - mean;
+    const double var =
+        block_sum_f64((d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3), smem) * (1.0 / k_hidden);
+    const double r = 1.0 / sqrt(var + static_cast<double>(k_ln_eps));
     const float4 w4 = *reinterpret_cast<const float4*>(w + c);
     const float4 b4 = *reinterpret_cast<const float4*>(b + c);
-    const float y0 = d0 * r * w4.x + b4.x;
-    const float y1 = d1 * r * w4.y + b4.y;
-    const float y2 = d2 * r * w4.z + b4.z;
-    const float y3 = d3 * r * w4.w + b4.w;
+    const float y0 = static_cast<float>(d0 * r * static_cast<double>(w4.x) + static_cast<double>(b4.x));
+    const float y1 = static_cast<float>(d1 * r * static_cast<double>(w4.y) + static_cast<double>(b4.y));
+    const float y2 = static_cast<float>(d2 * r * static_cast<double>(w4.z) + static_cast<double>(b4.z));
+    const float y3 = static_cast<float>(d3 * r * static_cast<double>(w4.w) + static_cast<double>(b4.w));
     if (out_fp32) {
         *reinterpret_cast<float4*>(static_cast<float*>(out) + off) = make_float4(y0, y1, y2, y3);
     } else {

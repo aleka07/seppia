@@ -35,9 +35,14 @@ __device__ __forceinline__ ConvAt conv_at(int q) {
     return {3, v, c - 2 * k_k4 - k_h4, k_h4};
 }
 
-__device__ __forceinline__ float4* conv_row(float* const* conv, const ConvAt& a, int row) {
-    return reinterpret_cast<float4*>(conv[a.t]) + (static_cast<std::size_t>(a.v) * 3 + row) * a.cols +
-           a.c;
+template <class Ptr>
+__device__ __forceinline__ Ptr pick4(Ptr const (&p)[4], int t) {
+    return t == 0 ? p[0] : (t == 1 ? p[1] : (t == 2 ? p[2] : p[3]));
+}
+
+__device__ __forceinline__ float4* conv_row(float* const (&conv)[4], const ConvAt& a, int row) {
+    return reinterpret_cast<float4*>(pick4(conv, a.t)) +
+           (static_cast<std::size_t>(a.v) * 3 + row) * a.cols + a.c;
 }
 
 __device__ __forceinline__ uint4* ring_row(uint16_t* ring, int r, int slot) {
@@ -81,7 +86,14 @@ __global__ void copy_taps_bf16_kernel(const uint16_t* __restrict__ src, int rows
 __global__ void set_step_inputs_kernel(StepInputs in, int64_t* __restrict__ token,
                                        int64_t* __restrict__ pos) {
     const int i = threadIdx.x;
-    if (i < in.m) token[i] = in.tokens[i];
+    if (i < in.m) {
+        int64_t v = 0;
+#pragma unroll
+        for (int k = 0; k < k_max_decode_rows; ++k) {
+            if (k == i) v = in.tokens[k];
+        }
+        token[i] = v;
+    }
     if (i == 0) *pos = in.pos;
 }
 
@@ -209,7 +221,7 @@ __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, HistPtrs h
         const float4 x = src < 3
                              ? *conv_row(bk.conv, a, src)
                              : reinterpret_cast<const float4*>(
-                                   hist.p[a.t])[(static_cast<std::size_t>(a.v) * m + src - 3) * a.cols + a.c];
+                                   pick4(hist.p, a.t))[(static_cast<std::size_t>(a.v) * m + src - 3) * a.cols + a.c];
         *conv_row(st.conv, a, j) = x;
         return;
     }
