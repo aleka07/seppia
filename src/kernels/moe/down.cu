@@ -265,22 +265,70 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
 template <int k_fmt>
 void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                       const weights::Expert& expert, const float* conv_w, float* conv_state,
-                      float* out, float* conv_hist, const gpu::Facts& facts, bool evict_first,
-                      bool enable_pdl, Stream stream) {
+                      float* out, float* conv_hist, const Workspace& ws, const gpu::Facts& facts,
+                      bool evict_first, bool enable_pdl, Stream stream) {
     auto* w = static_cast<const uint8_t*>(expert.w2);
     auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
+    const bool small_sm_grid = facts.sms > 0 && facts.sms < 100;
     auto launch_evict = [&](auto evict_c) {
         constexpr l2::Evict k_evict = decltype(evict_c)::value;
         if (m == 1) {
             if constexpr (k_fmt == 0) {
-                CUDA_CHECK(pdl_launch(moe_down_m1_stream4_kernel<k_evict>, dim3(k_h / 4),
-                                      dim3(128), 0, stream, enable_pdl, act, idx, wts, w,
-                                      sc, wf, conv_w, conv_state, out, conv_hist));
+                if (small_sm_grid) {
+                    CUDA_CHECK(pdl_launch(moe_down_m1_stream4_pipe_kernel<k_evict>, dim3(k_h / 4),
+                                          dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc,
+                                          wf, conv_w, conv_state, out, conv_hist));
+                } else {
+                    CUDA_CHECK(pdl_launch(moe_down_m1_stream4_kernel<k_evict>, dim3(k_h / 4),
+                                          dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc,
+                                          wf, conv_w, conv_state, out, conv_hist));
+                }
             } else {
-                CUDA_CHECK(pdl_launch(moe_down_m1_warp_kernel<1, k_evict>, dim3(k_h / 8),
-                                      dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts, w,
-                                      sc, wf, conv_w, conv_state, out, conv_hist));
+                if (small_sm_grid) {
+                    CUDA_CHECK(pdl_launch(moe_down_m1_stream2_mxfp8_kernel<k_evict>, dim3(k_h / 2),
+                                          dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc,
+                                          conv_w, conv_state, out, conv_hist));
+                } else {
+                    CUDA_CHECK(pdl_launch(moe_down_m1_warp_kernel<1, k_evict>, dim3(k_h / 8),
+                                          dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts,
+                                          w, sc, wf, conv_w, conv_state, out, conv_hist));
+                }
+            }
+            return;
+        }
+        if (small_sm_grid) {
+            if constexpr (k_fmt == 0) {
+                if (m >= 5) {
+                    const int grid_n = std::max(k_down_tiles + 1, 2 * facts.sms);
+                    const int max_sharers = (grid_n + k_down_tiles - 1) / k_down_tiles + 1;
+                    const std::size_t need_scratch_bytes =
+                        static_cast<std::size_t>(k_down_tiles) *
+                        static_cast<std::size_t>(max_sharers) * static_cast<std::size_t>(m) *
+                        static_cast<std::size_t>(k_tile) * sizeof(float);
+                    const std::size_t need_counter_bytes =
+                        static_cast<std::size_t>(k_down_tiles) * sizeof(uint32_t);
+                    if (ws.scratch != nullptr && ws.counters != nullptr &&
+                        ws.scratch_bytes >= need_scratch_bytes &&
+                        ws.counter_bytes >= need_counter_bytes) {
+                        CUDA_CHECK(pdl_launch(moe_down_16_4wred_kernel<0, true, k_evict>,
+                                              dim3(grid_n), dim3(k_split_warps * 32), 0, stream,
+                                              false, act, idx, wts, w, sc, wf, m, conv_w,
+                                              conv_state, out, conv_hist,
+                                              static_cast<float*>(ws.scratch), ws.counters,
+                                              max_sharers));
+                        return;
+                    }
+                }
+                CUDA_CHECK(pdl_launch(moe_down_fused16_direct_kernel<0, k_evict>,
+                                      dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream,
+                                      enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state,
+                                      out, conv_hist));
+            } else {
+                CUDA_CHECK(pdl_launch(moe_down_16_4wred_kernel<1, false, k_evict>,
+                                      dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream,
+                                      enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state,
+                                      out, conv_hist, nullptr, nullptr, 1));
             }
             return;
         }
@@ -384,11 +432,11 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
     switch (fmt) {
         case weights::ExpertFormat::nvfp4:
             launch_down_fast<0>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                conv_hist_f32, facts, evict_first, enable_pdl, stream);
+                                conv_hist_f32, ws, facts, evict_first, enable_pdl, stream);
             return;
         case weights::ExpertFormat::mxfp8:
             launch_down_fast<1>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                conv_hist_f32, facts, evict_first, enable_pdl, stream);
+                                conv_hist_f32, ws, facts, evict_first, enable_pdl, stream);
             return;
         case weights::ExpertFormat::bf16:   run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::bf16>{}); return;
         case weights::ExpertFormat::fp8:    run_generic(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::fp8>{}); return;
