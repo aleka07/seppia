@@ -475,10 +475,11 @@ __global__ void __launch_bounds__(256)
     *reinterpret_cast<uint4*>(dst + std::size_t(r) * cols + col) = pack_bf16x8(out);
 }
 
-template <int K, int SplitK, int XInputs>
+template <int K, int SplitK, int XInputs, int M = k_block_tokens, bool DynamicRows = false>
 __global__ void __launch_bounds__(32 * SplitK)
     gemv_int4_g64_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ nibbles,
-                         const uint16_t* __restrict__ scales_f16, int rows,
+                         const uint16_t* __restrict__ scales_f16,
+                         const int32_t* __restrict__ active_rows_dev, int rows,
                          float* __restrict__ out) {
     constexpr int k_pairs = K / 128;
     constexpr int k_pairs_per_warp = k_pairs / SplitK;
@@ -494,14 +495,24 @@ __global__ void __launch_bounds__(32 * SplitK)
     const int g = lane >> 2;
     const int t = lane & 3;
     const int r0 = static_cast<int>(blockIdx.x) * 16;
+
+    pdl_wait();
+    int active = rows;
+    if constexpr (DynamicRows) {
+        active = active_rows_dev != nullptr ? min(*active_rows_dev, rows) : rows;
+        if (r0 >= active) return;
+    } else {
+        (void)active_rows_dev;
+    }
+
     const int ra = r0 + g;
     const int rb = r0 + g + 8;
-
     int x_idx = 0;
     if constexpr (XInputs > 1) {
         x_idx = r0 / (rows / XInputs);
     }
-    const uint16_t* xg = x + (std::size_t(x_idx) * k_block_tokens + g) * K;
+    const int gx = (M < 8 && g >= M) ? 0 : g;
+    const uint16_t* xg = x + (std::size_t(x_idx) * M + gx) * K;
     const uint8_t* wa = nibbles + std::size_t(ra) * k_row_bytes;
     const uint8_t* wb = nibbles + std::size_t(rb) * k_row_bytes;
     const uint32_t* sa_ptr =
@@ -513,7 +524,6 @@ __global__ void __launch_bounds__(32 * SplitK)
     const int p0 = warp * k_pairs_per_warp;
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    pdl_wait();
 #pragma unroll
     for (int pi = 0; pi < k_pairs_per_warp; ++pi) {
         const int pair = p0 + pi;
@@ -539,13 +549,15 @@ __global__ void __launch_bounds__(32 * SplitK)
     cs[warp][g + 8][2 * t + 1] = c[3];
     __syncthreads();
 
-    if (threadIdx.x < 128) {
+    if (threadIdx.x < M * 16) {
         const int m = threadIdx.x >> 4;
         const int r = threadIdx.x & 15;
-        float sum = 0.0f;
+        if (!DynamicRows || r0 + r < active) {
+            float sum = 0.0f;
 #pragma unroll
-        for (int w = 0; w < SplitK; ++w) sum += cs[w][r][m];
-        out[std::size_t(m) * rows + r0 + r] = sum;
+            for (int w = 0; w < SplitK; ++w) sum += cs[w][r][m];
+            out[std::size_t(m) * rows + r0 + r] = sum;
+        }
     }
 }
 
@@ -859,6 +871,16 @@ void quantize_int4_g64(const uint16_t* src_bf16, int rows, int cols, void* nibbl
     CUDA_CHECK(cudaGetLastError());
 }
 
+void quantize_int4_g64_at(const uint16_t* src_bf16, int dst_row, int count, int cols,
+                          const Int4Matrix& dst, Stream stream) {
+    if (count <= 0) return;
+    SEPPIA_CHECK(dst_row >= 0 && dst_row + count <= dst.rows && cols == dst.cols,
+                 "draft::quantize_int4_g64_at: bad slice");
+    auto* nib = static_cast<uint8_t*>(dst.nibbles) + std::size_t(dst_row) * (cols / 2);
+    auto* sc = dst.scales_f16 + std::size_t(dst_row) * (cols / k_int4_group);
+    quantize_int4_g64(src_bf16, count, cols, nib, sc, stream);
+}
+
 void dequant_int4_g64_rows(const Int4Matrix& w, int row0, int count, uint16_t* dst_bf16,
                            Stream stream) {
     if (count <= 0) return;
@@ -885,18 +907,19 @@ void gemv_int4_g64(const uint16_t* x_bf16, const Int4Matrix& w, float* out_f32, 
     SEPPIA_CHECK(w.scales_f16 != nullptr && out_f32 != nullptr, "draft::gemv_int4_g64: null ptr");
     const dim3 grid(static_cast<unsigned>(w.rows / 16));
     const auto* nib = static_cast<const uint8_t*>(w.nibbles);
+    const int32_t* no_active = nullptr;
     if (w.cols == 2304 && x_inputs == 1) {
         launch_pdl(gemv_int4_g64_kernel<2304, 6, 1>, grid, dim3(192), stream, enable_pdl, x_bf16,
-                   nib, w.scales_f16, w.rows, out_f32);
+                   nib, w.scales_f16, no_active, w.rows, out_f32);
     } else if (w.cols == 2304 && x_inputs == 3) {
         launch_pdl(gemv_int4_g64_kernel<2304, 6, 3>, grid, dim3(192), stream, enable_pdl, x_bf16,
-                   nib, w.scales_f16, w.rows, out_f32);
+                   nib, w.scales_f16, no_active, w.rows, out_f32);
     } else if (w.cols == 3072 && x_inputs == 1) {
         launch_pdl(gemv_int4_g64_kernel<3072, 8, 1>, grid, dim3(256), stream, enable_pdl, x_bf16,
-                   nib, w.scales_f16, w.rows, out_f32);
+                   nib, w.scales_f16, no_active, w.rows, out_f32);
     } else if (w.cols == 9216 && x_inputs == 1) {
         launch_pdl(gemv_int4_g64_kernel<9216, 12, 1>, grid, dim3(384), stream, enable_pdl, x_bf16,
-                   nib, w.scales_f16, w.rows, out_f32);
+                   nib, w.scales_f16, no_active, w.rows, out_f32);
     } else {
         SEPPIA_CHECK(false, "draft::gemv_int4_g64: unsupported K dimension");
     }
@@ -914,6 +937,20 @@ void gemv_int4_g64_silu(const uint16_t* x_bf16, const Int4Matrix& gate_up, uint1
     launch_pdl(gemv_int4_g64_silu_kernel<k_hidden, 6>, dim3(static_cast<unsigned>(inter / 16)),
                dim3(192), stream, enable_pdl, x_bf16, static_cast<const uint8_t*>(gate_up.nibbles),
                gate_up.scales_f16, inter, act_bf16);
+}
+
+void gemv_int4_g64_m7(const uint16_t* x_bf16, const Int4Matrix& w, const int32_t* active_rows_dev,
+                      int out_stride_cols, float* out_f32, Stream stream, bool enable_pdl) {
+    SEPPIA_CHECK(w.rows > 0 && (w.rows % 16) == 0 && w.cols == k_hidden &&
+                     out_stride_cols > 0 && out_stride_cols <= w.rows,
+                 "draft::gemv_int4_g64_m7: bad matrix shape");
+    require_aligned16(x_bf16, "draft::gemv_int4_g64_m7: x_bf16 must be 16B-aligned");
+    require_aligned16(w.nibbles, "draft::gemv_int4_g64_m7: nibbles must be 16B-aligned");
+    SEPPIA_CHECK(w.scales_f16 != nullptr && out_f32 != nullptr, "draft::gemv_int4_g64_m7: null ptr");
+    launch_pdl(gemv_int4_g64_kernel<k_hidden, 6, 1, k_gamma, true>,
+               dim3(static_cast<unsigned>(w.rows / 16)), dim3(192), stream, enable_pdl, x_bf16,
+               static_cast<const uint8_t*>(w.nibbles), w.scales_f16, active_rows_dev,
+               out_stride_cols, out_f32);
 }
 
 }  // namespace seppia::kernels::draft

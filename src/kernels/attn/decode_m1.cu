@@ -12,11 +12,11 @@ namespace {
 
 constexpr int k_od = k_d / k_cs;
 constexpr int k_u = 1;
-constexpr int k_kw = 8;
+constexpr int k_m1_nt = 128;
+constexpr int k_kw = k_m1_nt / 32;
 
 struct M1Params {
     const float* proj;
-    int proj_cols;
     int64_t cap;
     int log_scaling;
     const float* q_scale;
@@ -41,27 +41,16 @@ struct M1Params {
 struct M1Smem {
     static constexpr int k_rows = k_gqa;
     static constexpr int k_q = 0;
-    static constexpr int k_qs = k_q + k_gqa * k_d;
-    static constexpr int k_rel = k_qs + k_gqa * k_d;
-    static constexpr int k_rs = k_rel + k_gqa * k_rel_dim;
-    static constexpr int k_st = k_rs + k_gqa * k_rel_dim;
-    static constexpr int k_x = k_st + 3 * 2 * k_d;
-    static constexpr int k_w = k_x + 2 * k_d;
-    static constexpr int k_dyn = k_w + 2 * k_d * 4;
-    static constexpr int k_nkf = k_dyn + 2 * 4;
-    static constexpr int k_stage_end = k_nkf + 2 * k_d;
-
-    static constexpr int k_red_o = 0;
-    static constexpr int k_red_ml = k_red_o + k_nw * k_gqa * k_d;
-    static constexpr int k_merge_end = k_red_ml + k_nw * k_gqa * 2;
-    static constexpr int k_union_end = k_stage_end > k_merge_end ? k_stage_end : k_merge_end;
-
-    static constexpr int k_gate = (k_union_end + 3) & ~3;
-    static constexpr int k_sink = k_gate + k_rows * k_od;
+    static constexpr int k_rel = k_q + k_gqa * k_d;
+    static constexpr int k_sink = k_rel + k_gqa * k_rel_dim;
     static constexpr int k_nkv = (k_sink + k_rows + 3) & ~3;
     static constexpr int k_relp0 = k_nkv + k_d;
-    static constexpr int k_nst = k_relp0 + k_rel_dim * 8;
-    static constexpr int k_end = k_nst + 3 * 2 * k_d;
+    static constexpr int k_nst = k_relp0 + k_rel_dim;
+    static constexpr int k_gate = (k_nst + 3 * 2 * k_d + 3) & ~3;
+    static constexpr int k_red_o = (k_gate + k_rows * k_od + 3) & ~3;
+    static constexpr int k_red_ml = k_red_o + k_kw * k_gqa * k_d;
+    static constexpr int k_wmerge_sz = (k_kw * k_gqa * 2 > k_gqa * k_cs) ? (k_kw * k_gqa * 2) : (k_gqa * k_cs);
+    static constexpr int k_end = k_red_ml + k_wmerge_sz;
     static constexpr std::size_t k_bytes = static_cast<std::size_t>(k_end) * sizeof(float);
 };
 
@@ -84,7 +73,7 @@ struct M1Buf {
 };
 
 template <bool Full, bool F8, l2::Evict Evict>
-__global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
+__global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p) {
     static_assert(Full || !F8);
     using CacheT = std::conditional_t<F8, __nv_fp8_storage_t, __nv_bfloat16>;
     using KvVec = std::conditional_t<F8, uint2, uint4>;
@@ -109,32 +98,12 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
     const int cs = p.use_cluster ? p.cs : max(1, min(p.cs, ntiles <= 1 ? 1 : ntiles));
     if (rank >= cs) return;
     const bool owner = (rank == 0);
-    const int proj_cols = p.proj_cols;
     auto* const kc = static_cast<CacheT*>(p.k_cache);
     auto* const vc = static_cast<CacheT*>(p.v_cache);
 
-    for (int i = tid; i < k_gqa * k_d / 4; i += k_nt) {
-        cp_ca16(sm + L::k_qs + 4 * i, p.q_scale + g * k_gqa * k_d + 4 * i);
-    }
-    for (int i = tid; i < k_gqa * k_rel_dim / 4; i += k_nt) {
-        cp_ca16(sm + L::k_rs + 4 * i, p.r_scale + g * k_gqa * k_rel_dim + 4 * i);
-    }
-    if (owner) {
-        for (int i = tid; i < 2 * k_d; i += k_nt) {
-            const int kv = i / k_d;
-            const int q = i % k_d;
-            const float* w = kv ? p.v_conv : p.k_conv;
-            cp_ca16(sm + L::k_w + 4 * i,
-                    Full ? (w + (q / (k_d / 4)) * k_conv_c + g * k_d + 4 * (q % (k_d / 4)))
-                         : (w + (g * k_d + q) * 4));
-        }
-        for (int i = tid; i < k_rel_dim * 2; i += k_nt) {
-            cp_ca16(sm + L::k_relp0 + 4 * i, p.rel_proj + (i / 2) * k_rel_extent + 4 * (i % 2));
-        }
-    }
-
     const int stride = cs * k_tile;
-    const int c0 = rank * k_tile;
+    const int tile_rank = (cs > 1) ? (cs - 1 - rank) : 0;
+    const int c0 = tile_rank * k_tile;
     const uint64_t kvpol = l2::policy<Evict>();
 
     auto load_kv = [&](M1Buf<KvVec>& b, int base) {
@@ -153,7 +122,11 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
                     b.k[u] = l2::ld_kv<Evict>(kc + off, kvpol);
                     b.v[u] = l2::ld_kv<Evict>(vc + off, kvpol);
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
                 b.kp[u] = Full ? j : static_cast<int>(pdl_load_dep_i64(p.kpos + j));
+#else
+                b.kp[u] = Full ? j : static_cast<int>(__ldg(p.kpos + j));
+#endif
             }
         }
     };
@@ -180,109 +153,94 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
 
     pdl_wait_fenced(p.zero_opaque);
 
-    for (int i = tid; i < k_gqa * k_d / 4; i += k_nt) {
-        cp_ca16(sm + L::k_q + 4 * i, p.proj + g * k_gqa * k_d + 4 * i);
-    }
-    for (int i = tid; i < k_gqa * k_rel_dim / 4; i += k_nt) {
-        cp_ca16(sm + L::k_rel + 4 * i, p.proj + k_off_rel + g * k_gqa * k_rel_dim + 4 * i);
-    }
 #if __CUDA_ARCH__ >= 900
     if (p.use_cluster) {
-        for (int i = tid; i < k_gqa * k_od / 4; i += k_nt) {
+        for (int i = tid; i < k_gqa * k_od / 4; i += k_m1_nt) {
             const int row = i / (k_od / 4);
             const int part_i = i % (k_od / 4);
-            cp_ca16(sm + L::k_gate + 4 * i,
-                    p.proj + k_off_gate + (g * k_gqa + row) * k_d + rank * k_od + 4 * part_i);
+            *reinterpret_cast<float4*>(sm + L::k_gate + 4 * i) = __ldg(reinterpret_cast<const float4*>(
+                p.proj + k_off_gate + (g * k_gqa + row) * k_d + rank * k_od + 4 * part_i));
         }
     }
 #endif
-    for (int i = tid; i < k_gqa; i += k_nt) {
-        cp_ca4(sm + L::k_sink + i, p.proj + k_off_sink + g * k_gqa + i);
-    }
-    if (owner) {
-        for (int i = tid; i < 3 * 2 * k_d / 4; i += k_nt) {
-            const int j = i / (2 * k_d / 4);
-            const int kv = (i / (k_d / 4)) % 2;
-            const int q = i % (k_d / 4);
-            cp_ca16(sm + L::k_st + 4 * i, (kv ? p.conv_v : p.conv_k) + j * k_conv_c + g * k_d + 4 * q);
-        }
-        for (int i = tid; i < 2 * k_d / 4; i += k_nt) {
-            const int kv = (i / (k_d / 4)) % 2;
-            const int q = i % (k_d / 4);
-            cp_ca16(sm + L::k_x + 4 * i, p.proj + (kv ? k_off_v : k_off_k) + g * k_d + 4 * q);
-        }
-        if constexpr (Full) {
-            for (int i = tid; i < 2; i += k_nt) {
-                cp_ca16(sm + L::k_dyn + 4 * i, p.proj + (i ? k_off_vdyn : k_off_kdyn) + g * 4);
-            }
-        }
-    }
-    asm volatile("cp.async.wait_all;" ::: "memory");
-    __syncthreads();
 
-    if (warp < 2 * k_gqa) {
-        const int i = warp % k_gqa;
+    if (warp < k_gqa) {
         const float tau = log_scale_tau(p0, p.log_scaling != 0);
-        if (warp < k_gqa) {
-            auto* qa = reinterpret_cast<float4*>(sm + L::k_q + i * k_d) + lane;
-            float x[4];
-            q_post(x, *qa, reinterpret_cast<const float4*>(sm + L::k_qs + i * k_d)[lane], tau,
-                   p.log_scaling != 0);
-            *qa = make_float4(x[0] * k_q_scale, x[1] * k_q_scale, x[2] * k_q_scale, x[3] * k_q_scale);
-        } else {
-            float* ra = sm + L::k_rel + i * k_rel_dim + c;
-            const float y = rel_post(*ra * sm[L::k_rs + i * k_rel_dim + c], tau, p.log_scaling != 0);
-            __syncwarp();
-            if (half == 0) *ra = y;
-        }
+        const int i = warp;
+        const float4 qa =
+            __ldg(reinterpret_cast<const float4*>(p.proj + (g * k_gqa + i) * k_d) + lane);
+        const float4 qs =
+            __ldg(reinterpret_cast<const float4*>(p.q_scale + (g * k_gqa + i) * k_d) + lane);
+        float x[4];
+        q_post(x, qa, qs, tau, p.log_scaling != 0);
+        reinterpret_cast<float4*>(sm + L::k_q + i * k_d)[lane] =
+            make_float4(x[0] * k_q_scale, x[1] * k_q_scale, x[2] * k_q_scale, x[3] * k_q_scale);
+        if (lane == 0) sm[L::k_sink + i] = __ldg(p.proj + k_off_sink + g * k_gqa + i);
+        const float r = __ldg(p.proj + k_off_rel + (g * k_gqa + i) * k_rel_dim + c);
+        const float rs = __ldg(p.r_scale + (g * k_gqa + i) * k_rel_dim + c);
+        const float y = rel_post(r * rs, tau, p.log_scaling != 0);
+        if (half == 0) sm[L::k_rel + i * k_rel_dim + c] = y;
+        if (owner && i == 0 && half == 0) sm[L::k_relp0 + c] = __ldg(p.rel_proj + c * k_rel_extent);
     } else if (owner) {
-        const int kv = warp - 2 * k_gqa;
-        const float* const st_s = sm + L::k_st;
-        const float* const x_s = sm + L::k_x;
-        const float* const w_s = sm + L::k_w;
-        const float* const dyn_s = sm + L::k_dyn;
-        float* const nst_s = sm + L::k_nst;
-        float yf[4];
-        // Explicit __fadd_rn / __fmul_rn prevents FMA contraction so conv matches PyTorch bit-for-bit.
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int ch = 4 * lane + e;
-            float tap[4];
-            tap[0] = st_s[(0 * 2 + kv) * k_d + ch];
-            tap[1] = st_s[(1 * 2 + kv) * k_d + ch];
-            tap[2] = st_s[(2 * 2 + kv) * k_d + ch];
-            tap[3] = x_s[kv * k_d + ch];
-            float y;
+        for (int kv = 0; kv < 2; ++kv) {
+            const float* const conv_st = kv ? p.conv_v : p.conv_k;
+            const float* const conv_w = kv ? p.v_conv : p.k_conv;
+            const float4 s0 = __ldg(reinterpret_cast<const float4*>(conv_st + 0 * k_conv_c + g * k_d) + lane);
+            const float4 s1 = __ldg(reinterpret_cast<const float4*>(conv_st + 1 * k_conv_c + g * k_d) + lane);
+            const float4 s2 = __ldg(reinterpret_cast<const float4*>(conv_st + 2 * k_conv_c + g * k_d) + lane);
+            const float4 xv =
+                __ldg(reinterpret_cast<const float4*>(p.proj + (kv ? k_off_v : k_off_k) + g * k_d) + lane);
+            const float t0[4] = {s0.x, s0.y, s0.z, s0.w};
+            const float t1[4] = {s1.x, s1.y, s1.z, s1.w};
+            const float t2[4] = {s2.x, s2.y, s2.z, s2.w};
+            const float t3[4] = {xv.x, xv.y, xv.z, xv.w};
+            float dyn[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             if constexpr (Full) {
-                float o = 0.0f;
-#pragma unroll
-                for (int lag = 0; lag < 4; ++lag) {
-                    o = __fadd_rn(o, __fmul_rn(__fadd_rn(w_s[(kv * 4 + lag) * k_d + ch],
-                                                         dyn_s[kv * 4 + lag]),
-                                               tap[3 - lag]));
-                }
-                y = __fmul_rn(__fadd_rn(o, tap[3]), k_inv_3);
-            } else {
-                const float* wc = w_s + (kv * k_d + ch) * 4;
-                float o = __fmul_rn(wc[0], tap[0]);
-#pragma unroll
-                for (int j = 1; j < 4; ++j) o = __fadd_rn(o, __fmul_rn(wc[j], tap[j]));
-                y = __fmul_rn(__fadd_rn(o, tap[3]), k_inv_sqrt5);
+                const float4 dv =
+                    __ldg(reinterpret_cast<const float4*>(p.proj + (kv ? k_off_vdyn : k_off_kdyn) + g * 4));
+                dyn[0] = dv.x; dyn[1] = dv.y; dyn[2] = dv.z; dyn[3] = dv.w;
             }
-            yf[e] = round_bf16(y);
-            nst_s[(0 * 2 + kv) * k_d + ch] = tap[1];
-            nst_s[(1 * 2 + kv) * k_d + ch] = tap[2];
-            nst_s[(2 * 2 + kv) * k_d + ch] = tap[3];
-        }
-        const float ss = warp_reduce_sum(yf[0] * yf[0] + yf[1] * yf[1] + yf[2] * yf[2] + yf[3] * yf[3]);
-        const float f = kv_norm_factor(ss, kv == 1);
+            float yf[4];
+            // Explicit __fadd_rn / __fmul_rn prevents FMA contraction so conv matches PyTorch bit-for-bit.
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            yf[e] *= f;
-            if constexpr (F8) yf[e] = fp8x::e4m3_round(round_bf16(yf[e]));
+            for (int e = 0; e < 4; ++e) {
+                const int ch = 4 * lane + e;
+                const float tap[4] = {t0[e], t1[e], t2[e], t3[e]};
+                float y;
+                if constexpr (Full) {
+                    float o = 0.0f;
+#pragma unroll
+                    for (int lag = 0; lag < 4; ++lag) {
+                        o = __fadd_rn(o, __fmul_rn(__fadd_rn(__ldg(conv_w + lag * k_conv_c + g * k_d + ch),
+                                                             dyn[lag]),
+                                                   tap[3 - lag]));
+                    }
+                    y = __fmul_rn(__fadd_rn(o, tap[3]), k_inv_3);
+                } else {
+                    const float4 wc = __ldg(reinterpret_cast<const float4*>(conv_w + (g * k_d + ch) * 4));
+                    float o = __fmul_rn(wc.x, tap[0]);
+                    o = __fadd_rn(o, __fmul_rn(wc.y, tap[1]));
+                    o = __fadd_rn(o, __fmul_rn(wc.z, tap[2]));
+                    o = __fadd_rn(o, __fmul_rn(wc.w, tap[3]));
+                    y = __fmul_rn(__fadd_rn(o, tap[3]), k_inv_sqrt5);
+                }
+                yf[e] = round_bf16(y);
+            }
+            float* const nst_s = sm + L::k_nst;
+            reinterpret_cast<float4*>(nst_s + (0 * 2 + kv) * k_d)[lane] = s1;
+            reinterpret_cast<float4*>(nst_s + (1 * 2 + kv) * k_d)[lane] = s2;
+            reinterpret_cast<float4*>(nst_s + (2 * 2 + kv) * k_d)[lane] = xv;
+            const float ss = warp_reduce_sum(yf[0] * yf[0] + yf[1] * yf[1] + yf[2] * yf[2] + yf[3] * yf[3]);
+            const float f = kv_norm_factor(ss, kv == 1);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                yf[e] *= f;
+                if constexpr (F8) yf[e] = fp8x::e4m3_round(round_bf16(yf[e]));
+            }
+            reinterpret_cast<uint2*>(&s_nkv[kv][0][0])[lane] =
+                make_uint2(pack_bf16x2(yf[0], yf[1]), pack_bf16x2(yf[2], yf[3]));
         }
-        reinterpret_cast<uint2*>(&s_nkv[kv][0][0])[lane] =
-            make_uint2(pack_bf16x2(yf[0], yf[1]), pack_bf16x2(yf[2], yf[3]));
     }
     __syncthreads();
 
@@ -339,7 +297,7 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
             for (int u = 0; u < k_u; ++u) {
                 float rp = b.rp[u];
                 if (need[u] && dist[u] != b.dp[u]) {
-                    rp = is_new ? sm[L::k_relp0 + c * 8 + dist[u]]
+                    rp = is_new ? sm[L::k_relp0 + c]
                                 : __ldg(p.rel_proj + c * k_rel_extent + dist[u]);
                 }
 #pragma unroll
@@ -357,7 +315,7 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
                 if (!valid[u]) s[u][i] = -INFINITY;
                 mx = fmaxf(mx, s[u][i]);
             }
-            const float sc = exp2f(mrun[i] - mx);
+            const float sc = ex2_approx_ftz(mrun[i] - mx);
             mrun[i] = mx;
             lrun[i] *= sc;
 #pragma unroll
@@ -370,7 +328,7 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
             unpack8_kv(valid[u] ? b.v[u] : VecT{}, vf);
 #pragma unroll
             for (int i = 0; i < k_gqa; ++i) {
-                const float pu = exp2f(s[u][i] - mrun[i]);
+                const float pu = ex2_approx_ftz(s[u][i] - mrun[i]);
                 lrun[i] += pu;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc[i][e] = fmaf(pu, vf[e], acc[i][e]);
@@ -411,8 +369,8 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
         const float mo = __shfl_xor_sync(0xFFFFFFFFu, mrun[i], 16);
         const float lo = __shfl_xor_sync(0xFFFFFFFFu, lrun[i], 16);
         const float mx = fmaxf(mrun[i], mo);
-        const float f1 = exp2f(mrun[i] - mx);
-        const float f2 = exp2f(mo - mx);
+        const float f1 = ex2_approx_ftz(mrun[i] - mx);
+        const float f2 = ex2_approx_ftz(mo - mx);
         lrun[i] = lrun[i] * f1 + lo * f2;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -423,7 +381,6 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
 
     float* red_o = sm + L::k_red_o;
     float* red_ml = sm + L::k_red_ml;
-    __syncthreads();
     if (half == 0) {
 #pragma unroll
         for (int i = 0; i < k_gqa; ++i) {
@@ -439,7 +396,7 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
     __syncthreads();
 
     auto owner_writes = [&]() {
-        for (int idx = tid; idx < 2 * 16; idx += k_nt) {
+        for (int idx = tid; idx < 2 * 16; idx += k_m1_nt) {
             const int kv = idx / 16;
             const int c8 = idx % 16;
             const int row = Full ? p0 : (p0 & (k_window - 1));
@@ -455,41 +412,45 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
                 reinterpret_cast<uint4*>(dst)[c8] = u;
             }
         }
-        for (int idx = tid; idx < 3 * 2 * k_d; idx += k_nt) {
-            const int i = idx / (2 * k_d);
-            const int kv = (idx / k_d) % 2;
-            const int ch = idx % k_d;
-            (kv ? p.conv_v : p.conv_k)[i * k_conv_c + g * k_d + ch] = sm[L::k_nst + idx];
+        for (int idx = tid; idx < 3 * 2 * (k_d / 4); idx += k_m1_nt) {
+            const int i = idx / (2 * (k_d / 4));
+            const int kv = (idx / (k_d / 4)) % 2;
+            const int ch4 = idx % (k_d / 4);
+            reinterpret_cast<float4*>((kv ? p.conv_v : p.conv_k) + i * k_conv_c + g * k_d)[ch4] =
+                reinterpret_cast<const float4*>(sm + L::k_nst)[idx];
         }
         if (!Full && g == 0 && tid == 0) p.kpos[p0 & (k_window - 1)] = p0;
     };
 
     if (cs == 1) {
-        for (int idx = tid; idx < k_gqa * (k_d / 4); idx += k_nt) {
+        for (int idx = tid; idx < k_gqa * (k_d / 4); idx += k_m1_nt) {
             const int row = idx / (k_d / 4);
             const int d4 = idx % (k_d / 4);
             const float sink = sm[L::k_sink + row] * k_log2e;
             float mx = sink;
 #pragma unroll
             for (int k = 0; k < k_kw; ++k) mx = fmaxf(mx, red_ml[(k * k_gqa + row) * 2]);
-            float l = exp2f(sink - mx);
+            float l = ex2_approx_ftz(sink - mx);
             float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
             for (int k = 0; k < k_kw; ++k) {
                 const int w = k * k_gqa + row;
-                const float f = exp2f(red_ml[w * 2] - mx);
+                const float f = ex2_approx_ftz(red_ml[w * 2] - mx);
                 l += red_ml[w * 2 + 1] * f;
                 const float4 a = reinterpret_cast<const float4*>(red_o + w * k_d)[d4];
-                o.x += a.x * f; o.y += a.y * f; o.z += a.z * f; o.w += a.w * f;
+                o.x = fmaf(a.x, f, o.x);
+                o.y = fmaf(a.y, f, o.y);
+                o.z = fmaf(a.z, f, o.z);
+                o.w = fmaf(a.w, f, o.w);
             }
             const float inv_l = 1.0f / l;
             const int hq = g * k_gqa + row;
             const float4 gl = __ldcg(reinterpret_cast<const float4*>(
                 p.proj + k_off_gate + hq * k_d + 4 * d4));
-            const float y0 = round_bf16(o.x * inv_l) * (1.0f / (1.0f + expf(-gl.x)));
-            const float y1 = round_bf16(o.y * inv_l) * (1.0f / (1.0f + expf(-gl.y)));
-            const float y2 = round_bf16(o.z * inv_l) * (1.0f / (1.0f + expf(-gl.z)));
-            const float y3 = round_bf16(o.w * inv_l) * (1.0f / (1.0f + expf(-gl.w)));
+            const float y0 = round_bf16(o.x * inv_l) * sigmoid_fast(gl.x);
+            const float y1 = round_bf16(o.y * inv_l) * sigmoid_fast(gl.y);
+            const float y2 = round_bf16(o.z * inv_l) * sigmoid_fast(gl.z);
+            const float y3 = round_bf16(o.w * inv_l) * sigmoid_fast(gl.w);
             reinterpret_cast<uint2*>(p.out + hq * k_d)[d4] =
                 make_uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
         }
@@ -499,7 +460,7 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
     }
 
     float* part = p.part + static_cast<std::size_t>(g * cs + rank) * k_gqa * k_pstr;
-    for (int idx = tid; idx < k_gqa * (k_d / 4); idx += k_nt) {
+    for (int idx = tid; idx < k_gqa * (k_d / 4); idx += k_m1_nt) {
         const int row = idx / (k_d / 4);
         const int d4 = idx % (k_d / 4);
         float mx = k_neg_init;
@@ -510,10 +471,13 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
 #pragma unroll
         for (int k = 0; k < k_kw; ++k) {
             const int w = k * k_gqa + row;
-            const float f = exp2f(red_ml[w * 2] - mx);
+            const float f = ex2_approx_ftz(red_ml[w * 2] - mx);
             l += red_ml[w * 2 + 1] * f;
             const float4 a = reinterpret_cast<const float4*>(red_o + w * k_d)[d4];
-            o.x += a.x * f; o.y += a.y * f; o.z += a.z * f; o.w += a.w * f;
+            o.x = fmaf(a.x, f, o.x);
+            o.y = fmaf(a.y, f, o.y);
+            o.z = fmaf(a.z, f, o.z);
+            o.w = fmaf(a.w, f, o.w);
         }
         __stcg(reinterpret_cast<float4*>(part + row * k_pstr) + d4, o);
         if (d4 == 0) __stcg(reinterpret_cast<float2*>(part + row * k_pstr + k_d), make_float2(mx, l));
@@ -537,15 +501,15 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
             float mx = sink;
 #pragma unroll
             for (int q = 0; q < k_cs; ++q) mx = fmaxf(mx, ml[q].x);
-            float l = exp2f(sink - mx);
+            float l = ex2_approx_ftz(sink - mx);
             float a = 0.0f;
 #pragma unroll
             for (int q = 0; q < k_cs; ++q) {
-                const float f = exp2f(ml[q].x - mx);
+                const float f = ex2_approx_ftz(ml[q].x - mx);
                 l += ml[q].y * f;
-                a += ov[q] * f;
+                a = fmaf(ov[q], f, a);
             }
-            const float gate = 1.0f / (1.0f + expf(-sm[L::k_gate + tid]));
+            const float gate = sigmoid_fast(sm[L::k_gate + tid]);
             p.out[(g * k_gqa + row) * k_d + dim] = __float2bfloat16_rn(round_bf16(a / l) * gate);
         }
         if (owner) owner_writes();
@@ -566,22 +530,11 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
     if (tid == 0) p.counters[1 + g] = 0u;
 
     float* const w_merge = red_ml;
-    if (tid < k_gqa) {
-        const int row = tid;
+    if (tid < k_gqa * 16) {
+        const int row = tid >> 4;
         const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_gqa * k_pstr + row * k_pstr;
-        const float sink = sm[L::k_sink + row] * k_log2e;
-        float mx = sink;
-        for (int q = 0; q < cs; ++q) mx = fmaxf(mx, __ldcg(src + q * k_gqa * k_pstr + k_d));
-        float l = exp2f(sink - mx);
-        float* const wr = w_merge + row * k_cs;
-        for (int q = 0; q < cs; ++q) {
-            const float2 ql = __ldcg(reinterpret_cast<const float2*>(src + q * k_gqa * k_pstr + k_d));
-            const float f = exp2f(ql.x - mx);
-            wr[q] = f;
-            l += ql.y * f;
-        }
-        const float inv_l = 1.0f / l;
-        for (int q = 0; q < cs; ++q) wr[q] *= inv_l;
+        merge_split_weights_16(src, k_gqa * k_pstr, cs, tid & 15, sm[L::k_sink + row] * k_log2e,
+                               w_merge + row * k_cs);
     }
     __syncthreads();
 
@@ -602,16 +555,15 @@ __global__ void __launch_bounds__(k_nt, 2) decode_m1_kernel(const M1Params p) {
         const int hq = g * k_gqa + row;
         const float4 gl = __ldcg(reinterpret_cast<const float4*>(
             p.proj + k_off_gate + hq * k_d + 4 * d4));
-        const float y0 = round_bf16(o.x) * (1.0f / (1.0f + expf(-gl.x)));
-        const float y1 = round_bf16(o.y) * (1.0f / (1.0f + expf(-gl.y)));
-        const float y2 = round_bf16(o.z) * (1.0f / (1.0f + expf(-gl.z)));
-        const float y3 = round_bf16(o.w) * (1.0f / (1.0f + expf(-gl.w)));
+        const float y0 = round_bf16(o.x) * sigmoid_fast(gl.x);
+        const float y1 = round_bf16(o.y) * sigmoid_fast(gl.y);
+        const float y2 = round_bf16(o.z) * sigmoid_fast(gl.z);
+        const float y3 = round_bf16(o.w) * sigmoid_fast(gl.w);
         reinterpret_cast<uint2*>(p.out + hq * k_d)[d4] =
             make_uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
     }
     pdl_launch_dependents();
     if (owner) owner_writes();
-    (void)proj_cols;
 }
 
 template <bool Full, bool F8, l2::Evict Evict>
@@ -629,8 +581,9 @@ void launch_m1(const M1Params& p, bool use_cluster, bool use_pdl, cudaStream_t s
         cluster_attr_set = true;
     }
     cudaLaunchAttribute attrs[2]{};
-    const cudaLaunchConfig_t cfg =
+    cudaLaunchConfig_t cfg =
         make_attn_launch_config(M1Smem::k_bytes, stream, attrs, p.cs, use_cluster, use_pdl);
+    cfg.blockDim = dim3(k_m1_nt);
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, p));
 }
 
@@ -645,7 +598,6 @@ void decode_m1(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
 
     M1Params p{};
     p.proj = args.proj;
-    p.proj_cols = full ? k_proj_cols_full : k_proj_cols_sliding;
     p.cap = args.cache_rows;
     p.log_scaling = args.log_scaling ? 1 : 0;
     p.q_scale = args.q_scale;

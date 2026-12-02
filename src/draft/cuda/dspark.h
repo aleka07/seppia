@@ -25,9 +25,11 @@ class Dspark final : public Drafter {
     static constexpr int k_block = kernels::draft::k_block_tokens;
     static constexpr int k_gamma = kernels::draft::k_gamma;
     static constexpr int k_draft_ctx = 65536;
-    static constexpr int k_shortlist_rows = 32768;
-    static constexpr int k_context_rows = 16384;
+    static constexpr int k_shortlist_rows = 24576;
+    static constexpr int k_context_rows = 5120;
     static constexpr int k_logits_stride_elems = arch::k_vocab_padded;
+    static constexpr int k_suffix_buckets = 131072;
+    static constexpr int k_suffix_hist_cap = 524288;
 
     Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
            const std::filesystem::path& model_path, const SharedWeights& shared_weights,
@@ -108,6 +110,17 @@ class Dspark final : public Drafter {
     std::size_t checkpoint_total_bytes() const noexcept;
     void transfer_checkpoint(bool save, bool transfer_global, int token_len, Stream stream);
     Proposal make_proposal() const noexcept;
+    void bump_suffix_gen() noexcept;
+    float effective_min_confidence() const noexcept;
+    void suffix_reset() noexcept;
+    void suffix_index_at(int idx) noexcept;
+    void suffix_rebuild_index() noexcept;
+    void suffix_append(int start_pos, std::span<const int32_t> tokens);
+    void suffix_upload_bulk(int start_pos, std::span<const int32_t> tokens, bool reset_meta,
+                            Stream stream);
+    kernels::draft::SuffixCandidate suffix_lookup() const noexcept;
+    void sync_and_merge_suffix(int start_pos, std::span<const int32_t> tokens, bool do_merge,
+                               Stream stream);
 
     gpu::Facts facts_{};
     gpu::Paths paths_{};
@@ -144,6 +157,7 @@ class Dspark final : public Drafter {
     float* fold_s_ = nullptr;
     uint16_t* fold_b_ = nullptr;
     weights::Dense short_head_{};
+    kernels::draft::Int4Matrix short_i4_{};
     weights::Dense wkv_all_{};
     kernels::draft::Int4Matrix wkv_all_i4_{};
     kernels::draft::CtxLayers ctx_layers_{};
@@ -207,6 +221,22 @@ class Dspark final : public Drafter {
     int checkpoint_length_ = 0;
     bool has_checkpoint_ = false;
     bool checkpoint_clobbered_ = false;
+
+    struct SuffixSlot {
+        int32_t pos[4] = {-1, -1, -1, -1};
+        uint32_t gen[4] = {0, 0, 0, 0};
+    };
+
+    std::vector<int32_t> suffix_hist_;
+    std::vector<int32_t> checkpoint_suffix_hist_;
+    std::vector<SuffixSlot> suffix_tab4_;
+    std::vector<SuffixSlot> suffix_tab3_;
+    std::vector<SuffixSlot> suffix_tab2_;
+    uint32_t suffix_gen_ = 1;
+    int suffix_origin_pos_ = 0;
+    float last_temperature_ = 0.0f;
+    kernels::draft::GpuSuffixState gpu_suffix_{};
+    int32_t* suffix_stage_dev_ = nullptr;
 
     float min_confidence_ = 0.8f;
     kernels::draft::RoundInputs round_{};

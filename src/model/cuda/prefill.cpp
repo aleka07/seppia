@@ -1,6 +1,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/perf.h"
 #include "draft/host/shared.h"
 #include "kernels/attn/attn.h"
 #include "kernels/blas/blas.h"
@@ -615,8 +616,40 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             moe::topk(pf.router_logits, layer.router_bias, t_len, pf.idx, pf.wts, route_work.counts,
                       stream);
             moe::route(pf.idx, t_len, route_work, stream);
-            moe::wgemm_gate_up(layer.experts, pf.xm, t_len, route_work, pf.act, facts, stream);
-            moe::wgemm_down(layer.experts, pf.act, t_len, route_work, pf.down, facts, stream);
+            const std::size_t proj_scratch_bytes =
+                static_cast<std::size_t>(pf.max_chunk) * k_proj_rows_full * sizeof(uint16_t);
+            auto try_quantize_fp8 = [&](const uint16_t* src, int rows, int cols, uint8_t*& fp8_out,
+                                        float*& scales_out) -> bool {
+                constexpr std::size_t k_fp8_align_bytes = 256;
+                const std::size_t code_bytes =
+                    math::align_up(static_cast<std::size_t>(rows) * cols, k_fp8_align_bytes);
+                const std::size_t scale_bytes = static_cast<std::size_t>(rows) * sizeof(float);
+                if (code_bytes + scale_bytes > proj_scratch_bytes) return false;
+                fp8_out = reinterpret_cast<uint8_t*>(pf.proj);
+                scales_out = reinterpret_cast<float*>(fp8_out + code_bytes);
+                moe::quantize_fp8(src, rows, cols, fp8_out, scales_out, stream);
+                return true;
+            };
+            uint8_t* q_fp8 = nullptr;
+            float* q_scales = nullptr;
+            if (moe::wgemm_fp8_supported(layer.experts.w13_format, layer.experts.gate_up, true,
+                                         facts) &&
+                try_quantize_fp8(pf.xm, t_len, k_hidden, q_fp8, q_scales)) {
+                moe::wgemm_gate_up_fp8(layer.experts, q_fp8, q_scales, t_len, route_work, pf.act,
+                                       facts, stream);
+                perf::state().moe_mma.hit(true);
+            } else {
+                moe::wgemm_gate_up(layer.experts, pf.xm, t_len, route_work, pf.act, facts, stream);
+            }
+            if (moe::wgemm_fp8_supported(layer.experts.w2_format, weights::GateUpLayout::interleaved,
+                                         false, facts) &&
+                try_quantize_fp8(pf.act, t_len * k_top_k, k_inter, q_fp8, q_scales)) {
+                moe::wgemm_down_fp8(layer.experts, q_fp8, q_scales, t_len, route_work, pf.down,
+                                    facts, stream);
+                perf::state().moe_mma.hit(true);
+            } else {
+                moe::wgemm_down(layer.experts, pf.act, t_len, route_work, pf.down, facts, stream);
+            }
             moe::combine(pf.down, pf.wts, t_len, pf.moe_sum, stream);
             dense::static_conv(pf.moe_sum, k_hidden, t_len, k_hidden, layer.mlp_conv,
                                state.conv_mlp_at(v), pf.y2, stream);

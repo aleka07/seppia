@@ -54,6 +54,10 @@ unsigned blocks_for(int64_t items) noexcept {
     return static_cast<unsigned>((items + k_threads - 1) / k_threads);
 }
 
+bool is_aligned(const void* ptr, std::size_t align_bytes) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & (align_bytes - 1u)) == 0u;
+}
+
 struct StepInputs {
     int64_t tokens[k_max_decode_rows];
     int64_t pos;
@@ -64,8 +68,9 @@ struct HistPtrs {
     const float* p[4];
 };
 
-__global__ void f32_to_bf16_rows_kernel(const float* __restrict__ src, int rows, int cols,
-                                        uint16_t* __restrict__ dst, int64_t dst_stride) {
+__global__ void __launch_bounds__(k_threads)
+f32_to_bf16_rows_kernel(const float* __restrict__ src, int rows, int cols,
+                        uint16_t* __restrict__ dst, int64_t dst_stride) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<int64_t>(rows) * cols) return;
     const int64_t r = i / cols;
@@ -73,14 +78,34 @@ __global__ void f32_to_bf16_rows_kernel(const float* __restrict__ src, int rows,
     dst[r * dst_stride + c] = f32_to_bf16_bits(src[i]);
 }
 
-__global__ void copy_taps_bf16_kernel(const uint16_t* __restrict__ src, int rows, int cols,
-                                      int64_t src_stride, uint16_t* __restrict__ dst,
-                                      int64_t dst_stride) {
+__global__ void __launch_bounds__(k_threads)
+f32_to_bf16_rows_vec4_kernel(const float4* __restrict__ src, int cols4,
+                             uint2* __restrict__ dst, int64_t dst_stride4) {
+    const int c4 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c4 >= cols4) return;
+    const int64_t r = static_cast<int64_t>(blockIdx.y);
+    const float4 v = __ldg(src + r * cols4 + c4);
+    dst[r * dst_stride4 + c4] = make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
+}
+
+__global__ void __launch_bounds__(k_threads)
+copy_taps_bf16_kernel(const uint16_t* __restrict__ src, int rows, int cols,
+                      int64_t src_stride, uint16_t* __restrict__ dst,
+                      int64_t dst_stride) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<int64_t>(rows) * cols) return;
     const int64_t r = i / cols;
     const int64_t c = i % cols;
     dst[r * dst_stride + c] = src[r * src_stride + c];
+}
+
+__global__ void __launch_bounds__(k_threads)
+copy_taps_bf16_vec8_kernel(const uint4* __restrict__ src, int cols8, int64_t src_stride8,
+                           uint4* __restrict__ dst, int64_t dst_stride8) {
+    const int c8 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c8 >= cols8) return;
+    const int64_t r = static_cast<int64_t>(blockIdx.y);
+    dst[r * dst_stride8 + c8] = __ldg(src + r * src_stride8 + c8);
 }
 
 __global__ void set_step_inputs_kernel(StepInputs in, int64_t* __restrict__ token,
@@ -102,10 +127,11 @@ __global__ void update_token_slot_kernel(const int32_t* __restrict__ token_src, 
     token[slot_index] = static_cast<int64_t>(*token_src);
 }
 
-__global__ void chain_advance_kernel(const int32_t* __restrict__ sampled,
-                                     int64_t* __restrict__ token, int64_t* __restrict__ pos,
-                                     int position, volatile int32_t* host_token, StatePtrs st,
-                                     StepUndo undo) {
+__global__ void __launch_bounds__(k_threads)
+chain_advance_kernel(const int32_t* __restrict__ sampled,
+                     int64_t* __restrict__ token, int64_t* __restrict__ pos,
+                     int position, volatile int32_t* host_token, StatePtrs st,
+                     StepUndo undo) {
     const int i = blockIdx.x * k_threads + threadIdx.x;
     if (i == 0) {
         const int32_t t = *sampled;
@@ -137,7 +163,8 @@ __global__ void chain_advance_kernel(const int32_t* __restrict__ sampled,
     }
 }
 
-__global__ void chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
+__global__ void __launch_bounds__(k_threads)
+chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
     const int i = blockIdx.x * k_threads + threadIdx.x;
     const int slot = position % k_sliding_window;
     if (i < k_conv_vecs) {
@@ -171,8 +198,9 @@ __global__ void chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
     }
 }
 
-__global__ void verify_save_kernel(StatePtrs st, VerifyBackup bk,
-                                   const int64_t* __restrict__ pos_dev, int pos_host, int m) {
+__global__ void __launch_bounds__(k_threads)
+verify_save_kernel(StatePtrs st, VerifyBackup bk,
+                   const int64_t* __restrict__ pos_dev, int pos_host, int m) {
     const int i = blockIdx.x * k_threads + threadIdx.x;
     if (i < 2 * k_conv_vecs) {
         const int row = 1 + i / k_conv_vecs;
@@ -207,10 +235,11 @@ __global__ void verify_save_kernel(StatePtrs st, VerifyBackup bk,
     }
 }
 
-__global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, HistPtrs hist,
-                                       const int64_t* __restrict__ pos_dev, int pos_host,
-                                       const int32_t* __restrict__ accepted_dev, int commit_host,
-                                       int m) {
+__global__ void __launch_bounds__(k_threads)
+verify_rollback_kernel(StatePtrs st, VerifyBackup bk, HistPtrs hist,
+                       const int64_t* __restrict__ pos_dev, int pos_host,
+                       const int32_t* __restrict__ accepted_dev, int commit_host,
+                       int m) {
     const int commit = accepted_dev != nullptr ? (*accepted_dev + 1) : commit_host;
     if (commit >= m) return;
     const int i = blockIdx.x * k_threads + threadIdx.x;
@@ -335,8 +364,17 @@ void f32_to_bf16_rows(const float* src, int rows, int cols, uint16_t* dst_bf16,
     const int64_t n = static_cast<int64_t>(rows) * cols;
     if (n == 0) return;
     SEPPIA_CHECK(src != nullptr && dst_bf16 != nullptr, "control::f32_to_bf16_rows: null pointer");
-    f32_to_bf16_rows_kernel<<<blocks_for(n), k_threads, 0, stream>>>(src, rows, cols, dst_bf16,
-                                                                     dst_stride_elems);
+    if ((cols & 3) == 0 && (dst_stride_elems & 3) == 0 &&
+        is_aligned(src, 16) && is_aligned(dst_bf16, 8)) {
+        const int cols4 = cols >> 2;
+        const dim3 grid(blocks_for(cols4), static_cast<unsigned>(rows));
+        f32_to_bf16_rows_vec4_kernel<<<grid, k_threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(src), cols4, reinterpret_cast<uint2*>(dst_bf16),
+            dst_stride_elems >> 2);
+    } else {
+        f32_to_bf16_rows_kernel<<<blocks_for(n), k_threads, 0, stream>>>(src, rows, cols, dst_bf16,
+                                                                         dst_stride_elems);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -348,8 +386,17 @@ void copy_taps_bf16(const uint16_t* src_bf16, int rows, int cols, int64_t src_st
     if (n == 0) return;
     SEPPIA_CHECK(src_bf16 != nullptr && dst_bf16 != nullptr,
                  "control::copy_taps_bf16: null pointer");
-    copy_taps_bf16_kernel<<<blocks_for(n), k_threads, 0, stream>>>(
-        src_bf16, rows, cols, src_stride_elems, dst_bf16, dst_stride_elems);
+    if ((cols & 7) == 0 && (src_stride_elems & 7) == 0 && (dst_stride_elems & 7) == 0 &&
+        is_aligned(src_bf16, 16) && is_aligned(dst_bf16, 16)) {
+        const int cols8 = cols >> 3;
+        const dim3 grid(blocks_for(cols8), static_cast<unsigned>(rows));
+        copy_taps_bf16_vec8_kernel<<<grid, k_threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(src_bf16), cols8, src_stride_elems >> 3,
+            reinterpret_cast<uint4*>(dst_bf16), dst_stride_elems >> 3);
+    } else {
+        copy_taps_bf16_kernel<<<blocks_for(n), k_threads, 0, stream>>>(
+            src_bf16, rows, cols, src_stride_elems, dst_bf16, dst_stride_elems);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
