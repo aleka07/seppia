@@ -1306,6 +1306,9 @@ void Dspark::bump_suffix_gen() noexcept {
 void Dspark::suffix_reset() noexcept {
     suffix_hist_.clear();
     suffix_origin_pos_ = 0;
+    has_last_suffix_ = false;
+    suffix_ema_ = 0.5f;
+    suffix_streak_ = 0;
     bump_suffix_gen();
 }
 
@@ -1336,6 +1339,9 @@ void Dspark::suffix_index_at(int idx) noexcept {
 }
 
 void Dspark::suffix_rebuild_index() noexcept {
+    has_last_suffix_ = false;
+    suffix_ema_ = 0.5f;
+    suffix_streak_ = 0;
     bump_suffix_gen();
     const int n = static_cast<int>(suffix_hist_.size());
     for (int i = 1; i < n; ++i) suffix_index_at(i);
@@ -1448,6 +1454,19 @@ void Dspark::suffix_upload_bulk(int start_pos, std::span<const int32_t> tokens, 
 
 void Dspark::sync_and_merge_suffix(int start_pos, std::span<const int32_t> tokens, bool do_merge,
                                    Stream stream) {
+    if (has_last_suffix_ && !tokens.empty()) {
+        const int checked = std::min<int>(static_cast<int>(tokens.size()), last_suffix_cand_.count);
+        int hits = 0;
+        while (hits < checked &&
+               sanitize_token_id(tokens[static_cast<std::size_t>(hits)]) ==
+                   last_suffix_cand_.tokens[hits]) {
+            ++hits;
+        }
+        const float rate = checked > 0 ? static_cast<float>(hits) / static_cast<float>(checked) : 0.0f;
+        suffix_ema_ = 0.7f * suffix_ema_ + 0.3f * rate;
+        suffix_streak_ = hits >= 1 ? std::min(suffix_streak_ + 1, 8) : 0;
+        has_last_suffix_ = false;
+    }
     suffix_append(start_pos, tokens);
     kd::SmallTokens small{};
     small.start_pos = start_pos;
@@ -1456,7 +1475,14 @@ void Dspark::sync_and_merge_suffix(int start_pos, std::span<const int32_t> token
         small.tokens[i] = sanitize_token_id(tokens[static_cast<std::size_t>(i)]);
     }
     const bool merge_now = do_merge && (last_temperature_ <= 0.0f);
-    const kd::SuffixCandidate cand = merge_now ? suffix_lookup() : kd::SuffixCandidate{};
+    kd::SuffixCandidate cand = merge_now ? suffix_lookup() : kd::SuffixCandidate{};
+    if (merge_now) {
+        cand.allow_upgrade = (suffix_ema_ >= 0.45f || suffix_streak_ >= 1) ? 1 : 0;
+        if (cand.count > 0 && cand.match_len >= 3) {
+            last_suffix_cand_ = cand;
+            has_last_suffix_ = true;
+        }
+    }
     kd::hybrid_merge(gpu_suffix_, small, suffix_gen_, cand, merge_now, params_, tokens_, conf_,
                      effective_min_confidence(), stream, enable_pdl_);
 }

@@ -104,6 +104,7 @@ struct SuffixCandidate {
     int32_t tokens[k_gamma] = {};
     int32_t count = 0;
     int32_t match_len = 0;
+    int32_t allow_upgrade = 0;
 };
 
 struct GpuSuffixSlot {
