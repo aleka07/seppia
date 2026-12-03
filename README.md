@@ -38,76 +38,84 @@ All measurements ran on idle NVIDIA RTX 4090 and RTX 3090 GPUs serving `Inkling-
 
 ### RTX 4090 vs RTX 3090 Headline Throughput
 
-Measured with `llm-serving-bench v3.3` at `ctx=512,000` for 4K to 500K runs and `ctx=1,000,256` for the native 1M run, using identical token budgets across both GPUs.
+Measured with `llm-serving-bench v3.3` using `dense=int8` at `ctx=512,000` for 4K to 500K runs and `ctx=1,000,256` for the native 1M run, with identical token budgets across both 24 GB GPUs.
 
-| Workload | Mode | RTX 4090 Decode | RTX 4090 TTFT / VRAM | RTX 3090 Decode | RTX 3090 TTFT / VRAM |
+| Workload | Mode | RTX 4090 tok/s | RTX 4090 TTFT / VRAM | RTX 3090 tok/s | RTX 3090 TTFT / VRAM |
 |---|---|---:|---:|---:|---:|
-| Short + Code, 80 prompts | Stock DSpark, `tq4` | `293.7 tok/s` | `44.4 ms` median | `230.8 tok/s` | `65.7 ms` median |
-| HumanEval, 20 prompts | Stock DSpark, `tq4` | `345.2 tok/s` | `47.6 ms` median | `266.7 tok/s` | `73.5 ms` median |
-| Agent, 3 sessions, 24 turns | Stock DSpark, `tq4` | `317.7 tok/s` | `80.6 ms` follow-up | `232.7 tok/s` | `164.0 ms` follow-up |
-| 500K Long, `tokens=256` | Stock DSpark, `k8v4` | `173.1 tok/s` | `23,839 MiB` | `139.9 tok/s` | `24,039 MiB` |
-| 500K Plain, `--drafter none` | `k8v4` | `87.3 tok/s` | `23,587 MiB` | `71.5 tok/s` | `23,545 MiB` |
-| 500K Plain, `--drafter none` | `tq4` | `107.6 tok/s` | `21,587 MiB` | `85.9 tok/s` | `21,545 MiB` |
-| 500K Plain, `--drafter none` | `tq3` | `122.3 tok/s` | `20,595 MiB` | `94.7 tok/s` | `20,553 MiB` |
-| 1M Native Context, 802K depth | Plain `tq3`, `ctx=1,000,256` | `98.1 tok/s` | `23,523 MiB` | `75.9 tok/s` | `23,481 MiB` |
+| Short + Code, 80 prompts | Stock DSpark, `tq4` | **293.7** | 44.4 ms median | **230.8** | 65.7 ms median |
+| HumanEval, 20 prompts | Stock DSpark, `tq4` | **345.2** | 47.6 ms median | **266.7** | 73.5 ms median |
+| Agent, 3 sessions, 24 turns | Stock DSpark, `tq4` | **317.7** | 80.6 ms follow-up | **232.7** | 164.0 ms follow-up |
+| 500K Long, `tokens=256` | Stock DSpark, `k8v4` | **173.1** | 23,839 MiB | **139.9** | 24,039 MiB |
+| 500K Plain, `--drafter none` | `k8v4` | 87.3 | 23,587 MiB | 71.5 | 23,545 MiB |
+| 500K Plain, `--drafter none` | `tq4` | 107.6 | 21,587 MiB | 85.9 | 21,545 MiB |
+| 500K Plain, `--drafter none` | `tq3` | **122.3** | 20,595 MiB | **94.7** | 20,553 MiB |
+| 1M Native Context, 802K depth | Plain `tq3`, `ctx=1,000,256` | **98.1** | 23,523 MiB | **75.9** | 23,481 MiB |
 
-On RTX 3090, the full `--suite v3` run with stock DSpark and `k8v4` reaches `231.0 tok/s` on Short + Code, `272.3 tok/s` on HumanEval, `235.4 tok/s` on Agent, and `255.5`, `246.4`, `183.8`, and `139.9 tok/s` at 4K, 32K, 224K, and 500K context depths. On RTX 4090, the same `k8v4` `--suite v3` run reaches `295.0 tok/s` on Short + Code, `352.9 tok/s` on HumanEval, and `329.7`, `324.3`, `229.2`, and `173.1 tok/s` at 4K, 32K, 224K, and 500K depths.
+### RTX 4090 Speculative and Suffix Tree Drafters
 
-### Speculative and Suffix Tree Drafters on RTX 4090
+Measured on RTX 4090 with `dense=int8`, `kv=tq4`, `ctx=512,000`, and unified 8-node tree verification. Throughput columns report decode `tok/s`.
 
-All rows below were measured on the same RTX 4090 build with `dense=int8`, `kv=tq4`, `ctx=512,000`, and unified 8-node tree verification.
-
-| Drafter Mode | Short + Code | HumanEval | Math | Agent | Short Tok / Step | Draft VRAM |
+| Drafter Mode | Short + Code | HumanEval | Math | Agent | Tok / Step | Draft VRAM |
 |---|---:|---:|---:|---:|---:|---:|
-| Plain, `--drafter none` | `208.2 tok/s` | `209.8 tok/s` | `211.6 tok/s` | `200.5 tok/s` | `1.00` | `0 MiB` |
-| Suffix Tree, `--drafter suffix` | `231.6 tok/s` | `253.6 tok/s` | `229.4 tok/s` | `229.6 tok/s` | `1.24` | `0 MiB` |
-| Stock DSpark, `--drafter dspark` | `293.7 tok/s` | `345.2 tok/s` | `333.0 tok/s` | `317.7 tok/s` | `2.26` | `496 MiB` |
-| Hybrid, stock DSpark + Suffix | `302.6 tok/s` | `357.9 tok/s` | `336.0 tok/s` | `331.3 tok/s` | `2.37` | `496 MiB` |
-| Custom Claude-10K DSpark | `311.0 tok/s` | `376.0 tok/s` | `402.1 tok/s` | `347.1 tok/s` | `2.29` | `496 MiB` |
-| Claude-10K Hybrid + shortlist | `315.8 tok/s` | `367.2 tok/s` | `391.7 tok/s` | `337.8 tok/s` | `2.35` | `496 MiB` |
+| Plain, `--drafter none` | 208.2 | 209.8 | 211.6 | 200.5 | 1.00 | 0 MiB |
+| Suffix Tree, `--drafter suffix` | 231.6 | 253.6 | 229.4 | 229.6 | 1.24 | 0 MiB |
+| Stock DSpark, `--drafter dspark` | 293.7 | 345.2 | 333.0 | 317.7 | 2.26 | 496 MiB |
+| Hybrid, stock DSpark + Suffix | **302.6** | **357.9** | **336.0** | **331.3** | 2.37 | 496 MiB |
+| Custom Claude-10K DSpark | 311.0 | **376.0** | **402.1** | **347.1** | 2.29 | 496 MiB |
+| Claude-10K Hybrid + shortlist | **315.8** | 367.2 | 391.7 | 337.8 | 2.35 | 496 MiB |
 
-Standalone `--drafter suffix` adds zero GPU weights and boosts HumanEval by 20.9% and Agent by 14.5% over plain decode. Grafting live Tier-1 suffix branches onto stock DSpark with `--drafter hybrid` lifts every workload cleanly, reaching `302.6 tok/s` on Short + Code, `357.9 tok/s` on HumanEval, and `331.3 tok/s` on Agent.
+Standalone `--drafter suffix` uses 0 MiB of extra VRAM and boosts HumanEval by 20.9% and Agent by 14.5% over plain decode on RTX 4090. Grafting live Tier-1 suffix branches onto stock DSpark with `--drafter hybrid` lifts every workload cleanly.
 
-#### Codebase Refactor and Cross-Session Tier-2 Corpus
+#### RTX 4090 Codebase Refactor and Cross-Session Tier-2 Corpus
 
 Measured on RTX 4090 with `dense=int8` and `kv=tq4` across an in-file 512-token C++ refactor over `include/seppia/draft.h` and a 384-token cross-session coding prompt backed by an `mmap` Tier-2 suffix corpus built with `seppia suffix-build`.
 
-| Drafter Mode | In-File C++ Refactor | Refactor Tok / Step | Cross-Session Tier-2 | Tier-2 Tok / Step |
+| Drafter Mode | Refactor tok/s | Refactor Tok / Step | Tier-2 tok/s | Tier-2 Tok / Step |
 |---|---:|---:|---:|---:|
-| Plain, `--drafter none` | `202.2 tok/s` | `1.00` | `209.4 tok/s` | `1.00` |
-| Suffix Tree Tier-1, `0 MiB` | `359.8 tok/s` | `2.38` | `219.9 tok/s` | `1.14` |
-| Suffix Tree Tier-1 + Tier-2, `0 MiB` | `357.6 tok/s` | `2.38` | `226.6 tok/s` | `1.22` |
-| Stock DSpark | `378.7 tok/s` | `3.28` | `283.4 tok/s` | `2.15` |
-| Hybrid Tier-1, stock + Suffix | `386.1 tok/s` | `3.35` | `304.7 tok/s` | `2.45` |
-| Hybrid Tier-1 + Tier-2, stock + Suffix | `383.7 tok/s` | `3.35` | `312.4 tok/s` | `2.51` |
+| Plain, `--drafter none` | 202.2 | 1.00 | 209.4 | 1.00 |
+| Suffix Tree Tier-1, 0 MiB | 359.8 | 2.38 | 219.9 | 1.14 |
+| Suffix Tree Tier-1 + Tier-2, 0 MiB | 357.6 | 2.38 | 226.6 | 1.22 |
+| Stock DSpark | 378.7 | 3.28 | 283.4 | 2.15 |
+| Hybrid Tier-1, stock + Suffix | **386.1** | 3.35 | 304.7 | 2.45 |
+| Hybrid Tier-1 + Tier-2, stock + Suffix | 383.7 | 3.35 | **312.4** | 2.51 |
 
-On the in-file C++ refactor, zero-VRAM `--drafter suffix` delivers a 1.78x speedup over plain decode, and `--drafter hybrid` reaches `386.1 tok/s`. On the cross-session coding prompt, adding the `mmap` Tier-2 corpus lifts Hybrid to `312.4 tok/s` at `2.51` tokens per verify step, beating stock DSpark by 10.3% and plain decode by 49.2%.
+### RTX 4090 TurboQuant KV Codec Scaling
 
-### TurboQuant KV Codec Scaling
+Measured on RTX 4090 with `--drafter none`, `dense=int8`, `ctx=512,000`, and `runs=1`, plus native `1M` allocation at `ctx=1,000,256`.
 
-Plain decode comparison using `--drafter none`, `dense=int8`, and `runs=1` across `k8v4`, `int4`, `tq4`, and `tq3` at `ctx=512,000`, plus native `1M` allocation at `ctx=1,000,256` on both 24 GB GPUs.
-
-| Metric | `k8v4` | `int4` | `tq4` | `tq3` |
+| RTX 4090 Metric | `k8v4` | `int4` | `tq4` | `tq3` |
 |---|---:|---:|---:|---:|
-| KV footprint per token | `12.125 KiB` | `8.125 KiB` | `8.125 KiB` | `6.125 KiB` |
-| RTX 4090 4K plain decode | `201.5 tok/s` | `201.8 tok/s` | `201.7 tok/s` | `203.8 tok/s` |
-| RTX 4090 32K plain decode | `188.6 tok/s` | `192.8 tok/s` | `192.9 tok/s` | `196.8 tok/s` |
-| RTX 4090 224K plain decode | `127.0 tok/s` | `145.1 tok/s` | `145.0 tok/s` | `157.0 tok/s` |
-| RTX 4090 500K plain decode | `87.3 tok/s` | `107.6 tok/s` | `107.6 tok/s` | `122.3 tok/s` |
-| RTX 4090 500K plain prefill | `5,500 tok/s` | `5,346 tok/s` | `5,167 tok/s` | `5,393 tok/s` |
-| RTX 4090 512K plain peak VRAM | `23,587 MiB` | `21,587 MiB` | `21,587 MiB` | `20,595 MiB` |
-| RTX 4090 1M ctx decode at 802K depth | OOM | OOM | OOM | `98.1 tok/s` in `23,523 MiB` |
-| RTX 3090 4K plain decode | `154.2 tok/s` | `154.6 tok/s` | `152.7 tok/s` | `152.8 tok/s` |
-| RTX 3090 32K plain decode | `146.8 tok/s` | `148.4 tok/s` | `148.2 tok/s` | `149.8 tok/s` |
-| RTX 3090 224K plain decode | `101.1 tok/s` | `114.4 tok/s` | `112.8 tok/s` | `119.9 tok/s` |
-| RTX 3090 500K plain decode | `71.5 tok/s` | `87.3 tok/s` | `85.9 tok/s` | `94.7 tok/s` |
-| RTX 3090 500K plain prefill | `2,073 tok/s` | `2,121 tok/s` | `2,034 tok/s` | `2,113 tok/s` |
-| RTX 3090 512K plain peak VRAM | `23,545 MiB` | `21,545 MiB` | `21,545 MiB` | `20,553 MiB` |
-| RTX 3090 1M ctx decode at 802K depth | OOM | OOM | OOM | `75.9 tok/s` in `23,481 MiB` |
+| KV footprint, KiB / token | 12.125 | 8.125 | 8.125 | **6.125** |
+| 4K plain decode, tok/s | 201.5 | 201.8 | 201.7 | **203.8** |
+| 32K plain decode, tok/s | 188.6 | 192.8 | 192.9 | **196.8** |
+| 224K plain decode, tok/s | 127.0 | 145.1 | 145.0 | **157.0** |
+| 500K plain decode, tok/s | 87.3 | 107.6 | 107.6 | **122.3** |
+| 500K plain prefill, tok/s | 5,500 | 5,346 | 5,167 | 5,393 |
+| 512K peak VRAM, MiB | 23,587 | 21,587 | 21,587 | **20,595** |
+| 1M ctx decode at 802K, tok/s | OOM | OOM | OOM | **98.1** |
+| 1M ctx peak VRAM, MiB | OOM | OOM | OOM | **23,523** |
 
-At 500K plain decode, `tq4` frees 2,000 MiB of VRAM relative to `k8v4` while running 23.2% faster on RTX 4090 and 20.2% faster on RTX 3090. `tq3` frees 2,992 MiB and runs 40.0% faster on RTX 4090 and 32.5% faster on RTX 3090. Both GPUs allocate `ctx=1,000,256` natively in VRAM with zero host parking under `tq3`, measuring `3,932 tok/s` prefill and `98.1 tok/s` decode on RTX 4090 and `1,506 tok/s` prefill and `75.9 tok/s` decode on RTX 3090 at 801,758 prompt tokens, which is the maximum length of `long.jsonl`.
+At 500K plain decode on RTX 4090, `tq4` is 23.2% faster than `k8v4` while freeing 2,000 MiB of VRAM, and `tq3` is 40.0% faster while freeing 2,992 MiB. Under `tq3`, `ctx=1,000,256` fits natively in 23,523 MiB with zero host parking at 3,932 tok/s prefill and 98.1 tok/s decode at 801,758 prompt tokens.
 
-### Vision Tower
+### RTX 3090 TurboQuant KV Codec Scaling
+
+Measured on RTX 3090 with `--drafter none`, `dense=int8`, `ctx=512,000`, and `runs=1`, plus native `1M` allocation at `ctx=1,000,256`.
+
+| RTX 3090 Metric | `k8v4` | `int4` | `tq4` | `tq3` |
+|---|---:|---:|---:|---:|
+| KV footprint, KiB / token | 12.125 | 8.125 | 8.125 | **6.125** |
+| 4K plain decode, tok/s | 154.2 | 154.6 | 152.7 | 152.8 |
+| 32K plain decode, tok/s | 146.8 | 148.4 | 148.2 | **149.8** |
+| 224K plain decode, tok/s | 101.1 | 114.4 | 112.8 | **119.9** |
+| 500K plain decode, tok/s | 71.5 | 87.3 | 85.9 | **94.7** |
+| 500K plain prefill, tok/s | 2,073 | 2,121 | 2,034 | 2,113 |
+| 512K peak VRAM, MiB | 23,545 | 21,545 | 21,545 | **20,553** |
+| 1M ctx decode at 802K, tok/s | OOM | OOM | OOM | **75.9** |
+| 1M ctx peak VRAM, MiB | OOM | OOM | OOM | **23,481** |
+
+At 500K plain decode on RTX 3090, `tq4` is 20.2% faster than `k8v4` while freeing 2,000 MiB of VRAM, and `tq3` is 32.5% faster while freeing 2,992 MiB. Under `tq3`, `ctx=1,000,256` fits natively in 23,481 MiB with zero host parking at 1,506 tok/s prefill and 75.9 tok/s decode at 801,758 prompt tokens.
+
+### RTX 4090 Vision Tower
 
 With `--vision --quant vision=int8`, the vision encoder streams 128-group W8A16 weights from pinned host RAM using single-launch [FlashAttention-2](https://arxiv.org/abs/2307.08691) and FP32 TwoSum LayerNorm. On RTX 4090, static vision VRAM drops from 610 MiB to 0.00 MiB, and encoding runs 2.07x to 4.83x faster than BF16 at 0.9993 to 0.9999 cosine similarity. Running 512K context with `k8v4`, DSpark, and `vision=int8` together fits in 23,837 to 24,007 MiB.
 
@@ -123,7 +131,15 @@ With `--vision --quant vision=int8`, the vision encoder streams 128-group W8A16 
 
 ## Build
 
-Requirements: CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+, or CUDA 12.8+ for conditional graph capture. Native Windows builds use Visual Studio 2022 MSVC, Ninja, and CUDA Toolkit 12.8+ with the same CMake presets, and automatically fall back to host pinned memory when VRAM headroom is tighter under WDDM. Python is only used by optional test and quality-gate scripts, never by the engine binary.
+Prebuilt portable Linux and Windows CUDA 12.8 binaries covering `sm_86`, `sm_89`, and `sm_120` with bundled CUDA runtime libraries are published on [GitHub Releases](https://github.com/sfumato-ai/seppia/releases/tag/v0.1.0).
+
+```bash
+curl -LO https://github.com/sfumato-ai/seppia/releases/download/v0.1.0/seppia-linux-x86_64.tar.gz
+tar -xzf seppia-linux-x86_64.tar.gz
+./bin/seppia --help
+```
+
+To build from source, requirements: CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+, or CUDA 12.8+ for conditional graph capture. Native Windows builds use Visual Studio 2022 MSVC, Ninja, and CUDA Toolkit 12.8+ with the same CMake presets, and automatically fall back to host pinned memory when VRAM headroom is tighter under WDDM. Python is only used by optional test and quality-gate scripts, never by the engine binary.
 
 ```bash
 git clone https://github.com/sfumato-ai/seppia.git
@@ -283,7 +299,7 @@ python3 scripts/quality_gate.py \
 
 Run `seppia <command> --help` for the complete flag reference.
 
-## Quality
+## Quality on RTX 4090
 
 Full-vocabulary logit fidelity and long-context needle recall against unquantized BF16 across the 200,058-token vocabulary on RTX 4090 with `dense=int8`, measured by `scripts/quality_gate.py`. Lower KL divergence is closer to BF16. Higher Top-1 agreement and cosine similarity are better.
 
