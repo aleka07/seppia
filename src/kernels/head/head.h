@@ -130,14 +130,14 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
             const SamplingParams& params, SamplerRng& rng, int32_t* out, const Workspace& ws,
             Stream stream);
 
-void sample_from_probs(const float* probs, int rows, int vocab, int64_t probs_stride_elems,
-                       SamplerRng& rng, int32_t* out, const Workspace& ws, Stream stream);
-
 void uniform(int n, SamplerRng& rng, float* out, Stream stream);
 
 void verify_accept(const float* target_logits, int m, int vocab, int64_t target_stride_elems,
                    const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
                    Stream stream);
+
+void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
+                          AcceptResult* out, Stream stream);
 
 }  // namespace seppia::kernels::head

@@ -36,7 +36,6 @@ struct Settings {
     float steer_scale = 1.0f;
 };
 
-// Concrete move-only owner; explicit move clears moved-from pointers so they can never dangle.
 struct Plan {
     Kind kind = Kind::none;
     uint64_t hash = 0;

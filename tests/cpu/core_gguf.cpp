@@ -60,9 +60,9 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
 
     ByteWriter w;
     w.raw("GGUF", 4);
-    w.pod<uint32_t>(3);   // version v3
-    w.pod<uint64_t>(4);   // 4 tensors
-    w.pod<uint64_t>(14);  // 13 KV types + general.alignment
+    w.pod<uint32_t>(3);
+    w.pod<uint64_t>(4);
+    w.pod<uint64_t>(14);
 
     write_kv_header(w, "general.alignment", gguf::ValueType::uint32);
     w.pod<uint32_t>(64);
@@ -109,35 +109,31 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     write_kv_header(w, "k.f64", gguf::ValueType::float64);
     w.pod<double>(2.718281828);
 
-    // Tensor 0: f32 [4] -> 16 B at rel_offset 0
     w.str("t.f32");
     w.pod<uint32_t>(1);
     w.pod<uint64_t>(4);
-    w.pod<uint32_t>(0);  // GGML_TYPE_F32
+    w.pod<uint32_t>(0);
     w.pod<uint64_t>(0);
 
-    // Tensor 1: bf16 [4, 2] -> 16 B at rel_offset 64
     w.str("t.bf16");
     w.pod<uint32_t>(2);
     w.pod<uint64_t>(4);
     w.pod<uint64_t>(2);
-    w.pod<uint32_t>(30);  // GGML_TYPE_BF16
+    w.pod<uint32_t>(30);
     w.pod<uint64_t>(64);
 
-    // Tensor 2: nvfp4_ggml (type 40) [64, 3] -> 3 * 36 = 108 B at rel_offset 128
     w.str("t.nvfp4");
     w.pod<uint32_t>(2);
     w.pod<uint64_t>(64);
     w.pod<uint64_t>(3);
-    w.pod<uint32_t>(40);  // GGML_TYPE_NVFP4
+    w.pod<uint32_t>(40);
     w.pod<uint64_t>(128);
 
-    // Tensor 3: q4_k (type 12) [256, 2] -> 2 * 144 = 288 B at rel_offset 256
     w.str("t.q4k");
     w.pod<uint32_t>(2);
     w.pod<uint64_t>(256);
     w.pod<uint64_t>(2);
-    w.pod<uint32_t>(12);  // GGML_TYPE_Q4_K
+    w.pod<uint32_t>(12);
     w.pod<uint64_t>(256);
 
     w.pad_to(64);
@@ -211,7 +207,6 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
 void test_default_alignment_and_rejections() {
     test::TempDir tmp("seppia_gguf_err");
 
-    // Bad version (v2 rejected).
     {
         ByteWriter w;
         w.raw("GGUF", 4);
@@ -223,7 +218,6 @@ void test_default_alignment_and_rejections() {
         SEPPIA_TEST_THROWS(gguf::File{p}, std::runtime_error);
     }
 
-    // Row-divisibility violation: Q4_K needs ne0 % 256 == 0, supply ne0 = 128.
     {
         ByteWriter w;
         w.raw("GGUF", 4);
@@ -234,7 +228,7 @@ void test_default_alignment_and_rejections() {
         w.pod<uint32_t>(2);
         w.pod<uint64_t>(128);
         w.pod<uint64_t>(2);
-        w.pod<uint32_t>(12);  // Q4_K
+        w.pod<uint32_t>(12);
         w.pod<uint64_t>(0);
         w.pad_to(32);
         w.buf.resize(w.buf.size() + 512, std::byte{0});
@@ -243,7 +237,6 @@ void test_default_alignment_and_rejections() {
         SEPPIA_TEST_THROWS(gguf::File{p}, std::runtime_error);
     }
 
-    // Truncated tensor payload rejected.
     {
         ByteWriter w;
         w.raw("GGUF", 4);
@@ -253,7 +246,7 @@ void test_default_alignment_and_rejections() {
         w.str("trunc_nvfp4");
         w.pod<uint32_t>(1);
         w.pod<uint64_t>(64);
-        w.pod<uint32_t>(40);  // nvfp4_ggml needs 36 bytes
+        w.pod<uint32_t>(40);
         w.pod<uint64_t>(0);
         w.pad_to(32);
         w.buf.resize(w.buf.size() + 20, std::byte{0});
@@ -262,7 +255,6 @@ void test_default_alignment_and_rejections() {
         SEPPIA_TEST_THROWS(gguf::File{p}, std::runtime_error);
     }
 
-    // Default alignment 32 with zero KV entries.
     {
         ByteWriter w;
         w.raw("GGUF", 4);

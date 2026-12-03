@@ -7,7 +7,6 @@
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -54,8 +53,7 @@ constexpr int tile_rows(int tokens) noexcept { return tokens <= 512 ? 32 : 128; 
 
 constexpr int max_tiles(int tokens) noexcept {
     if (tokens <= 0) return 0;
-    const int tr = tile_rows(tokens);
-    return (tokens * arch::k_top_k + tr - 1) / tr + arch::k_experts;
+    return math::ceil_div(tokens * arch::k_top_k, tile_rows(tokens)) + arch::k_experts;
 }
 
 constexpr int tiles_capacity(int max_prefill_tokens) noexcept {
@@ -142,6 +140,12 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream);
 
+void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+               const weights::Expert& expert, const float* conv_w, float* conv_state,
+               float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+               const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
+               Stream stream);
+
 void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols,
                      weights::ExpertFormat format, uint16_t* out_bf16, Stream stream);
@@ -172,6 +176,20 @@ void wgemm_gate_up_fp8(const weights::Expert& expert, const uint8_t* x_fp8, cons
 void wgemm_down_fp8(const weights::Expert& expert, const uint8_t* act_fp8, const float* act_scales,
                     int tokens, const RouteWork& work, uint16_t* down_bf16,
                     const gpu::Facts& facts, Stream stream);
+
+bool wgemm_int8_supported(weights::ExpertFormat format, weights::GateUpLayout layout,
+                          bool is_up, const gpu::Facts& facts) noexcept;
+
+void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,
+                   float* out_scales, Stream stream);
+
+void wgemm_gate_up_int8(const weights::Expert& expert, const int8_t* x_i8, const float* x_scales,
+                        int tokens, const RouteWork& work, uint16_t* act_bf16,
+                        const gpu::Facts& facts, Stream stream);
+
+void wgemm_down_int8(const weights::Expert& expert, const int8_t* act_i8, const float* act_scales,
+                     int tokens, const RouteWork& work, uint16_t* down_bf16,
+                     const gpu::Facts& facts, Stream stream);
 
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
              Stream stream);

@@ -27,14 +27,12 @@ class Heap {
     void* reserve_slice(std::size_t bytes, std::size_t align_bytes = 256);
 
     void* base() const noexcept { return reinterpret_cast<void*>(base_); }
-    std::uintptr_t base_address() const noexcept { return base_; }
-    std::size_t reserved_bytes() const noexcept { return reserved_bytes_; }
     std::size_t mapped_bytes() const noexcept { return mapped_bytes_; }
     std::size_t used_bytes() const noexcept { return used_bytes_; }
-    std::size_t granularity_bytes() const noexcept { return granularity_bytes_; }
 
   private:
     void ensure_reserved();
+    void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op);
     void unmap_from(std::size_t keep_chunks, bool is_nothrow);
 
     std::uintptr_t base_ = 0;

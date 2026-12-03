@@ -71,6 +71,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support) noexcep
     p.support = support;
     p.precision.w13_expert = weights::ExpertFormat::nvfp4;
     p.precision.w2_expert = weights::ExpertFormat::nvfp4;
+    p.precision.vision = VisionFormat::int8;
 
     if (preset == Preset::none) {
         p.precision.dense = weights::DenseFormat::bf16;
@@ -161,25 +162,26 @@ Profile build_preset(const Facts& facts, Preset preset, Support support) noexcep
     return p;
 }
 
-void validate_paths(const Paths& paths, const Facts& facts) {
+const char* unsupported_path_reason(const Paths& paths, const Facts& facts) noexcept {
     if (paths.attn == AttnPath::cluster_reduce && !facts.has_clusters) {
-        throw std::invalid_argument("gpu::pick: cluster_reduce attention requires multi-CTA clusters");
+        return "gpu::pick: cluster_reduce attention requires multi-CTA clusters";
     }
     if (paths.gates_router == GatesRouterPath::cluster_reduce && !facts.has_clusters) {
-        throw std::invalid_argument("gpu::pick: cluster_reduce gates_router requires multi-CTA clusters");
+        return "gpu::pick: cluster_reduce gates_router requires multi-CTA clusters";
     }
     if (paths.gates_router == GatesRouterPath::coop_grid && !facts.has_coop_launch) {
-        throw std::invalid_argument("gpu::pick: coop_grid gates_router requires cooperative launch");
+        return "gpu::pick: coop_grid gates_router requires cooperative launch";
     }
     if (paths.moe_mma == MoeMmaPath::block_scaled_120a && !facts.has_block_scaled_mma) {
-        throw std::invalid_argument("gpu::pick: block_scaled_120a requires sm_120a");
+        return "gpu::pick: block_scaled_120a requires sm_120a";
     }
     if (paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
-        throw std::invalid_argument("gpu::pick: l2_hints=evict_first is unsupported on this GPU/driver");
+        return "gpu::pick: l2_hints=evict_first is unsupported on this GPU/driver";
     }
     if (paths.pdl == PdlMode::on && !facts.has_pdl) {
-        throw std::invalid_argument("gpu::pick: pdl=on requires sm_90+");
+        return "gpu::pick: pdl=on requires sm_90+";
     }
+    return nullptr;
 }
 
 }  // namespace
@@ -200,14 +202,13 @@ bool is_supported(weights::ExpertFormat fmt, const Facts& facts) noexcept {
     return true;
 }
 
-bool is_supported(const Paths& paths, const Facts& facts) noexcept {
-    if (paths.attn == AttnPath::cluster_reduce && !facts.has_clusters) return false;
-    if (paths.gates_router == GatesRouterPath::cluster_reduce && !facts.has_clusters) return false;
-    if (paths.gates_router == GatesRouterPath::coop_grid && !facts.has_coop_launch) return false;
-    if (paths.moe_mma == MoeMmaPath::block_scaled_120a && !facts.has_block_scaled_mma) return false;
-    if (paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) return false;
-    if (paths.pdl == PdlMode::on && !facts.has_pdl) return false;
+bool is_supported(VisionFormat fmt, const Facts& facts) noexcept {
+    if (fmt == VisionFormat::fp8) return facts.has_fp8;
     return true;
+}
+
+bool is_supported(const Paths& paths, const Facts& facts) noexcept {
+    return unsupported_path_reason(paths, facts) == nullptr;
 }
 
 Profile pick(const Facts& facts, Preset preset, const Overrides& overrides) {
@@ -240,6 +241,15 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides) {
         }
         p.precision.kv = *overrides.kv;
     }
+    if (overrides.vision) {
+        const VisionFormat resolved =
+            (*overrides.vision == VisionFormat::auto_pick) ? VisionFormat::int8 : *overrides.vision;
+        if (!is_supported(resolved, facts)) {
+            throw std::invalid_argument("gpu::pick: unsupported vision format '" +
+                                        std::string(name_of(resolved)) + "'");
+        }
+        p.precision.vision = resolved;
+    }
     if (overrides.ctx) {
         if (overrides.ctx->tokens < k_min_ctx_tokens) {
             throw std::invalid_argument("gpu::pick: ctx tokens must be >= 16");
@@ -268,7 +278,9 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides) {
     if (po.l2_hints) p.precision.paths.l2_hints = *po.l2_hints;
     if (po.pdl) p.precision.paths.pdl = *po.pdl;
 
-    validate_paths(p.precision.paths, facts);
+    if (const char* err = unsupported_path_reason(p.precision.paths, facts)) {
+        throw std::invalid_argument(err);
+    }
     return p;
 }
 

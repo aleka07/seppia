@@ -661,31 +661,25 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
     const auto lu = static_cast<std::size_t>(l);
     Layer layer{};
     layer.idx = l;
-    layer.full = is_full_layer_idx(l);
-    layer.loop = is_loop_layer_idx(l);
+    layer.full = is_full_layer(l);
+    layer.loop = is_loop_layer(l);
 
     std::vector<float> norm3(static_cast<std::size_t>(3) * k_hidden);
     if (layer.full) {
         const std::vector<float> qn = ld.host_f32(TensorRole::q_input_norm, l);
         const std::vector<float> kn = ld.host_f32(TensorRole::k_input_norm, l);
         const std::vector<float> vn = ld.host_f32(TensorRole::v_input_norm, l);
-        layer.q_norm = ld.upload_f32(qn);
-        layer.k_norm = ld.upload_f32(kn);
-        layer.v_norm = ld.upload_f32(vn);
         std::copy(qn.begin(), qn.end(), norm3.begin());
         std::copy(kn.begin(), kn.end(), norm3.begin() + k_hidden);
         std::copy(vn.begin(), vn.end(), norm3.begin() + 2 * k_hidden);
     } else {
         const std::vector<float> an = ld.host_f32(TensorRole::attn_norm, l);
-        layer.attn_norm = ld.upload_f32(an);
         for (int g = 0; g < 3; ++g) {
             std::copy(an.begin(), an.end(), norm3.begin() + static_cast<std::ptrdiff_t>(g) * k_hidden);
         }
     }
     layer.attn_norm3 = ld.upload_f32(norm3);
-    layer.attn_norm_mix = layer.attn_norm3;
     layer.mlp_norm = ld.f32(TensorRole::mlp_norm, l, k_hidden);
-    layer.mlp_norm1 = layer.mlp_norm;
 
     layer.wproj = ld.load_wproj(l, layer.full, policy.wproj[lu]);
     layer.wo = ld.load_dense_single(TensorRole::attn_wo, l, k_hidden, k_q_heads * k_head_dim,
@@ -821,51 +815,40 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
         w->message_queries = ld.upload_f32(mq);
     }
 
+    const checkpoint::TensorInfo& emb = ld.require_role(TensorRole::embed);
+    const std::size_t emb_row_bytes =
+        is_float_storage(emb.storage)
+            ? static_cast<std::size_t>(k_hidden) * (emb.storage == weights::Storage::f32 ? 4u : 2u)
+            : [&] {
+                  const auto rb = weights::storage_bytes(emb.storage, k_hidden, 1);
+                  SEPPIA_CHECK(rb.has_value(), "weights: invalid embed block size");
+                  return *rb;
+              }();
+    const int emb_rows = static_cast<int>(emb.bytes / emb_row_bytes);
+
     if (policy.is_embed_host) {
-        const checkpoint::TensorInfo& emb = ld.require_role(TensorRole::embed);
-        if (!is_float_storage(emb.storage)) {
-            const auto fmt = storage_to_dense_format(emb.storage);
-            SEPPIA_CHECK(fmt.has_value(), "weights: unsupported host embed format");
-            auto mapped = cuda::try_map(emb.bytes);
-            if (!mapped) throw std::runtime_error("weights: insufficient host RAM for --embed-host");
-            w->embed_host = std::move(*mapped);
-            std::memcpy(w->embed_host.data(), emb.data, emb.bytes);
-            const auto row_b = weights::storage_bytes(emb.storage, k_hidden, 1);
-            SEPPIA_CHECK(row_b.has_value(), "weights: invalid embed block size");
-            const int emb_rows = static_cast<int>(emb.bytes / *row_b);
-            w->embed = weights::Dense{w->embed_host.device_ptr(), nullptr, nullptr, nullptr,
-                                      emb_rows, k_hidden, 0, *fmt};
-        } else if (emb.storage == weights::Storage::bf16) {
-            auto mapped = cuda::try_map(emb.bytes);
-            if (!mapped) throw std::runtime_error("weights: insufficient host RAM for --embed-host");
-            w->embed_host = std::move(*mapped);
-            std::memcpy(w->embed_host.data(), emb.data, emb.bytes);
-            const int emb_rows = static_cast<int>(emb.bytes / (k_hidden * sizeof(uint16_t)));
-            w->embed = weights::Dense{w->embed_host.device_ptr(), nullptr, nullptr, nullptr,
-                                      emb_rows, k_hidden, 0, weights::DenseFormat::bf16};
+        const bool direct_copy = !is_float_storage(emb.storage) || emb.storage == weights::Storage::bf16;
+        const weights::DenseFormat fmt =
+            is_float_storage(emb.storage) ? weights::DenseFormat::bf16 : [&] {
+                const auto f = storage_to_dense_format(emb.storage);
+                SEPPIA_CHECK(f.has_value(), "weights: unsupported host embed format");
+                return *f;
+            }();
+        const std::size_t map_bytes =
+            direct_copy ? emb.bytes : static_cast<std::size_t>(emb_rows) * k_hidden * sizeof(uint16_t);
+        auto mapped = cuda::try_map(map_bytes);
+        if (!mapped) throw std::runtime_error("weights: insufficient host RAM for --embed-host");
+        w->embed_host = std::move(*mapped);
+        if (direct_copy) {
+            std::memcpy(w->embed_host.data(), emb.data, map_bytes);
         } else {
             const std::vector<float> fvals = bundle.read_f32(emb.name);
-            const std::size_t bytes = fvals.size() * sizeof(uint16_t);
-            auto mapped = cuda::try_map(bytes);
-            if (!mapped) throw std::runtime_error("weights: insufficient host RAM for --embed-host");
-            w->embed_host = std::move(*mapped);
             auto* dst = static_cast<uint16_t*>(w->embed_host.data());
             for (std::size_t i = 0; i < fvals.size(); ++i) dst[i] = f32_to_bf16(fvals[i]);
-            w->embed = weights::Dense{w->embed_host.device_ptr(), nullptr, nullptr, nullptr,
-                                      static_cast<int>(fvals.size() / k_hidden), k_hidden, 0,
-                                      weights::DenseFormat::bf16};
         }
+        w->embed = weights::Dense{w->embed_host.device_ptr(), nullptr, nullptr, nullptr,
+                                  emb_rows, k_hidden, 0, fmt};
     } else {
-        const checkpoint::TensorInfo& emb = ld.require_role(TensorRole::embed);
-        int emb_rows = 0;
-        if (is_float_storage(emb.storage)) {
-            emb_rows = static_cast<int>(
-                emb.bytes / (k_hidden * (emb.storage == weights::Storage::f32 ? 4u : 2u)));
-        } else {
-            const auto row_b = weights::storage_bytes(emb.storage, k_hidden, 1);
-            SEPPIA_CHECK(row_b.has_value(), "weights: invalid embed block size");
-            emb_rows = static_cast<int>(emb.bytes / *row_b);
-        }
         w->embed = ld.load_dense_single(TensorRole::embed, -1, emb_rows, k_hidden, policy.embed);
     }
     w->resolved_policy.embed = w->embed.format;
@@ -887,26 +870,6 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
 
     w->model_hash = compute_model_hash(bundle, w->resolved_policy);
     return w;
-}
-
-Layer load_layer(const std::filesystem::path& model_path, int layer_idx,
-                 const weights::Policy& policy, Stream stream, cuda::Heap& heap) {
-    SEPPIA_CHECK(layer_idx >= 0 && layer_idx < arch::k_layers,
-                 "load_layer: layer_idx out of range");
-    const checkpoint::Bundle bundle(model_path);
-    if (bundle.container() == weights::Container::gguf) {
-        const auto arch_name = bundle.gguf()->kv_string("general.architecture").value_or("");
-        validate_gguf_arch(arch_name);
-    }
-    std::unique_ptr<safetensors::Bundle> gptq_bundle;
-    if (policy.quant_override_dir.has_value()) {
-        gptq_bundle = std::make_unique<safetensors::Bundle>(*policy.quant_override_dir);
-    }
-    cuda::Uploader uploader;
-    Loader ld(bundle, gptq_bundle.get(), uploader, heap, stream);
-    Layer layer = load_layer_impl(ld, layer_idx, policy);
-    cuda::sync_setup(stream);
-    return layer;
 }
 
 }  // namespace seppia::model

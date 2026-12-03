@@ -1,5 +1,7 @@
 #include "tier/host/slab.h"
 
+#include "core/host/math.h"
+
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -8,7 +10,7 @@ namespace seppia::tier {
 
 Slab::Slab(std::size_t budget_bytes, std::size_t align_bytes)
     : budget_bytes_(budget_bytes), align_bytes_(align_bytes) {
-    if (align_bytes == 0 || (align_bytes & (align_bytes - 1)) != 0) {
+    if (!math::is_pow2(align_bytes)) {
         throw std::invalid_argument("tier::Slab: alignment must be a power of two");
     }
 }
@@ -144,16 +146,6 @@ std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt,
         static_cast<int>(best->meta->entry.tokens.size()),
         Location::host_ram,
     };
-}
-
-std::optional<uint64_t> Slab::find_exact(std::span<const int32_t> tokens) const {
-    for (const Slot& s : slots_) {
-        const auto& toks = s.meta->entry.tokens;
-        if (toks.size() == tokens.size() && std::equal(toks.begin(), toks.end(), tokens.begin())) {
-            return s.id;
-        }
-    }
-    return std::nullopt;
 }
 
 std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {

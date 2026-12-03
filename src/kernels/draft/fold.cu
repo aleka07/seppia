@@ -189,29 +189,24 @@ void fold_head(const void* unembed, const float* unembed_scales, int rows,
     require_aligned16(hb_bf16, "draft::fold_head: hb_bf16 must be 16B-aligned");
     SEPPIA_CHECK(fold_w_bf16 != nullptr && fold_b_bf16 != nullptr,
                  "draft::fold_head: null pointer");
+    const bool is_fp8 = (unembed_scales != nullptr);
     if (rows <= 32) {
         fold_w_small_kernel<<<dim3(static_cast<unsigned>(rows), k_rank / 32), 256, 0, stream>>>(
             unembed, unembed_scales, hw_bf16, fold_w_bf16);
     } else {
         const dim3 grid(static_cast<unsigned>((std::size_t(rows) + k_fold_m - 1) / k_fold_m),
                         static_cast<unsigned>(k_rank / k_fold_n));
-        if (unembed_scales != nullptr) {
-            fold_w_bulk_kernel<true><<<grid, k_fold_threads, 0, stream>>>(
+        dispatch_bool(is_fp8, [&](auto fp8_c) {
+            fold_w_bulk_kernel<decltype(fp8_c)::value><<<grid, k_fold_threads, 0, stream>>>(
                 unembed, unembed_scales, rows, hw_bf16, fold_w_bf16);
-        } else {
-            fold_w_bulk_kernel<false><<<grid, k_fold_threads, 0, stream>>>(
-                unembed, unembed_scales, rows, hw_bf16, fold_w_bf16);
-        }
+        });
     }
     CUDA_CHECK(cudaGetLastError());
     const unsigned b_blocks = static_cast<unsigned>((std::size_t(rows) * 32 + 255) / 256);
-    if (unembed_scales != nullptr) {
-        fold_b_kernel<true><<<b_blocks, 256, 0, stream>>>(unembed, unembed_scales, rows, hb_bf16,
-                                                          fold_b_bf16);
-    } else {
-        fold_b_kernel<false><<<b_blocks, 256, 0, stream>>>(unembed, unembed_scales, rows, hb_bf16,
-                                                           fold_b_bf16);
-    }
+    dispatch_bool(is_fp8, [&](auto fp8_c) {
+        fold_b_kernel<decltype(fp8_c)::value><<<b_blocks, 256, 0, stream>>>(
+            unembed, unembed_scales, rows, hb_bf16, fold_b_bf16);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 

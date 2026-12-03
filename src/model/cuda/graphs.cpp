@@ -6,6 +6,7 @@
 #include "model/cuda/runtime.h"
 #include "model/cuda/vision.h"
 #include "model/cuda/workspace.h"
+#include "draft/cuda/dspark.h"
 
 #include <cuda_runtime.h>
 
@@ -21,16 +22,6 @@ namespace seppia::model {
 namespace {
 
 namespace ctrl = kernels::control;
-
-#if CUDART_VERSION >= 12080
-ctrl::Widths make_verify_widths(std::span<const int> widths) {
-    SEPPIA_CHECK(!widths.empty() && widths.size() <= 3, "graphs: invalid verify_widths count");
-    ctrl::Widths w{};
-    w.n = static_cast<int>(widths.size());
-    for (int i = 0; i < w.n; ++i) w.w[i] = widths[static_cast<std::size_t>(i)];
-    return w;
-}
-#endif
 
 }  // namespace
 
@@ -58,10 +49,12 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan,
     if (cfg_.profile.has_vision) {
         if (cfg_.vision_path.has_value()) {
             vision_ = std::make_unique<VisionEncoder>(*cfg_.vision_path, cfg_.facts,
-                                                      cfg_.profile.precision.paths, stream_.get());
+                                                      cfg_.profile.precision.paths,
+                                                      cfg_.profile.precision.vision, stream_.get());
         } else if (has_vision_weights(cfg_.model_path)) {
             vision_ = std::make_unique<VisionEncoder>(cfg_.model_path, cfg_.facts,
-                                                      cfg_.profile.precision.paths, stream_.get());
+                                                      cfg_.profile.precision.paths,
+                                                      cfg_.profile.precision.vision, stream_.get());
         }
     }
 
@@ -103,8 +96,10 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan,
 Runtime::~Runtime() {
     cuda::drain_teardown(stream_.get());
     verify_switch_graph_.reset();
+    greedy_step1_graph_.reset();
     for (cuda::Graph& g : step_graphs_) g.reset();
     if (ws_ != nullptr) ws_->greedy_accept_graph.reset();
+    pruned_unembed_.reset();
     decoder_.reset();
     ws_.reset();
     state_.reset();
@@ -129,10 +124,6 @@ draft::SharedWeights Runtime::shared_drafter_weights() const noexcept {
     return sw;
 }
 
-kv::CacheView Runtime::kv_cache_view() const noexcept {
-    return state_ != nullptr ? state_->kv_cache_view() : kv::CacheView{};
-}
-
 void Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
     if (state_ != nullptr && state_->max_ctx_tokens > 0) {
@@ -144,14 +135,50 @@ void Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= cfg_.cap_ctx_tokens,
                  "Runtime::finalize_ctx_and_graphs: fitted_ctx_tokens out of range");
     cfg_.max_ctx_tokens = fitted_ctx_tokens;
+    if (pruned_unembed_.ready && fitted_ctx_tokens > state_->max_ctx_tokens) {
+        pruned_unembed_.reset();
+    }
     state_->map_ctx(fitted_ctx_tokens, stream_.get());
     ws_->reset_counters(stream_.get());
     model::reset_state(*state_, stream_.get());
 
+    if (cfg_.use_pruned_unembed && !pruned_unembed_.ready &&
+        weights_->unembed.data != nullptr && weights_->unembed.row_map == nullptr &&
+        weights_->unembed.cols == kernels::head::pruned::k_hidden &&
+        (weights_->unembed.format == weights::DenseFormat::int8 ||
+         weights_->unembed.format == weights::DenseFormat::fp8 ||
+         weights_->unembed.format == weights::DenseFormat::bf16)) {
+        const int rows = std::min(weights_->unembed.rows, k_vocab_unpadded);
+        const std::size_t idx_bytes =
+            kernels::head::pruned::index_bytes(rows, k_hidden).total_bytes;
+        const std::size_t ws_bytes =
+            kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
+        constexpr std::size_t k_pruned_headroom_bytes = std::size_t{128} << 20;
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (idx_bytes > 0 && ws_bytes > 0 &&
+            free_bytes >= idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
+            pruned_unembed_.index_buf = cuda::DeviceBuffer(idx_bytes);
+            pruned_unembed_.ws_buf = cuda::DeviceBuffer(ws_bytes);
+            pruned_unembed_.index = kernels::head::pruned::bind_index(
+                pruned_unembed_.index_buf.data(), idx_bytes, rows, k_hidden);
+            pruned_unembed_.ws = kernels::head::pruned::Workspace{
+                pruned_unembed_.ws_buf.data(), ws_bytes};
+            pruned_unembed_.unpadded_weights = weights_->unembed;
+            pruned_unembed_.unpadded_weights.rows = rows;
+            kernels::head::pruned::build(pruned_unembed_.unpadded_weights,
+                                         pruned_unembed_.index, stream_.get());
+            pruned_unembed_.ready = true;
+        }
+    }
+
     verify_switch_graph_.reset();
     has_verify_switch_ = false;
+    greedy_step1_graph_.reset();
     ws_->greedy_accept_graph.reset();
     ws_->has_greedy_accept_graph = false;
+    if (decoder_ != nullptr) decoder_->tree_spec().reset_graphs();
     for (cuda::Graph& g : step_graphs_) g.reset();
 
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
@@ -175,12 +202,28 @@ void Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
         for (int warm = 0; warm < 2; ++warm) {
             decoder_->decode(buf, ws_->pos_dev, hist, record_taps, stream_.get());
         }
+        if (pruned_unembed_.ready) {
+            kernels::head::pruned::argmax(buf.xf, m, pruned_unembed_.unpadded_weights,
+                                          pruned_unembed_.index, ws_->sampled_dev,
+                                          pruned_unembed_.ws, stream_.get());
+        }
         cuda::sync_setup(stream_.get());
 
         step_graphs_[su].capture(stream_.get(), [&] {
             decoder_->decode(buf, ws_->pos_dev, hist, record_taps, stream_.get());
         });
         step_graphs_[su].instantiate(stream_.get());
+
+        if (slot == 0 && pruned_unembed_.ready) {
+            greedy_step1_graph_.capture(stream_.get(), [&] {
+                decoder_->decode(buf, ws_->pos_dev, hist, record_taps, stream_.get(), nullptr,
+                                 nullptr, false);
+                kernels::head::pruned::argmax(buf.xf, 1, pruned_unembed_.unpadded_weights,
+                                              pruned_unembed_.index, ws_->sampled_dev,
+                                              pruned_unembed_.ws, stream_.get());
+            });
+            greedy_step1_graph_.instantiate(stream_.get());
+        }
 
         model::reset_state(*state_, stream_.get());
         ws_->reset_counters(stream_.get());
@@ -197,7 +240,8 @@ void Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
         if (has_cond && !coop_blocks && has_draft) {
             const draft::Proposal fixed_prop = drafter_->proposal_buffers();
             if (fixed_prop.tokens_dev != nullptr && fixed_prop.max_tokens >= 1) {
-                const ctrl::Widths widths = make_verify_widths(verify_widths_);
+                SEPPIA_CHECK(!verify_widths_.empty(), "graphs: empty verify_widths");
+                const ctrl::Widths widths = pack_verify_widths(verify_widths_);
                 const int max_d =
                     std::min(fixed_prop.max_tokens, ctrl::k_max_draft_tokens);
                 auto* mapped_dev = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
@@ -213,10 +257,48 @@ void Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
                         const int m = verify_widths_[static_cast<std::size_t>(branch_idx)];
                         ctrl::verify_save(state_->control_ptrs(), ws_->backup, ws_->pos_dev, 0, m,
                                           s);
-                        decoder_->decode(ws_->buffers(m), ws_->pos_dev, true, record_taps, s);
+                        decoder_->decode(ws_->buffers(m), ws_->pos_dev, true, record_taps, s,
+                                         nullptr, nullptr, false);
                     });
                 has_verify_switch_ = true;
                 perf::state().spec_graph.hit(true);
+
+                if (drafter_->kind() == draft::Kind::dspark && has_width(2) && has_width(4) &&
+                    has_width(8) && decoder_->tree_spec().record_host.data() != nullptr) {
+                    auto* dspark = static_cast<draft::Dspark*>(drafter_);
+                    const auto* tprop = dspark->tree_proposal_dev();
+                    if (tprop != nullptr) {
+                        for (int wm : {4, 8}) {
+                            ctrl::set_step_inputs(zero_toks.data(), wm, 0, ws_->token_dev,
+                                                  ws_->pos_dev, stream_.get());
+                            decoder_->decode(ws_->buffers(wm), ws_->pos_dev, true, record_taps,
+                                             stream_.get(), tprop->mask, tprop->pos_delta);
+                        }
+                        model::reset_state(*state_, stream_.get());
+                        ws_->reset_counters(stream_.get());
+                        cuda::sync_setup(stream_.get());
+
+                        auto& ts = decoder_->tree_spec();
+                        ts.verify_graph = cuda::Graph::capture_switch(
+                            capture_stream_.get(), stream_.get(), 5,
+                            [&](Stream s, cuda::Graph::ConditionalHandle h) {
+                                kernels::draft::tree_verify_select(
+                                    tprop, ws_->token_dev, &mapped_dev->selected_width,
+                                    ts.branch_dev(), static_cast<uint64_t>(h), s);
+                            },
+                            [&](Stream s, int br) {
+                                const int bm = (br == 0) ? 2 : ((br == 1 || br == 3) ? 4 : 8);
+                                const bool tree = (br >= 3);
+                                ctrl::verify_save(state_->control_ptrs(), ws_->backup, ws_->pos_dev,
+                                                  0, bm, s);
+                                decoder_->decode(ws_->buffers(bm), ws_->pos_dev, true, record_taps,
+                                                 s, tree ? tprop->mask : nullptr,
+                                                 tree ? tprop->pos_delta : nullptr, false);
+                            });
+                        ts.verify_ready = true;
+                        ts.bound_prop = tprop;
+                    }
+                }
             } else {
                 perf::state().spec_graph.hit(false, "drafter has no fixed proposal buffer", false);
             }
@@ -269,6 +351,21 @@ const float* Runtime::run_step_eager(int m) {
     decoder_->decode(ws_->buffers(m), ws_->pos_dev, step_has_history_[su], record_taps,
                      stream_.get());
     return ws_->buffers(m).logits;
+}
+
+void Runtime::run_greedy_step1() {
+    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (cfg_.use_cuda_graphs && greedy_step1_graph_.is_ready()) {
+        greedy_step1_graph_.launch(stream_.get());
+        return;
+    }
+    const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
+    const Buffers& buf1 = ws_->buffers(1);
+    decoder_->decode(buf1, ws_->pos_dev, false, record_taps, stream_.get(), nullptr, nullptr,
+                     false);
+    kernels::head::pruned::argmax(buf1.xf, 1, pruned_unembed_.unpadded_weights,
+                                  pruned_unembed_.index, ws_->sampled_dev, pruned_unembed_.ws,
+                                  stream_.get());
 }
 
 const float* Runtime::decode_logits(int32_t token, int position) {

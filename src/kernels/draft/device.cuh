@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace seppia::kernels::draft {
@@ -72,6 +73,12 @@ __device__ __forceinline__ uint4 ld_weight_cg(const void* ptr) {
 
 inline void require_aligned16(const void* ptr, const char* msg) {
     SEPPIA_CHECK(ptr != nullptr && (reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0, msg);
+}
+
+template <class Fn>
+inline void dispatch_bool(bool flag, Fn&& fn) {
+    if (flag) fn(std::true_type{});
+    else fn(std::false_type{});
 }
 
 template <class... Params, class... Args>

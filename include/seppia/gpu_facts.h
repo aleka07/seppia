@@ -1,8 +1,5 @@
 #pragma once
 
-// Kernel-safe hardware facts and kernel-path enums (zero <filesystem>, <string>, <vector>, or <memory>
-// so every .cu TU stays fast). Host-only profile selection lives in include/seppia/gpu.h.
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -10,10 +7,6 @@
 
 namespace seppia::gpu {
 
-// Trivially copyable device facts collected once at startup by gpu::read() (declared in gpu.h).
-// - has_clusters: true only when multi-CTA clusters (size >= 2) are runtime-verified (false on sm_86, sm_89, and consumer sm_120).
-// - has_graph_conditionals: true for SWITCH nodes only when CUDART, runtime, and driver are all >= 12080 (CUDA 12.8).
-// - has_block_scaled_mma: true only when exact cc() == 120 (sm_120a SASS) AND SEPPIA_HAS_SM120A was compiled in.
 struct Facts {
     std::array<char, 128> name{};
     int cc_major = 0;
@@ -39,7 +32,6 @@ struct Facts {
     constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }
 };
 
-// Hardware-feature-named kernel paths (never GPU marketing names or hardcoded algo IDs).
 enum class AttnPath : uint8_t { atomic_reduce, cluster_reduce };
 enum class DenseM1Path : uint8_t { cuda_core, tensor_core };
 enum class MoeDownPath : uint8_t { fused_persistent, split_k };
@@ -49,6 +41,7 @@ enum class SlidingPrefillPath : uint8_t { whole_chunk, split_1024_l2 };
 enum class GatesRouterPath : uint8_t { coop_grid, non_coop, cluster_reduce };
 enum class L2HintMode : uint8_t { off, evict_first };
 enum class PdlMode : uint8_t { off, on };
+enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, int8 };
 
 struct Paths {
     AttnPath attn = AttnPath::atomic_reduce;

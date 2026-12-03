@@ -124,6 +124,30 @@ struct SmallTokens {
     int32_t start_pos = 0;
 };
 
+inline constexpr std::size_t k_tree_ws_bytes = 4096;
+
+struct TreeProposal {
+    int32_t tokens[k_block_tokens] = {};
+    uint8_t mask[k_block_tokens] = {};
+    int8_t pos_delta[k_block_tokens] = {};
+    int8_t parent[k_block_tokens] = {};
+    float reach_prob[k_block_tokens] = {};
+    int32_t selected_m = 2;
+    int32_t is_tree = 0;
+};
+
+struct TreeAcceptRecord {
+    int32_t m = 0;
+    int32_t accepted = 0;
+    int32_t next = 0;
+    int32_t is_tree = 0;
+    int32_t path_len = 0;
+    uint8_t path[k_block_tokens] = {};
+    int32_t tokens[k_block_tokens] = {};
+};
+
+static_assert(std::is_trivially_copyable_v<TreeProposal>);
+static_assert(std::is_trivially_copyable_v<TreeAcceptRecord>);
 static_assert(std::is_trivially_copyable_v<WorkspaceBytes>);
 static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<Params>);
@@ -310,14 +334,29 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    float* draft_logits, int logits_stride_elems, int32_t* tokens,
                    float* confidences, float* qstats, Params* p, uint32_t* barrier_ws,
                    int grid_ctas, Stream stream, bool enable_pdl = false,
-                   float min_confidence = -1.0f);
+                   float min_confidence = -1.0f, TreeProposal* tree_out = nullptr,
+                   void* tree_ws = nullptr);
 
 void suffix_update_bulk(const GpuSuffixState& st, const int32_t* tokens_dev, int count,
                         int start_pos, uint32_t gen, bool reset_meta, Stream stream);
 
 void hybrid_merge(const GpuSuffixState& st, const SmallTokens& small, uint32_t gen,
                   const SuffixCandidate& cand, bool do_merge, const Params* p, int32_t* tokens,
-                  float* confidences, float min_confidence, Stream stream, bool enable_pdl = false);
+                  float* confidences, float min_confidence, Stream stream, bool enable_pdl = false,
+                  TreeProposal* tree_prop = nullptr);
+
+void tree_verify_select(const TreeProposal* prop, int64_t* token_dev, int32_t* selected_width_dev,
+                        int32_t* branch_dev, uint64_t cond_handle, Stream stream);
+
+void tree_branch_select(const int32_t* branch_dev, uint64_t cond_handle, Stream stream);
+
+void tree_greedy_accept(const TreeProposal* prop, int m, const int32_t* target_argmax,
+                        uint16_t* taps_bf16, int32_t* accepted_out, int32_t* next_out,
+                        TreeAcceptRecord* rec_mapped, Stream stream);
+
+void tree_publish_linear(const int32_t* m_dev, const int32_t* accepted_dev,
+                         const int32_t* next_dev, const int64_t* token_dev,
+                         TreeAcceptRecord* rec_mapped, Stream stream);
 
 void fold_head(const void* unembed, const float* unembed_scales, int rows,
                const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,

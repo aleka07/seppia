@@ -56,17 +56,8 @@ static_assert(std::is_trivially_copyable_v<VerifyBackup>);
 static_assert(std::is_trivially_copyable_v<Widths>);
 static_assert(std::is_trivially_copyable_v<VerifyRecord>);
 
-void f32_to_bf16_rows(const float* src, int rows, int cols, uint16_t* dst_bf16,
-                      int64_t dst_stride_elems, Stream stream);
-
-void copy_taps_bf16(const uint16_t* src_bf16, int rows, int cols, int64_t src_stride_elems,
-                    uint16_t* dst_bf16, int64_t dst_stride_elems, Stream stream);
-
 void set_step_inputs(const int32_t* tokens_host, int m, int position, int64_t* token_dev,
                      int64_t* pos_dev, Stream stream);
-
-void update_token_slot(const int32_t* token_src_dev, int slot_index, int64_t* token_dev,
-                       Stream stream);
 
 void chain_advance(const int32_t* sampled_dev, int64_t* token_dev, int64_t* pos_dev, int position,
                    int32_t* host_token_mapped, const StatePtrs& state, const StepUndo& undo,
@@ -87,8 +78,6 @@ void verify_select(const float* conf_dev, const int32_t* drafts_dev, const int32
 
 void width_select(const int32_t* m_dev, const Widths& widths, ConditionalHandle handle,
                   Stream stream);
-
-void set_conditional(const int32_t* value_dev, ConditionalHandle handle, Stream stream);
 
 void verify_publish(const int32_t* m_dev, const int32_t* accepted_dev, const int32_t* next_dev,
                     const int64_t* token_dev, VerifyRecord* rec_mapped, Stream stream);

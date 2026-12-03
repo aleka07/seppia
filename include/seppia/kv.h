@@ -31,12 +31,6 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
     {"fp4", Format::fp4},
 });
 
-// Storage geometry per (block_tokens x 1 KV head) in block-major [block][kv_head] order.
-// - k8v4 & int4 V blocks are 1024 B (scale-free: V is RMS-normed before FWHT rotation, v'' / sqrt(128)).
-// - int8 K/V blocks are 2080 B (2048 B codes + 32 B FP16 per-token scales).
-// - fp4 K/V blocks are 1152 B (1024 B E2M1 nibbles + 128 B E4M3 group-16 scales).
-// - aux_block_bytes reserves space for optional residual streams (e.g. 1-bit QJL signs).
-// - is_hw_fp8_required is false for fp8 because sm_86 executes exact software E4M3 decode.
 struct Spec {
     Format format = Format::int8;
     bool is_low_bit = false;
@@ -61,7 +55,6 @@ constexpr Spec spec(Format fmt) noexcept {
     return Spec{fmt, false, false, false, 1, 0, 0, 0};
 }
 
-// 16-byte alignment on K, V, and aux guarantees uint4 vectorized kernel loads on every block boundary.
 static_assert([]() constexpr noexcept {
     for (const auto& [name, fmt] : k_format_names) {
         (void)name;
@@ -102,9 +95,6 @@ constexpr std::size_t total_bytes(Format fmt, int tokens) noexcept {
     return static_cast<std::size_t>(arch::k_full_visits) * visit_bytes(fmt, tokens);
 }
 
-// Block-major [block][kv_head] non-owning device view of all 8 full-attention KV caches.
-// Prefix [0, n) is contiguous from offset 0; every non-null k[i], v[i], and aux[i] base pointer
-// must be >=16-byte aligned for uint4 vectorized loads. Plain arrays stay unconditionally NVCC-safe.
 struct CacheView {
     void* k[arch::k_full_visits]{};
     void* v[arch::k_full_visits]{};

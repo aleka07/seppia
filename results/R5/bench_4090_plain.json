@@ -1,0 +1,57 @@
+{
+  "bench": "llm-serving-bench v3.3",
+  "model_id": "inkling-2-mini",
+  "gpu_name": "NVIDIA GeForce RTX 4090",
+  "max_ctx_tokens": 512000,
+  "bench_dir": "/home/lurenss/.cache/llm-serving-bench",
+  "short": {
+    "categories": {
+      "mt_bench": {
+        "prompt_count": 10,
+        "decode_tok_s": 210.11717290187315,
+        "ttft_median_ms": 37.109703499999995,
+        "ttft_p90_ms": 44.082647
+      },
+      "translation": {
+        "prompt_count": 10,
+        "decode_tok_s": 210.14587134790287,
+        "ttft_median_ms": 37.052327500000004,
+        "ttft_p90_ms": 41.178111
+      },
+      "summarization": {
+        "prompt_count": 10,
+        "decode_tok_s": 201.22425366118995,
+        "ttft_median_ms": 74.4078135,
+        "ttft_p90_ms": 103.669145
+      },
+      "qa": {
+        "prompt_count": 10,
+        "decode_tok_s": 209.4374989900017,
+        "ttft_median_ms": 31.743704,
+        "ttft_p90_ms": 37.686715
+      },
+      "math_reasoning": {
+        "prompt_count": 10,
+        "decode_tok_s": 210.05067814287378,
+        "ttft_median_ms": 40.015635,
+        "ttft_p90_ms": 44.694676
+      },
+      "rag": {
+        "prompt_count": 10,
+        "decode_tok_s": 200.50360481962477,
+        "ttft_median_ms": 76.8878605,
+        "ttft_p90_ms": 84.66846
+      },
+      "code (HumanEval)": {
+        "prompt_count": 20,
+        "decode_tok_s": 208.2666795865389,
+        "ttft_median_ms": 47.5245825,
+        "ttft_p90_ms": 51.689376
+      }
+    },
+    "total_prompts": 80,
+    "decode_tok_s": 206.96618135240288,
+    "ttft_median_ms": 44.196259,
+    "ttft_p90_ms": 77.130814
+  }
+}

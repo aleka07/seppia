@@ -104,7 +104,7 @@ seppia (single CLI binary: src/cli)
 | `src/weights/policy.cpp` | `seppia_weights` [CPU] | `seppia::weights` | `parse_overrides()`, `resolve()`, `summarize()`, `hash()` |
 | `src/gpu/host/profile.cpp` | `seppia_gpu_host` [CPU] | `seppia::gpu` | Pure CPU `is_supported()`, `pick()`, `describe()`, `fit_ctx()` |
 | `src/gpu/cuda/device.cpp` | `seppia_gpu_cuda` [CUDA `.cpp`] | `seppia::gpu` | `gpu::read()` querying all `Facts` once at startup (exact `cc == 120` `SEPPIA_HAS_SM120A`, cluster size `>= 2`, CUDA 12.8 `SWITCH`) |
-| `src/tier/host/{slab.h,slab.cpp}` | `seppia_tier_host` [CPU] | `seppia::tier` | `Slab` first-fit gap allocator, LRU eviction, prefix matching, strict-prefix superseding |
+| `src/tier/host/{slab,disk}.{h,cpp}` | `seppia_tier_host` [CPU] | `seppia::tier` | `Slab` first-fit gap allocator, LRU eviction, prefix matching, and NVMe disk KV parking tier |
 | `src/tier/cuda/{host_ram.cpp,make.cpp}` | `seppia_tier_cuda` [CUDA `.cpp`] | `seppia::tier` | `HostRam` (2 MiB hugepage pinned slab + per-entry `cuda::Event` fence + optional `spill_tier`) & `tier::make()` |
 | `src/draft/host/{shared.h}` | `seppia_draft_host` [CPU `INTERFACE`] | `seppia::draft` | CPU-testable draft helpers & future n-gram table |
 | `src/draft/cuda/{dspark.h,dspark.cpp,make.cpp}` | `seppia_draft_cuda` [CUDA `.cpp`] | `seppia::draft` | `Dspark` drafter (bucketed graphs, preallocated pinned `note_prompt`, `dspark-*.gguf`) & `draft::make()` |
@@ -122,13 +122,13 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `moe/{moe.h,up.cu,down.cu,route.cu,wgemm.cu}` (+ optional `{up,down,wgemm}_120a.cu`) | `seppia_kernels_moe` | `seppia::kernels::moe` | Seam 5: decode `up`/`down`, prefill `route`, and grouped `wgemm` for ALL expert formats |
 | `control/{control.h,ops.cu}` | `seppia_kernels_control` | `seppia::kernels::control` | Pipelined width-1 chain advance/undo, verify rollback, CUDA conditional switch ops |
 | `draft/{draft.h,device.cuh,rng.cuh,shortlist.h,block.cu,attention.cu,markov.cu,accept.cu,fold.cu}` | `seppia_kernels_draft` | `seppia::kernels::draft` | DSpark kernels (using `common/convert.cuh` + `blas/blas.h`) |
-| `head/{head.h,select.cu,radix.cu}` | `seppia_kernels_head` | `seppia::kernels::head` | Vectorized `argmax`, top-k/top-p radix sampling, Gumbel-max (caller-owned workspace) |
+| `head/{head.h,pruned_unembed.h,select.cu,radix.cu,pruned_unembed.cu}` | `seppia_kernels_head` | `seppia::kernels::head` | Vectorized `argmax`, exact Tensor Core pruned unembed, top-k/top-p radix sampling, Gumbel-max |
 | `vision/{vision.h,vision.cu}` | `seppia_kernels_vision` | `seppia::kernels::vision` | ViT patchify, 2D RoPE, LayerNorm, GELU, tile merge (uses `blas/blas.h`) |
 
 ### `src/model/` — Concrete `inkling2_loop` Runtime (100% `.cpp`, Zero `nvcc`!)
 | Folder & Files | Library | Namespace | One-Line Job |
 |---|---|---|---|
-| `src/model/host/{name_map,nvfp4_reorder}.{h,cpp}` | `seppia_model_host` [CPU] | `seppia::model` | `inkling2_loop` GGUF validation (rejects `inkling2`), canonical ↔ Safetensors ↔ GGUF ↔ GPTQ key maps, bit-exact NVFP4 re-order + 9 CPU FP32 reference dequantizers |
+| `src/model/host/{name_map,nvfp4_reorder,qcache}.{h,cpp}` | `seppia_model_host` [CPU] | `seppia::model`, `seppia::qcache` | `inkling2_loop` GGUF validation, canonical ↔ Safetensors ↔ GGUF ↔ GPTQ key maps, bit-exact NVFP4 re-order, and on-disk quantized weight cache |
 | `src/model/cuda/{data.h,workspace.h,weights.cpp,state.cpp,decoder.cpp,prefill.cpp,graphs.cpp,spec.cpp,vision.h,vision.cpp}` | `seppia_model_cuda` [CUDA `.cpp`] | `seppia::model` | `Weights`/`Layer`/`State`/`Buffers`, explicit `Workspace` (disjoint prefill/checkpoint/commit borrow slices + persistent `[0, ∞)` CTA counters), streamed weight load, 48-visit decode & chunked prefill, fixed `[4]` decode graphs, speculative loop, ViT |
 
 ### `src/text/`, `src/image/`, `src/engine/`, `src/serve/`, `src/cli/`, `web/`
@@ -139,16 +139,40 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `src/engine/host/{options,scheduler,fake}.{h,cpp}` | `seppia_engine_host` [CPU] | `seppia` | Single `Options` parser (only non-CLI `getenv` site), FIFO `Scheduler` (`CancelToken` cancellation), `FakeEngine` |
 | `src/engine/cuda/{session.h,session.cpp,live.cpp,validate.h,validate.cpp}` | `seppia_engine_cuda` [CUDA `.cpp`] | `seppia` | 4-tier prefix reuse + `tier::Store` parking, `[seppia:perf]` emit, `open_engine()`, and `validate` logits driver |
 | `src/serve/{http,openai,chat}.{h,cpp}`, `web/index.html` → `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | OpenAI `/v1/chat/completions` (zero-copy `prompt_ids` move), `/health`, `/v1/models`, `GET /v1/stats`, `GET /` sepia chat UI (generated via `${CMAKE_COMMAND} -P` and listed in `seppia_serve` `SOURCES` for Ninja safety) |
-| `src/cli/{args,banner,forced}.{h,cpp}`, `commands.h`, `{main,serve,bench,validate}.cpp` | `seppia` [CLI bin] | `seppia::cli` | Unified `seppia` binary (`serve | bench | validate`), `std::variant` `ArgParser`, locked ochre TTY banner |
+| `src/cli/{args,banner,bench_suite,forced}.{h,cpp}`, `commands.h`, `{main,serve,bench,validate}.cpp` | `seppia` [CLI bin] | `seppia::cli`, `seppia::bench` | Unified `seppia` binary (`serve | bench | validate`), `llm-serving-bench v3.3` runner, `std::variant` `ArgParser`, ochre TTY banner |
 
 ---
 
 ## 4. Test Layout (`tests/<tier>/<target>_<name>.cpp`, Target-Scoped Linking)
 
 Tiny helper-only library `seppia_test_support` (assertion macros + timing, no `main()` — every test TU defines `int main()`) links per test. All GPU tests (`l0` & `l1`) set `RESOURCE_LOCK gpu` and `SKIP_RETURN_CODE 77` (skip cleanly on GPU-less hosts or when `SEPPIA_MODEL_PATH` is unset); `-fno-fast-math -ffp-contract=off` is scoped strictly to L0 oracle TUs.
-- **`tests/cpu/`** (`ctest -L cpu`, zero CUDA):
-  `design_headers`, `core_parse_math`, `core_safetensors`, `core_gguf`, `core_layout_pack`, `weights_policy`, `gpu_profile`, `kv_math`, `tier_host`, `edit_parser`, `model_name_map`, `model_nvfp4_reorder`, `text_pyjson`, `text_tokenizer`, `text_stream`, `image_decode`, `engine_options`, `engine_scheduler`, `serve_stats_http`.
-- **`tests/l0/`** (GPU <2 GB synthetic, FP64 oracles + bit-lock hashes per `gpu::Precision`):
-  `kernels_dense_gemv`, `kernels_moe_experts`, `kernels_attn_decode`, `kernels_attn_lb`, `kernels_attn_prefill`, `kernels_head_sample`, `kernels_draft_block`, `kernels_vision_vit`, `kernels_bitlock`.
+- **`tests/cpu/`** (`ctest -L cpu`, 22 tests, zero CUDA):
+  `design_headers`, `core_parse_math`, `core_safetensors`, `core_gguf`, `core_layout_pack`, `weights_policy`, `gpu_profile`, `kv_math`, `tier_host`, `disk_tier`, `edit_parser`, `model_name_map`, `model_nvfp4_reorder`, `qcache`, `text_pyjson`, `text_tokenizer`, `text_stream`, `image_decode`, `engine_options`, `engine_scheduler`, `serve_stats_http`, `bench_suite`.
+- **`tests/l0/`** (`ctest -L l0`, 10 tests, GPU synthetic + FP64 oracles + bit-lock hashes):
+  `kernels_dense_gemv`, `kernels_moe_experts`, `kernels_attn_decode`, `kernels_attn_lb`, `kernels_attn_prefill`, `kernels_head_sample`, `kernels_pruned_unembed`, `kernels_draft_block`, `kernels_vision_vit`, `kernels_bitlock`.
 - **`tests/l1/`** (GPU + model weights):
   `model_layer`, `model_reuse`, `model_decode_graph` (eager vs graphed bit-identity via `Options::use_cuda_graphs`), `model_prefill`, `model_drafter`, `model_vision`.
+
+---
+
+## 5. CLI Serving Reference (`seppia serve` / `bench` / `validate`)
+
+```bash
+# 512K context + vision tower + DSpark drafter + pinned-RAM/NVMe KV parking on 24 GB GPUs
+seppia serve /path/to/Inkling-2-Mini \
+  --quant dense=int8,kv=k8v4,vision=int8 \
+  --ctx auto --vision --spec \
+  --kv-host-budget auto --kv-disk-dir /tmp/seppia-kv --kv-disk-budget 64G
+```
+
+| Flag | Scope | Behavior |
+|---|---|---|
+| `--quant COMP=FMT[,...]` | All commands | Unified repeatable quantization spec (`dense=<fmt>`, `kv=<fmt>`, `vision={auto,bf16,fp8,int8}`). Legacy `--dense` and `--kv` flags are rejected. |
+| `--ctx N\|auto` | All commands | Fixed context size or `auto` (`auto` fits up to `512K` tokens alongside `--vision` using remaining VRAM). |
+| `--vision` / `--no-vision` | All commands | Enable or disable the ViT tower; `--vision-path` loads an optional `mmproj-*.gguf` sidecar. |
+| `--image-max-tokens N` | `serve` | Per-image cap on `40x40` vision tiles/tokens (default: `4096`); larger images downscale to fit. |
+| `--max-image-tokens N` | `serve` | Total image-token cap across all images in a single request (default: `32768`). |
+| `--max-images N` | `serve` | Max images accepted per request (default: `16`); extra attachments are dropped gracefully with a system note. |
+| `--kv-host-budget SIZE\|auto\|off` | All commands | Pinned host-RAM KV prefix parking budget (`auto` sizes safely from available RAM). |
+| `--kv-disk-dir DIR` / `--kv-disk-budget SIZE` | All commands | Optional NVMe disk spill tier behind host-RAM KV parking. |
+| `--min-park-tokens N` | All commands | Minimum prompt length eligible for KV parking (default: `256`). |

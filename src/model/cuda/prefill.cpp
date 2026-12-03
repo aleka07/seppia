@@ -364,23 +364,7 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             const bool msgs = layer.loop && p > 0;
             const bool boundary = (l % k_block_layers == 0);
 
-            float* hid = nullptr;
-            const float* base = nullptr;
-            const float* write = nullptr;
-            if (v == 0) {
-                hid = pf.b0;
-                base = pf.b0;
-            } else if (l == arch::k_loop_start && p > 0) {
-                hid = pf.b1;
-                base = pf.b1;
-            } else {
-                hid = l == 6    ? pf.b1
-                      : l == 12 ? pf.b2[static_cast<std::size_t>(p)]
-                      : l == 18 ? pf.e[2]
-                                : pf.hid;
-                base = pf.part;
-                write = pf.y2;
-            }
+            auto [hid, base, write] = visit_inputs(pf, v, l, p);
 
             const edit::Visit prev_mlp_edit =
                 prev_v >= 0 ? edit_plan.mlp[static_cast<std::size_t>(prev_v)] : edit::Visit{};
@@ -429,7 +413,7 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
                           layer.attn_norm3, pf.xin);
             } else {
                 mix(pf.block_tables.attn_blocks_dev[vu], pf.block_tables.attn_nblocks[vu], base,
-                    write, prev_mlp_edit, partial_out, attn_q, attn_nq, layer.attn_norm_mix, pf.xin,
+                    write, prev_mlp_edit, partial_out, attn_q, attn_nq, layer.attn_norm3, pf.xin,
                     nullptr);
             }
 
@@ -604,10 +588,10 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
                 grows.h[0] = pf.mixm;
                 grows.msg[0] = pf.msgs + 3 * slab;
                 run_gates(grows, 1, layer.mlp1_gate_down, layer.mlp1_gate_forget,
-                          layer.mlp1_gate_gain, layer.mlp_norm1, pf.xm);
+                          layer.mlp1_gate_gain, layer.mlp_norm, pf.xm);
             } else {
                 mix(pf.block_tables.mlp_blocks_dev[vu], pf.block_tables.mlp_nblocks[vu], mbase,
-                    pf.y, edit_plan.attn[vu], pf.part, layer.mlp_query, 1, layer.mlp_norm1, pf.xm,
+                    pf.y, edit_plan.attn[vu], pf.part, layer.mlp_query, 1, layer.mlp_norm, pf.xm,
                     nullptr);
             }
 
@@ -618,38 +602,47 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             moe::route(pf.idx, t_len, route_work, stream);
             const std::size_t proj_scratch_bytes =
                 static_cast<std::size_t>(pf.max_chunk) * k_proj_rows_full * sizeof(uint16_t);
-            auto try_quantize_fp8 = [&](const uint16_t* src, int rows, int cols, uint8_t*& fp8_out,
-                                        float*& scales_out) -> bool {
-                constexpr std::size_t k_fp8_align_bytes = 256;
+            auto bind_q_scratch = [&](int rows, int cols, uint8_t*& codes_out,
+                                      float*& scales_out) -> bool {
+                constexpr std::size_t k_q_align_bytes = 256;
                 const std::size_t code_bytes =
-                    math::align_up(static_cast<std::size_t>(rows) * cols, k_fp8_align_bytes);
+                    math::align_up(static_cast<std::size_t>(rows) * cols, k_q_align_bytes);
                 const std::size_t scale_bytes = static_cast<std::size_t>(rows) * sizeof(float);
                 if (code_bytes + scale_bytes > proj_scratch_bytes) return false;
-                fp8_out = reinterpret_cast<uint8_t*>(pf.proj);
-                scales_out = reinterpret_cast<float*>(fp8_out + code_bytes);
-                moe::quantize_fp8(src, rows, cols, fp8_out, scales_out, stream);
+                codes_out = reinterpret_cast<uint8_t*>(pf.proj);
+                scales_out = reinterpret_cast<float*>(codes_out + code_bytes);
                 return true;
             };
-            uint8_t* q_fp8 = nullptr;
-            float* q_scales = nullptr;
-            if (moe::wgemm_fp8_supported(layer.experts.w13_format, layer.experts.gate_up, true,
-                                         facts) &&
-                try_quantize_fp8(pf.xm, t_len, k_hidden, q_fp8, q_scales)) {
-                moe::wgemm_gate_up_fp8(layer.experts, q_fp8, q_scales, t_len, route_work, pf.act,
-                                       facts, stream);
-                perf::state().moe_mma.hit(true);
-            } else {
-                moe::wgemm_gate_up(layer.experts, pf.xm, t_len, route_work, pf.act, facts, stream);
-            }
-            if (moe::wgemm_fp8_supported(layer.experts.w2_format, weights::GateUpLayout::interleaved,
-                                         false, facts) &&
-                try_quantize_fp8(pf.act, t_len * k_top_k, k_inter, q_fp8, q_scales)) {
-                moe::wgemm_down_fp8(layer.experts, q_fp8, q_scales, t_len, route_work, pf.down,
-                                    facts, stream);
-                perf::state().moe_mma.hit(true);
-            } else {
-                moe::wgemm_down(layer.experts, pf.act, t_len, route_work, pf.down, facts, stream);
-            }
+            auto run_moe_stage = [&](weights::ExpertFormat fmt, weights::GateUpLayout layout,
+                                     bool is_gate_up, const uint16_t* in_bf16, int q_rows,
+                                     int q_cols, uint16_t* out_bf16, auto fp8_fn, auto int8_fn,
+                                     auto bf16_fn) {
+                uint8_t* q_bytes = nullptr;
+                float* q_scales = nullptr;
+                if (moe::wgemm_fp8_supported(fmt, layout, is_gate_up, facts) &&
+                    bind_q_scratch(q_rows, q_cols, q_bytes, q_scales)) {
+                    moe::quantize_fp8(in_bf16, q_rows, q_cols, q_bytes, q_scales, stream);
+                    fp8_fn(layer.experts, q_bytes, q_scales, t_len, route_work, out_bf16, facts,
+                           stream);
+                    perf::state().moe_mma.hit(true);
+                } else if (!facts.has_fp8 &&
+                           moe::wgemm_int8_supported(fmt, layout, is_gate_up, facts) &&
+                           bind_q_scratch(q_rows, q_cols, q_bytes, q_scales)) {
+                    auto* q_i8 = reinterpret_cast<int8_t*>(q_bytes);
+                    moe::quantize_int8(in_bf16, q_rows, q_cols, q_i8, q_scales, stream);
+                    int8_fn(layer.experts, q_i8, q_scales, t_len, route_work, out_bf16, facts,
+                            stream);
+                    perf::state().moe_mma.hit(true);
+                } else {
+                    bf16_fn(layer.experts, in_bf16, t_len, route_work, out_bf16, facts, stream);
+                }
+            };
+            run_moe_stage(layer.experts.w13_format, layer.experts.gate_up, true, pf.xm, t_len,
+                          k_hidden, pf.act, moe::wgemm_gate_up_fp8, moe::wgemm_gate_up_int8,
+                          moe::wgemm_gate_up);
+            run_moe_stage(layer.experts.w2_format, weights::GateUpLayout::interleaved, false,
+                          pf.act, t_len * k_top_k, k_inter, pf.down, moe::wgemm_down_fp8,
+                          moe::wgemm_down_int8, moe::wgemm_down);
             moe::combine(pf.down, pf.wts, t_len, pf.moe_sum, stream);
             dense::static_conv(pf.moe_sum, k_hidden, t_len, k_hidden, layer.mlp_conv,
                                state.conv_mlp_at(v), pf.y2, stream);

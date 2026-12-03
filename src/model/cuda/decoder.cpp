@@ -5,9 +5,11 @@
 #include "kernels/moe/moe.h"
 #include "model/cuda/data.h"
 #include "model/cuda/workspace.h"
+#include "kernels/draft/draft.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace seppia::model {
@@ -51,12 +53,19 @@ Decoder::Decoder(const Weights& weights, const edit::Plan& edit_plan, State& sta
     seg_sliding_single_ = base + off0;
     seg_sliding_multi_ = base + off1;
     seg_full_ = base + off2;
+
+    tree_spec_.dev_buf = cuda::DeviceBuffer(64);
+    if (auto mapped = cuda::try_map(sizeof(kernels::draft::TreeAcceptRecord))) {
+        tree_spec_.record_host = std::move(*mapped);
+        std::memset(tree_spec_.record_host.data(), 0, sizeof(kernels::draft::TreeAcceptRecord));
+    }
 }
 
 Decoder::~Decoder() = default;
 
 void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, bool record_taps,
-                     Stream stream, const uint8_t* tree_mask_dev, const int8_t* pos_delta_dev) {
+                     Stream stream, const uint8_t* tree_mask_dev, const int8_t* pos_delta_dev,
+                     bool emit_logits) {
     SEPPIA_CHECK(b.m >= 1 && b.m <= 8, "Decoder::decode: invalid m");
     SEPPIA_CHECK(!history || b.has_history, "Decoder::decode: history requested without buffers");
 
@@ -97,23 +106,7 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         const bool msgs = layer.loop && p > 0;
         const bool boundary = (l % k_block_layers == 0);
 
-        float* hid = nullptr;
-        const float* base = nullptr;
-        const float* write = nullptr;
-        if (v == 0) {
-            hid = b.b0;
-            base = b.b0;
-        } else if (l == arch::k_loop_start && p > 0) {
-            hid = b.b1;
-            base = b.b1;
-        } else {
-            hid = l == 6    ? b.b1
-                  : l == 12 ? b.b2[static_cast<std::size_t>(p)]
-                  : l == 18 ? b.e[2]
-                            : b.hid;
-            base = b.part;
-            write = b.y2;
-        }
+        auto [hid, base, write] = visit_inputs(b, v, l, p);
 
         const edit::Visit prev_mlp_edit =
             prev_v >= 0 ? edit_.mlp[static_cast<std::size_t>(prev_v)] : edit::Visit{};
@@ -125,7 +118,7 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
             const float* src_base = i == 0 ? b.part : b.e[pm1];
             const float* src_write = i == 0 ? b.y2 : nullptr;
             const float* mq = weights_.message_queries + static_cast<std::size_t>(i) * 4 * k_hidden;
-            msg_mix = make_mix(b.msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
+            msg_mix = make_mix(b.block_tables.msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
                                i == 0 ? b.e[pm1] : nullptr, mq, 4, nullptr, nullptr, b.msgs);
             if (i == 0) write = nullptr;
         }
@@ -135,12 +128,12 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         float* partial_out = hid != base ? hid : nullptr;
 
         dense::Mix ap = msgs
-                            ? make_mix(b.attn_blocks_dev[vu], b.attn_nblocks[vu], base, write,
-                                       prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr,
-                                       nullptr, b.mixf)
-                            : make_mix(b.attn_blocks_dev[vu], b.attn_nblocks[vu], base, write,
-                                       prev_mlp_edit, partial_out, attn_q, attn_nq,
-                                       layer.attn_norm_mix, b.xin, nullptr);
+                            ? make_mix(b.block_tables.attn_blocks_dev[vu], b.block_tables.attn_nblocks[vu],
+                                       base, write, prev_mlp_edit, partial_out, attn_q, attn_nq,
+                                       nullptr, nullptr, b.mixf)
+                            : make_mix(b.block_tables.attn_blocks_dev[vu], b.block_tables.attn_nblocks[vu],
+                                       base, write, prev_mlp_edit, partial_out, attn_q, attn_nq,
+                                       layer.attn_norm3, b.xin, nullptr);
 
         if (tap < 3 && v == k_tap_visits[static_cast<std::size_t>(tap)]) {
             if (record_taps) {
@@ -217,16 +210,24 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         }
         attn::decode(a, facts_, paths_, stream);
 
-        dense::proj_conv(b.attn_out, m, layer.wo, layer.attn_conv, state_.conv_attn_at(v), b.y,
-                         history ? (b.hist_attn + vu * m * k_hidden) : nullptr, facts_, paths_,
-                         stream);
+        if (tree_mask_dev != nullptr) {
+            dense::proj_conv_tree(b.attn_out, m, layer.wo, layer.attn_conv, state_.conv_attn_at(v),
+                                  b.y, history ? (b.hist_attn + vu * m * k_hidden) : nullptr,
+                                  tree_mask_dev, facts_, paths_, stream);
+        } else {
+            dense::proj_conv(b.attn_out, m, layer.wo, layer.attn_conv, state_.conv_attn_at(v), b.y,
+                             history ? (b.hist_attn + vu * m * k_hidden) : nullptr, facts_, paths_,
+                             stream);
+        }
 
         const float* mbase = boundary ? nullptr : hid;
         dense::Mix mp =
-            msgs ? make_mix(b.mlp_blocks_dev[vu], b.mlp_nblocks[vu], mbase, b.y, edit_.attn[vu],
-                            b.part, layer.mlp_query, 1, nullptr, nullptr, b.mixm)
-                 : make_mix(b.mlp_blocks_dev[vu], b.mlp_nblocks[vu], mbase, b.y, edit_.attn[vu],
-                            b.part, layer.mlp_query, 1, layer.mlp_norm1, b.xm, nullptr);
+            msgs ? make_mix(b.block_tables.mlp_blocks_dev[vu], b.block_tables.mlp_nblocks[vu],
+                            mbase, b.y, edit_.attn[vu], b.part, layer.mlp_query, 1, nullptr,
+                            nullptr, b.mixm)
+                 : make_mix(b.block_tables.mlp_blocks_dev[vu], b.block_tables.mlp_nblocks[vu],
+                            mbase, b.y, edit_.attn[vu], b.part, layer.mlp_query, 1, layer.mlp_norm,
+                            b.xm, nullptr);
         if (history) {
             mp.copies[0] = dense::MixRowCopy{proj_out + k_seg_begin[k_seg_k], r_rows,
                                              b.hist_k + vu * m * k_kv_dim, k_kv_dim, k_kv_dim};
@@ -252,7 +253,7 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
             g.w_down = layer.mlp1_gate_down;
             g.w_forget = layer.mlp1_gate_forget;
             g.w_gain = layer.mlp1_gate_gain;
-            g.norm_w = layer.mlp_norm1;
+            g.norm_w = layer.mlp_norm;
             g.out_bf16 = b.xm;
             g.workspace = ds.dense;
             dense::mix_gate_router(mp, g, rt, facts_, paths_, stream);
@@ -261,14 +262,21 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         }
 
         moe::up(b.xm, m, b.idx, layer.experts, b.act, facts_, paths_, stream);
-        moe::down(b.act, m, b.idx, b.wts, layer.experts, layer.mlp_conv, state_.conv_mlp_at(v),
-                  b.y2, history ? (b.hist_mlp + vu * m * k_hidden) : nullptr, ds.moe, facts_,
-                  paths_, stream);
+        if (tree_mask_dev != nullptr) {
+            moe::down_tree(b.act, m, b.idx, b.wts, layer.experts, layer.mlp_conv,
+                           state_.conv_mlp_at(v), b.y2,
+                           history ? (b.hist_mlp + vu * m * k_hidden) : nullptr, tree_mask_dev,
+                           ds.moe, facts_, paths_, stream);
+        } else {
+            moe::down(b.act, m, b.idx, b.wts, layer.experts, layer.mlp_conv, state_.conv_mlp_at(v),
+                      b.y2, history ? (b.hist_mlp + vu * m * k_hidden) : nullptr, ds.moe, facts_,
+                      paths_, stream);
+        }
 
         prev_v = v;
     }
 
-    dense::Mix fp = make_mix(b.final_blocks_dev, 4, b.part, b.y2,
+    dense::Mix fp = make_mix(b.block_tables.final_blocks_dev, 4, b.part, b.y2,
                              edit_.mlp[static_cast<std::size_t>(prev_v)], nullptr,
                              weights_.final_query, 1, weights_.final_norm, b.xf, nullptr);
     if (record_taps) {
@@ -276,7 +284,9 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         fp.out_copy_stride = static_cast<int64_t>(k_num_taps) * k_hidden;
     }
     dense::mix(fp, paths_, stream);
-    dense::head(b.xf, m, weights_.unembed, b.logits, facts_, paths_, stream);
+    if (emit_logits) {
+        dense::head(b.xf, m, weights_.unembed, b.logits, facts_, paths_, stream);
+    }
 }
 
 }  // namespace seppia::model

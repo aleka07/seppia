@@ -79,7 +79,7 @@ bool test_argmax(const GpuContext& ctx, Rng& rng) {
         for (int v = 0; v < k_vocab; ++v) l[static_cast<std::size_t>(r) * k_vocab_stride + v] = static_cast<float>(rng.normal() * 2.0);
     }
     l[777] = 50.0f;
-    l[123] = 50.0f;  // tie: lower index wins
+    l[123] = 50.0f;
     l[static_cast<std::size_t>(1) * k_vocab_stride + (k_vocab - 1)] = 60.0f;
     l[static_cast<std::size_t>(4) * k_vocab_stride + 999] = 40.0f;
     l[static_cast<std::size_t>(4) * k_vocab_stride + 77] = 40.0f;
@@ -174,8 +174,8 @@ bool test_sample_seed_and_uniform(const GpuContext& ctx, Rng& rng) {
 }
 
 bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
-    constexpr int k_v = 16;  // multiple of 4 for float4 alignment
-    constexpr int k_m = 4;   // 3 drafts + 1 bonus
+    constexpr int k_v = 16;
+    constexpr int k_m = 4;
     DeviceArray<uint8_t> sc;
     DeviceArray<uint32_t> ct;
     const head::Workspace ws = alloc_ws(8, sc, ct);
@@ -185,7 +185,6 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
 
     bool ok = true;
 
-    // 1. Greedy verify_accept (both distribution and greedy_only modes)
     {
         std::vector<float> tgt(k_m * k_v, -10.0f);
         tgt[0 * k_v + 3] = 5.0f;
@@ -214,8 +213,6 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         }
     }
 
-    // 2. greedy_only point-mass rejection at T > 0:
-    // Verify empirical distribution matches target p when q(d_0) = 1.
     {
         const int trials = 12000;
         std::vector<double> target_p0(k_v), target_p1(k_v);
@@ -259,7 +256,7 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
                 ++counts0[d0];
                 ++acc_cnt;
             } else {
-                SEPPIA_TEST_CHECK(res[t].next != d0);  // point-mass rejection excludes d0
+                SEPPIA_TEST_CHECK(res[t].next != d0);
                 ++counts0[res[t].next];
             }
         }
@@ -277,7 +274,6 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         ok &= (max_z < 5.0);
     }
 
-    // 3. distribution verify_accept at T > 0
     {
         const int trials = 8000;
         std::vector<float> tgt(2 * k_v), dlog(k_v);

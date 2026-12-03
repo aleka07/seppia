@@ -13,28 +13,8 @@ namespace {
 
 constexpr int k_od = k_d / k_cs;
 
-struct TcParams {
-    const float* proj;
+struct TcParams : DecodeBaseParams {
     int proj_cols;
-    int64_t cap;
-    int log_scaling;
-    const float* q_scale;
-    const float* r_scale;
-    const float* rel_proj;
-    const float* k_conv;
-    const float* v_conv;
-    float* conv_k;
-    float* conv_v;
-    void* k_cache;
-    void* v_cache;
-    int64_t* kpos;
-    const int64_t* pos;
-    uint32_t* counters;
-    float* part;
-    __nv_bfloat16* out;
-    uint32_t zero_opaque;
-    int cs;
-    int use_cluster;
     const uint8_t* tree_mask;
     const int8_t* pos_delta;
 };
@@ -94,6 +74,7 @@ constexpr int tc_min_blocks(bool full) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
     return full ? 1 : 2;
 #else
+    (void)full;
     return 2;
 #endif
 }
@@ -138,21 +119,8 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     auto* const vc = static_cast<CacheT*>(p.v_cache);
     const uint64_t kvpol = l2::policy<Evict>();
 
-    for (int i = tid; i < k_gqa * k_d / 4; i += k_nt) {
-        cp_ca16(sm + L::k_qs + 4 * i, p.q_scale + g * k_gqa * k_d + 4 * i);
-    }
-    for (int i = tid; i < k_gqa * k_rel_dim / 4; i += k_nt) {
-        cp_ca16(sm + L::k_rs + 4 * i, p.r_scale + g * k_gqa * k_rel_dim + 4 * i);
-    }
+    stage_decode_weights<Full>(p, g, tid, owner, sm + L::k_qs, sm + L::k_rs, sm + L::k_w);
     if (owner) {
-        for (int i = tid; i < 2 * k_d; i += k_nt) {
-            const int kv = i / k_d;
-            const int q = i % k_d;
-            const float* w = kv ? p.v_conv : p.k_conv;
-            cp_ca16(sm + L::k_w + 4 * i,
-                    Full ? (w + (q / (k_d / 4)) * k_conv_c + g * k_d + 4 * (q % (k_d / 4)))
-                         : (w + (g * k_d + q) * 4));
-        }
         for (int i = tid; i < k_rel_dim * 2; i += k_nt) {
             cp_ca16(sm + L::k_relp0 + 4 * i, p.rel_proj + (i / 2) * k_rel_extent + 4 * (i % 2));
         }
@@ -232,16 +200,8 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
 
     pdl_wait_fenced(p.zero_opaque);
 
-    for (int i = tid; i < M * k_gqa * k_d / 4; i += k_nt) {
-        cp_ca16(sm + L::k_q + 4 * i,
-                p.proj + static_cast<std::size_t>(i / (k_gqa * k_d / 4)) * proj_cols +
-                    g * k_gqa * k_d + 4 * (i % (k_gqa * k_d / 4)));
-    }
-    for (int i = tid; i < M * k_gqa * k_rel_dim / 4; i += k_nt) {
-        cp_ca16(sm + L::k_rel + 4 * i,
-                p.proj + static_cast<std::size_t>(i / (k_gqa * k_rel_dim / 4)) * proj_cols +
-                    k_off_rel + g * k_gqa * k_rel_dim + 4 * (i % (k_gqa * k_rel_dim / 4)));
-    }
+    stage_decode_inputs<M, Full>(p, proj_cols, g, tid, owner, sm + L::k_q, sm + L::k_rel,
+                                 sm + L::k_sink, sm + L::k_st, sm + L::k_x, sm + L::k_dyn);
 #if __CUDA_ARCH__ >= 900
     if (p.use_cluster) {
         for (int i = tid; i < k_rows * k_od / 4; i += k_nt) {
@@ -253,34 +213,6 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         }
     }
 #endif
-    for (int i = tid; i < k_rows; i += k_nt) {
-        cp_ca4(sm + L::k_sink + i,
-               p.proj + static_cast<std::size_t>(i / k_gqa) * proj_cols + k_off_sink +
-                   g * k_gqa + (i % k_gqa));
-    }
-    if (owner) {
-        for (int i = tid; i < 3 * 2 * k_d / 4; i += k_nt) {
-            const int j = i / (2 * k_d / 4);
-            const int kv = (i / (k_d / 4)) % 2;
-            const int q = i % (k_d / 4);
-            cp_ca16(sm + L::k_st + 4 * i, (kv ? p.conv_v : p.conv_k) + j * k_conv_c + g * k_d + 4 * q);
-        }
-        for (int i = tid; i < M * 2 * k_d / 4; i += k_nt) {
-            const int m = i / (2 * k_d / 4);
-            const int kv = (i / (k_d / 4)) % 2;
-            const int q = i % (k_d / 4);
-            cp_ca16(sm + L::k_x + 4 * i,
-                    p.proj + static_cast<std::size_t>(m) * proj_cols + (kv ? k_off_v : k_off_k) +
-                        g * k_d + 4 * q);
-        }
-        if constexpr (Full) {
-            for (int i = tid; i < M * 2; i += k_nt) {
-                cp_ca16(sm + L::k_dyn + 4 * i,
-                        p.proj + static_cast<std::size_t>(i / 2) * proj_cols +
-                            ((i % 2) ? k_off_vdyn : k_off_kdyn) + g * 4);
-            }
-        }
-    }
 
     if constexpr (F8) {
         cp_async_commit();
@@ -664,32 +596,15 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     }
 
     auto owner_writes = [&](bool write_rows) {
-        if (write_rows) {
-            for (int idx = tid; idx < 2 * M * 16; idx += k_nt) {
-                const int kv = idx / (M * 16);
-                const int m = (idx / 16) % M;
-                const int c8 = idx % 16;
-                const int row = Full ? (p0 + m) : ((p0 + m) & (k_window - 1));
-                const uint4 u = reinterpret_cast<const uint4*>(&s_nkv[kv][m][0])[c8];
-                CacheT* const dst = (kv ? vc : kc) + (static_cast<std::size_t>(row) * k_hkv + g) * k_d;
-                if constexpr (F8) {
-                    float f[8];
-                    unpack_bf16x8(u, f);
-                    reinterpret_cast<uint2*>(dst)[c8] = make_uint2(
-                        fp8x::f32x4_to_e4m3x4(f[0], f[1], f[2], f[3]),
-                        fp8x::f32x4_to_e4m3x4(f[4], f[5], f[6], f[7]));
-                } else {
-                    reinterpret_cast<uint4*>(dst)[c8] = u;
-                }
-            }
-        }
-        if constexpr (!Tree) {
-            for (int idx = tid; idx < 3 * 2 * k_d; idx += k_nt) {
-                const int i = idx / (2 * k_d);
-                const int kv = (idx / k_d) % 2;
-                const int ch = idx % k_d;
-                (kv ? p.conv_v : p.conv_k)[i * k_conv_c + g * k_d + ch] = sm[L::k_nst + idx];
-            }
+        if (write_rows) write_new_kv_rows<M, Full, F8, k_nt>(s_nkv, kc, vc, g, p0, tid);
+        if constexpr (!Tree) store_conv_state(sm + L::k_nst, p.conv_k, p.conv_v, g, tid);
+    };
+    auto commit_ring_kpos = [&]() {
+        __threadfence();
+        if (atomic_add_acq_rel(p.counters, 1u) == static_cast<uint32_t>(k_hkv - 1)) {
+            __threadfence();
+            for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (k_window - 1)] = p0 + m;
+            p.counters[0] = 0u;
         }
     };
 
@@ -736,14 +651,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 }
             } else {
                 __syncthreads();
-                if (tid == 0) {
-                    __threadfence();
-                    if (atomicAdd(p.counters, 1u) == static_cast<uint32_t>(k_hkv - 1)) {
-                        __threadfence();
-                        for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (k_window - 1)] = p0 + m;
-                        p.counters[0] = 0u;
-                    }
-                }
+                if (tid == 0) commit_ring_kpos();
                 __syncthreads();
             }
         }
@@ -784,41 +692,8 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
 #if __CUDA_ARCH__ >= 900
     if (p.use_cluster) {
         asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
-        if (!Full && owner && tid == k_nt - 1) {
-            __threadfence();
-            if (atomicAdd(p.counters, 1u) == static_cast<uint32_t>(k_hkv - 1)) {
-                __threadfence();
-                for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (k_window - 1)] = p0 + m;
-                p.counters[0] = 0u;
-            }
-        }
-        if (tid < k_rows * k_od) {
-            const int row = tid / k_od;
-            const int dim = rank * k_od + tid % k_od;
-            const float* src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
-            float2 ml[k_cs];
-            float ov[k_cs];
-#pragma unroll
-            for (int q = 0; q < k_cs; ++q) {
-                ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * k_rows * k_pstr + k_d));
-                ov[q] = __ldcg(src + q * k_rows * k_pstr + dim);
-            }
-            const float sink = sm[L::k_sink + row] * k_log2e;
-            float mx = sink;
-#pragma unroll
-            for (int q = 0; q < k_cs; ++q) mx = fmaxf(mx, ml[q].x);
-            float l = ex2_approx_ftz(sink - mx);
-            float a = 0.0f;
-#pragma unroll
-            for (int q = 0; q < k_cs; ++q) {
-                const float f = ex2_approx_ftz(ml[q].x - mx);
-                l += ml[q].y * f;
-                a = fmaf(ov[q], f, a);
-            }
-            const float gate = sigmoid_fast(sm[L::k_gate + tid]);
-            p.out[static_cast<std::size_t>(row / k_gqa) * k_hq * k_d + (g * k_gqa + row % k_gqa) * k_d + dim] =
-                __float2bfloat16_rn(round_bf16(a / l) * gate);
-        }
+        if (!Full && owner && tid == k_nt - 1) commit_ring_kpos();
+        cluster_reduce_decode<k_rows>(p.part, sm + L::k_sink, sm + L::k_gate, p.out, g, rank, cs, tid);
         if (owner) owner_writes(true);
         pdl_launch_dependents();
         return;
@@ -837,23 +712,19 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             }
         }
     }
-    __shared__ uint32_t s_last;
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) s_last = (atomic_add_acq_rel(p.counters + 1 + g, 1u) == static_cast<uint32_t>(cs - 1)) ? 1u : 0u;
-    __syncthreads();
-    if (!s_last) {
-        if (owner) {
-            owner_writes(direct_kv_write);
-            if constexpr (!Full) {
-                if (direct_kv_write && g == 0 && tid == 0) {
-                    for (int m = 0; m < M; ++m) p.kpos[p0 + m] = p0 + m;
-                }
+    auto finish_owner_direct = [&]() {
+        owner_writes(direct_kv_write);
+        if constexpr (!Full) {
+            if (direct_kv_write && g == 0 && tid == 0) {
+                for (int m = 0; m < M; ++m) p.kpos[p0 + m] = p0 + m;
             }
         }
+    };
+    __shared__ uint32_t s_last;
+    if (!split_barrier_last(p.counters + 1 + g, cs, tid, s_last)) {
+        if (owner) finish_owner_direct();
         return;
     }
-    if (tid == 0) p.counters[1 + g] = 0u;
 
     float* const w_merge = sm + k_rows * k_d;
     for (int row = tid >> 4; row < k_rows; row += k_nt / 16) {
@@ -881,22 +752,11 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         const int hq = g * k_gqa + row % k_gqa;
         const float4 gl = __ldcg(reinterpret_cast<const float4*>(
             p.proj + static_cast<std::size_t>(tok) * proj_cols + k_off_gate + hq * k_d + 4 * d4));
-        const float y0 = round_bf16(o.x) * sigmoid_fast(gl.x);
-        const float y1 = round_bf16(o.y) * sigmoid_fast(gl.y);
-        const float y2 = round_bf16(o.z) * sigmoid_fast(gl.z);
-        const float y3 = round_bf16(o.w) * sigmoid_fast(gl.w);
-        reinterpret_cast<uint2*>(p.out + (static_cast<std::size_t>(tok) * k_hq + hq) * k_d)[d4] =
-            make_uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
+        store_gated_bf16x4(o, 1.0f, gl,
+                           p.out + (static_cast<std::size_t>(tok) * k_hq + hq) * k_d + 4 * d4);
     }
     pdl_launch_dependents();
-    if (owner) {
-        owner_writes(direct_kv_write);
-        if constexpr (!Full) {
-            if (direct_kv_write && g == 0 && tid == 0) {
-                for (int m = 0; m < M; ++m) p.kpos[p0 + m] = p0 + m;
-            }
-        }
-    }
+    if (owner) finish_owner_direct();
     if constexpr (!Full) {
         if (!direct_kv_write) {
             for (int idx = tid; idx < 2 * M * 16; idx += k_nt) {
@@ -908,13 +768,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 reinterpret_cast<uint4*>(dst)[c8] = __ldcg(reinterpret_cast<const uint4*>(stage) + idx);
             }
             __syncthreads();
-            if (tid == 0) {
-                __threadfence();
-                if (atomic_add_acq_rel(p.counters, 1u) == static_cast<uint32_t>(k_hkv - 1)) {
-                    for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (k_window - 1)] = p0 + m;
-                    p.counters[0] = 0u;
-                }
-            }
+            if (tid == 0) commit_ring_kpos();
         }
     }
 }
@@ -924,13 +778,7 @@ void launch_tc_impl(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool
                     cudaStream_t stream) {
     auto fn = decode_tc_kernel<M, Full, F8, Scs, Evict, Tree>;
     constexpr std::size_t k_smem = TcSmem<M, F8>::k_bytes;
-    static const int per_sm_cached = [&] {
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(k_smem)));
-        int per_sm = 1;
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, k_nt, k_smem));
-        return std::max(1, per_sm);
-    }();
+    static const int per_sm_cached = cached_occupancy_blocks(fn, k_smem, k_nt);
     static bool cluster_attr_set = false;
     if (use_cluster && !cluster_attr_set) {
         CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -949,41 +797,9 @@ void launch_tc_impl(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, p));
 }
 
-template <int M, bool Full, bool F8, l2::Evict Evict, bool Tree>
-void launch_tc_split(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool use_pdl,
-                     cudaStream_t stream) {
-    if constexpr (Full) {
-        launch_tc_impl<M, true, F8, k_cs, Evict, Tree>(p, facts, use_cluster, use_pdl, stream);
-    } else {
-        if (use_cluster || facts.sms >= k_hkv * k_cs) {
-            launch_tc_impl<M, false, false, k_cs, Evict, Tree>(p, facts, use_cluster, use_pdl, stream);
-        } else {
-            launch_tc_impl<M, false, false, k_cs / 2, Evict, Tree>(p, facts, use_cluster, use_pdl, stream);
-        }
-    }
-}
-
-template <bool Full, bool F8, l2::Evict Evict, bool Tree>
-void launch_tc_m(int m, TcParams& p, const gpu::Facts& facts, bool use_cluster, bool use_pdl,
-                 cudaStream_t stream) {
-    switch (m) {
-        case 2: launch_tc_split<2, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
-        case 3: launch_tc_split<3, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
-        case 4: launch_tc_split<4, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
-        case 5: launch_tc_split<5, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
-        case 6: launch_tc_split<6, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
-        case 7: launch_tc_split<7, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
-        case 8: launch_tc_split<8, Full, F8, Evict, Tree>(p, facts, use_cluster, use_pdl, stream); break;
-        default: SEPPIA_CHECK(false, "attn::decode_tc: m must be in 2..8");
-    }
-}
-
-struct ConvPtrs4 {
-    float* p[4];
-};
-
-struct ConstConvPtrs4 {
-    const float* p[4];
+template <class T>
+struct Ptr4 {
+    T* p[4];
 };
 
 template <class Ptr>
@@ -995,7 +811,7 @@ constexpr int k_conv_row_f4 = (2 * k_conv_c + 2 * arch::k_hidden) / 4;
 constexpr int k_conv_total_f4 = arch::k_visits * k_conv_row_f4;
 
 __global__ void __launch_bounds__(k_nt)
-compact_conv_kernel(ConvPtrs4 dst, ConstConvPtrs4 backup, ConstConvPtrs4 hist, int m,
+compact_conv_kernel(Ptr4<float> dst, Ptr4<const float> backup, Ptr4<const float> hist, int m,
                     int path_len, uint64_t path_pack) {
     const int i = blockIdx.x * k_nt + threadIdx.x;
     if (i >= 3 * k_conv_total_f4) return;
@@ -1005,21 +821,13 @@ compact_conv_kernel(ConvPtrs4 dst, ConstConvPtrs4 backup, ConstConvPtrs4 hist, i
     const int c = q % k_conv_row_f4;
     constexpr int k_k4 = k_conv_c / 4;
     constexpr int k_h4 = arch::k_hidden / 4;
-    int t = 3;
-    int col = c - 2 * k_k4 - k_h4;
-    int cols = k_h4;
+    int t = 3, col = c - 2 * k_k4 - k_h4, cols = k_h4;
     if (c < k_k4) {
-        t = 0;
-        col = c;
-        cols = k_k4;
+        t = 0; col = c; cols = k_k4;
     } else if (c < 2 * k_k4) {
-        t = 1;
-        col = c - k_k4;
-        cols = k_k4;
+        t = 1; col = c - k_k4; cols = k_k4;
     } else if (c < 2 * k_k4 + k_h4) {
-        t = 2;
-        col = c - 2 * k_k4;
-        cols = k_h4;
+        t = 2; col = c - 2 * k_k4; cols = k_h4;
     }
     const int src = path_len + j;
     float4 x;
@@ -1045,46 +853,32 @@ void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
 
     TcParams p{};
-    p.proj = args.proj;
+    fill_decode_base(p, args, full, k_cs, use_cluster);
     p.proj_cols = full ? k_proj_cols_full : k_proj_cols_sliding;
-    p.cap = args.cache_rows;
-    p.log_scaling = args.log_scaling ? 1 : 0;
-    p.q_scale = args.q_scale;
-    p.r_scale = args.r_scale;
-    p.rel_proj = args.rel_proj;
-    p.k_conv = args.k_conv;
-    p.v_conv = args.v_conv;
-    p.conv_k = args.conv_k_state;
-    p.conv_v = args.conv_v_state;
-    p.k_cache = args.k_cache;
-    p.v_cache = args.v_cache;
-    p.kpos = full ? nullptr : args.kpos;
-    p.pos = args.pos;
-    p.counters = args.workspace.counters;
-    p.part = static_cast<float*>(args.workspace.scratch);
-    p.out = static_cast<__nv_bfloat16*>(args.out);
-    p.zero_opaque = 0u;
-    p.cs = k_cs;
-    p.use_cluster = use_cluster ? 1 : 0;
     p.tree_mask = args.tree_mask;
     p.pos_delta = args.pos_delta;
 
-    auto dispatch = [&](auto tree_tag) {
-        constexpr bool k_tree = decltype(tree_tag)::value;
-        if (full) {
-            if (fp8) {
-                if (use_l2) launch_tc_m<true, true, l2::Evict::first, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
-                else launch_tc_m<true, true, l2::Evict::none, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
-            } else {
-                if (use_l2) launch_tc_m<true, false, l2::Evict::first, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
-                else launch_tc_m<true, false, l2::Evict::none, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
+    dispatch_m<2, k_max_decode_m>(args.m, "attn::decode_tc: m must be in 2..8", [&](auto m_c) {
+        constexpr int k_m = decltype(m_c)::value;
+        dispatch_bool(use_tree, [&](auto tree_c) {
+            constexpr bool k_tree = decltype(tree_c)::value;
+            if (!full) {
+                dispatch_bool(use_cluster || facts.sms >= k_hkv * k_cs, [&](auto hi_c) {
+                    constexpr int k_scs = decltype(hi_c)::value ? k_cs : (k_cs / 2);
+                    launch_tc_impl<k_m, false, false, k_scs, l2::Evict::none, k_tree>(
+                        p, facts, use_cluster, use_pdl, stream);
+                });
+                return;
             }
-        } else {
-            launch_tc_m<false, false, l2::Evict::none, k_tree>(args.m, p, facts, use_cluster, use_pdl, stream);
-        }
-    };
-    if (use_tree) dispatch(std::true_type{});
-    else dispatch(std::false_type{});
+            dispatch_bool(fp8, [&](auto fp8_c) {
+                dispatch_bool(use_l2, [&](auto l2_c) {
+                    constexpr l2::Evict k_ev = decltype(l2_c)::value ? l2::Evict::first : l2::Evict::none;
+                    launch_tc_impl<k_m, true, decltype(fp8_c)::value, k_cs, k_ev, k_tree>(
+                        p, facts, use_cluster, use_pdl, stream);
+                });
+            });
+        });
+    });
 }
 
 }  // namespace seppia::kernels::attn::detail
@@ -1095,9 +889,9 @@ void compact_conv(const CompactConv& args, Stream stream) {
     SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "attn::compact_conv: m out of range");
     SEPPIA_CHECK(args.path_len >= 1 && args.path_len <= args.m,
                  "attn::compact_conv: path_len out of range");
-    detail::ConvPtrs4 dst{};
-    detail::ConstConvPtrs4 bk{};
-    detail::ConstConvPtrs4 hist{};
+    detail::Ptr4<float> dst{};
+    detail::Ptr4<const float> bk{};
+    detail::Ptr4<const float> hist{};
     for (int t = 0; t < 4; ++t) {
         SEPPIA_CHECK(args.conv[t] && args.backup[t] && args.hist[t],
                      "attn::compact_conv: null pointer");
@@ -1105,13 +899,8 @@ void compact_conv(const CompactConv& args, Stream stream) {
         bk.p[t] = args.backup[t];
         hist.p[t] = args.hist[t];
     }
-    uint64_t path_pack = 0ULL;
-    for (int k = 0; k < args.path_len; ++k) {
-        SEPPIA_CHECK(args.path[k] < args.m, "attn::compact_conv: path index out of range");
-        SEPPIA_CHECK(k == 0 || args.path[k] > args.path[k - 1],
-                     "attn::compact_conv: path must be strictly increasing");
-        path_pack |= static_cast<uint64_t>(args.path[k]) << (8 * k);
-    }
+    const uint64_t path_pack =
+        detail::pack_strict_path(args.path, args.m, args.path_len, "attn::compact_conv: invalid path");
     constexpr int k_items = 3 * detail::k_conv_total_f4;
     const unsigned blocks = static_cast<unsigned>((k_items + detail::k_nt - 1) / detail::k_nt);
     detail::compact_conv_kernel<<<blocks, detail::k_nt, 0, stream>>>(

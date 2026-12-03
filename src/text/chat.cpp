@@ -390,8 +390,6 @@ Json normalize_effort(const Json& effort) {
   return Json(value.get<double>());
 }
 
-Json normalize_messages(const Json& messages) { return normalize_messages_impl(messages, false); }
-
 std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas) {
   std::vector<Delta> out;
   for (const Delta& d : deltas) {
@@ -452,11 +450,6 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_path) {
 }
 
 const Tokenizer& ChatFormat::tokenizer() const { return data_->tokenizer; }
-
-void ChatFormat::clear_render_cache() const {
-  std::lock_guard lock(data_->cache->mu);
-  data_->cache->entries.clear();
-}
 
 std::vector<int32_t> ChatFormat::stop_ids() const {
   std::vector<int32_t> ids(data_->stop_ids.begin(), data_->stop_ids.end());

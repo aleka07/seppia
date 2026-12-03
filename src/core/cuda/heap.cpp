@@ -237,32 +237,26 @@ void Heap::release() noexcept {
     granularity_bytes_ = 0;
 }
 
-void* Heap::alloc(std::size_t bytes, std::size_t align_bytes) {
-    if (bytes == 0) throw std::invalid_argument("cuda::Heap::alloc: bytes must be nonzero");
+void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op) {
+    if (bytes == 0) throw std::invalid_argument(std::string("cuda::Heap::") + op + ": bytes must be nonzero");
     if (!math::is_pow2(align_bytes)) {
-        throw std::invalid_argument("cuda::Heap::alloc: align_bytes must be a power of two");
+        throw std::invalid_argument(std::string("cuda::Heap::") + op + ": align_bytes must be a power of two");
     }
     ensure_reserved();
     const std::size_t offset = math::align_up(base_ + used_bytes_, align_bytes) - base_;
     if (bytes > reserved_bytes_ || offset > reserved_bytes_ - bytes) throw std::bad_alloc();
     const std::size_t end = offset + bytes;
-    grow(end);
+    if (commit) grow(end);
     used_bytes_ = end;
     return reinterpret_cast<void*>(base_ + offset);
 }
 
+void* Heap::alloc(std::size_t bytes, std::size_t align_bytes) {
+    return bump_alloc(bytes, align_bytes, true, "alloc");
+}
+
 void* Heap::reserve_slice(std::size_t bytes, std::size_t align_bytes) {
-    if (bytes == 0) {
-        throw std::invalid_argument("cuda::Heap::reserve_slice: bytes must be nonzero");
-    }
-    if (!math::is_pow2(align_bytes)) {
-        throw std::invalid_argument("cuda::Heap::reserve_slice: align_bytes must be a power of two");
-    }
-    ensure_reserved();
-    const std::size_t offset = math::align_up(base_ + used_bytes_, align_bytes) - base_;
-    if (bytes > reserved_bytes_ || offset > reserved_bytes_ - bytes) throw std::bad_alloc();
-    used_bytes_ = offset + bytes;
-    return reinterpret_cast<void*>(base_ + offset);
+    return bump_alloc(bytes, align_bytes, false, "reserve_slice");
 }
 
 }  // namespace seppia::cuda

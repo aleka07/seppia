@@ -155,30 +155,6 @@ std::size_t utf8_offset(std::string_view text, std::size_t index) noexcept {
   return text.size();
 }
 
-bool is_letter(std::int32_t codepoint) noexcept {
-  switch (utf8proc_category(codepoint)) {
-    case UTF8PROC_CATEGORY_LU:
-    case UTF8PROC_CATEGORY_LL:
-    case UTF8PROC_CATEGORY_LT:
-    case UTF8PROC_CATEGORY_LM:
-    case UTF8PROC_CATEGORY_LO:
-      return true;
-    default:
-      return false;
-  }
-}
-
-bool is_mark(std::int32_t codepoint) noexcept {
-  switch (utf8proc_category(codepoint)) {
-    case UTF8PROC_CATEGORY_MN:
-    case UTF8PROC_CATEGORY_MC:
-    case UTF8PROC_CATEGORY_ME:
-      return true;
-    default:
-      return false;
-  }
-}
-
 bool is_number(std::int32_t codepoint) noexcept {
   switch (utf8proc_category(codepoint)) {
     case UTF8PROC_CATEGORY_ND:

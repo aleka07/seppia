@@ -38,6 +38,10 @@ void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* 
                float* conv_state, float* out, float* conv_hist, const gpu::Facts& facts,
                const gpu::Paths& paths, Stream stream);
 
+void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
+                    float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
 void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream);
 
@@ -148,12 +152,6 @@ void gate_apply(const float* h, const float* msg, const float* f, const float* g
                 const float* norm_w, int tokens, void* out_bf16, Stream stream);
 
 void block_residual_prefill(const Mix& args, Stream stream);
-
-void split_qkv(const void* proj_bf16, int proj_ld, int tokens, void* q_bf16, void* k_bf16,
-               void* v_bf16, Stream stream);
-
-void add_bias_copy(const float* src, const float* bias, int rows, int cols, int src_ld, int dst_ld,
-                   float* dst, Stream stream);
 
 void widen_ids(const int32_t* in, int tokens, int64_t* out, int32_t negative_as, Stream stream);
 

@@ -78,9 +78,14 @@ __device__ __forceinline__ void convert_v_smem_f16(uint16_t* vs, int tid) {
     }
 }
 
-__device__ __forceinline__ void load_k_fp8_to_smem(uint16_t* ks, const void* src_base, int kv_len,
-                                                   int g, int j0, int tid) {
+template <bool ToF16>
+__device__ __forceinline__ void load_kv_fp8_to_smem(uint16_t* dst, const void* src_base, int kv_len,
+                                                    int g, int j0, int tid) {
     const auto* ptr = static_cast<const uint8_t*>(src_base);
+    auto cvt = [](uint32_t pair) -> uint32_t {
+        if constexpr (ToF16) return fp8x::e4m3x2_to_f16x2(pair);
+        else return fp8x::e4m3x2_to_bf16x2(pair);
+    };
 #pragma unroll
     for (int u = 0; u < (k_bk * (k_d / 16)) / k_pf_nt; ++u) {
         const int id = tid + u * k_pf_nt;
@@ -92,43 +97,10 @@ __device__ __forceinline__ void load_k_fp8_to_smem(uint16_t* ks, const void* src
             raw = __ldg(reinterpret_cast<const uint4*>(
                 ptr + static_cast<std::size_t>(j) * k_conv_c + g * k_d + c * 16));
         }
-        const uint4 k0 = make_uint4(fp8x::e4m3x2_to_bf16x2(raw.x & 0xFFFFu),
-                                    fp8x::e4m3x2_to_bf16x2(raw.x >> 16),
-                                    fp8x::e4m3x2_to_bf16x2(raw.y & 0xFFFFu),
-                                    fp8x::e4m3x2_to_bf16x2(raw.y >> 16));
-        const uint4 k1 = make_uint4(fp8x::e4m3x2_to_bf16x2(raw.z & 0xFFFFu),
-                                    fp8x::e4m3x2_to_bf16x2(raw.z >> 16),
-                                    fp8x::e4m3x2_to_bf16x2(raw.w & 0xFFFFu),
-                                    fp8x::e4m3x2_to_bf16x2(raw.w >> 16));
-        *reinterpret_cast<uint4*>(ks + swizzle_chunk<k_dch>(row, 2 * c)) = k0;
-        *reinterpret_cast<uint4*>(ks + swizzle_chunk<k_dch>(row, 2 * c + 1)) = k1;
-    }
-}
-
-__device__ __forceinline__ void load_v_fp8_to_smem(uint16_t* vs, const void* src_base, int kv_len,
-                                                   int g, int j0, int tid) {
-    const auto* ptr = static_cast<const uint8_t*>(src_base);
-#pragma unroll
-    for (int u = 0; u < (k_bk * (k_d / 16)) / k_pf_nt; ++u) {
-        const int id = tid + u * k_pf_nt;
-        const int row = id >> 3;
-        const int c = id & 7;
-        const int j = j0 + row;
-        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-        if (j < kv_len) {
-            raw = __ldg(reinterpret_cast<const uint4*>(
-                ptr + static_cast<std::size_t>(j) * k_conv_c + g * k_d + c * 16));
-        }
-        const uint4 v0 = make_uint4(fp8x::e4m3x2_to_f16x2(raw.x & 0xFFFFu),
-                                    fp8x::e4m3x2_to_f16x2(raw.x >> 16),
-                                    fp8x::e4m3x2_to_f16x2(raw.y & 0xFFFFu),
-                                    fp8x::e4m3x2_to_f16x2(raw.y >> 16));
-        const uint4 v1 = make_uint4(fp8x::e4m3x2_to_f16x2(raw.z & 0xFFFFu),
-                                    fp8x::e4m3x2_to_f16x2(raw.z >> 16),
-                                    fp8x::e4m3x2_to_f16x2(raw.w & 0xFFFFu),
-                                    fp8x::e4m3x2_to_f16x2(raw.w >> 16));
-        *reinterpret_cast<uint4*>(vs + swizzle_chunk<k_dch>(row, 2 * c)) = v0;
-        *reinterpret_cast<uint4*>(vs + swizzle_chunk<k_dch>(row, 2 * c + 1)) = v1;
+        *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_dch>(row, 2 * c)) = make_uint4(
+            cvt(raw.x & 0xFFFFu), cvt(raw.x >> 16), cvt(raw.y & 0xFFFFu), cvt(raw.y >> 16));
+        *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_dch>(row, 2 * c + 1)) = make_uint4(
+            cvt(raw.z & 0xFFFFu), cvt(raw.z >> 16), cvt(raw.w & 0xFFFFu), cvt(raw.w >> 16));
     }
 }
 
@@ -288,6 +260,30 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
         stage_rp_tile(s, rp_ptr, rp_window(qmin, kmax), tid);
     };
 
+    auto stage_k_tile = [&](int kpos_buf, int kt_idx) {
+        if constexpr (Fp8) {
+            load_kv_fp8_to_smem<false>(s.k, p.k, p.kv_len, g, kt_idx * k_bk, tid);
+        } else {
+            issue_kv_bf16(s.k, p.k, p.kv_len, g, kt_idx * k_bk, tid);
+            cp_async_commit();
+        }
+        load_kpos(kpos_buf, kt_idx);
+        if constexpr (FusedRel) stage_rp(kt_idx);
+    };
+    auto stage_v_tile = [&](int kt_idx) {
+        if constexpr (Fp8) {
+            load_kv_fp8_to_smem<true>(s.v, p.v, p.kv_len, g, kt_idx * k_bk, tid);
+            if constexpr (!FusedRel) {
+                stage_bias_gmem(kt_idx);
+                cp_async_commit();
+            }
+        } else {
+            issue_kv_bf16(s.v, p.v, p.kv_len, g, kt_idx * k_bk, tid);
+            if constexpr (!FusedRel) stage_bias_gmem(kt_idx);
+            cp_async_commit();
+        }
+    };
+
     float o[k_d / 8][4];
 #pragma unroll
     for (int i = 0; i < k_d / 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
@@ -296,28 +292,10 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
 
     if (ntiles > 0) {
         const int kt0 = tile_at(0);
-        if constexpr (Fp8) {
-            load_k_fp8_to_smem(s.k, p.k, p.kv_len, g, kt0 * k_bk, tid);
-        } else {
-            issue_kv_bf16(s.k, p.k, p.kv_len, g, kt0 * k_bk, tid);
-            cp_async_commit();
-        }
-        load_kpos(0, kt0);
-        if constexpr (FusedRel) stage_rp(kt0);
+        stage_k_tile(0, kt0);
         if constexpr (!Fp8) cp_async_wait<0>();
         __syncthreads();
-
-        if constexpr (Fp8) {
-            load_v_fp8_to_smem(s.v, p.v, p.kv_len, g, kt0 * k_bk, tid);
-            if constexpr (!FusedRel) {
-                stage_bias_gmem(kt0);
-                cp_async_commit();
-            }
-        } else {
-            issue_kv_bf16(s.v, p.v, p.kv_len, g, kt0 * k_bk, tid);
-            if constexpr (!FusedRel) stage_bias_gmem(kt0);
-            cp_async_commit();
-        }
+        stage_v_tile(kt0);
     }
 
 #pragma unroll 1
@@ -385,16 +363,7 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
         __syncthreads();
 
         const int kt_next = (i + 1 < ntiles) ? tile_at(i + 1) : 0;
-        if (i + 1 < ntiles) {
-            if constexpr (Fp8) {
-                load_k_fp8_to_smem(s.k, p.k, p.kv_len, g, kt_next * k_bk, tid);
-            } else {
-                issue_kv_bf16(s.k, p.k, p.kv_len, g, kt_next * k_bk, tid);
-                cp_async_commit();
-            }
-            load_kpos(buf ^ 1, kt_next);
-            if constexpr (FusedRel) stage_rp(kt_next);
-        }
+        if (i + 1 < ntiles) stage_k_tile(buf ^ 1, kt_next);
         if constexpr (!Fp8) convert_v_smem_f16(s.v, tid);
         __syncthreads();
 
@@ -476,7 +445,7 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xFFFFFFFFu, rmax[r], 1));
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xFFFFFFFFu, rmax[r], 2));
             mref[r] = (rmax[r] == -INFINITY) ? 0.0f : rmax[r];
-            alpha[r] = exp2f(m[r] - mref[r]);
+            alpha[r] = ex2_approx_ftz(m[r] - mref[r]);
             m[r] = rmax[r];
             l[r] *= alpha[r];
         }
@@ -532,17 +501,7 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
         if (i + 1 < ntiles) {
             if constexpr (!Fp8) cp_async_wait<0>();
             __syncthreads();
-            if constexpr (Fp8) {
-                load_v_fp8_to_smem(s.v, p.v, p.kv_len, g, kt_next * k_bk, tid);
-                if constexpr (!FusedRel) {
-                    stage_bias_gmem(kt_next);
-                    cp_async_commit();
-                }
-            } else {
-                issue_kv_bf16(s.v, p.v, p.kv_len, g, kt_next * k_bk, tid);
-                if constexpr (!FusedRel) stage_bias_gmem(kt_next);
-                cp_async_commit();
-            }
+            stage_v_tile(kt_next);
         }
     }
 
@@ -579,12 +538,7 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
 template <bool Fp8, bool Explicit, bool FusedRel>
 void launch_prefill_std(const Prefill& p, cudaStream_t stream) {
     static const bool attr_ok = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(prefill_attn_kernel<Fp8, Explicit, FusedRel>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(sizeof(PrefillSmem))));
-        CUDA_CHECK(cudaFuncSetAttribute(prefill_attn_kernel<Fp8, Explicit, FusedRel>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout,
-                                        cudaSharedmemCarveoutMaxShared));
+        configure_max_smem(prefill_attn_kernel<Fp8, Explicit, FusedRel>, sizeof(PrefillSmem));
         return true;
     }();
     (void)attr_ok;
@@ -596,18 +550,6 @@ void launch_prefill_std(const Prefill& p, cudaStream_t stream) {
 
 __device__ __forceinline__ float prep_clip_factor(float sumsq, float threshold) {
     return fminf((1.0f / (sqrtf(sumsq) + 1e-6f)) * threshold, 1.0f);
-}
-
-__device__ __forceinline__ void load_bf16x4(const uint16_t* p, float (&f)[4]) {
-    const uint2 u = *reinterpret_cast<const uint2*>(p);
-    f[0] = bf16_lo_to_f32(u.x);
-    f[1] = bf16_hi_to_f32(u.x);
-    f[2] = bf16_lo_to_f32(u.y);
-    f[3] = bf16_hi_to_f32(u.y);
-}
-
-__device__ __forceinline__ void store_bf16x4(uint16_t* p, const float (&f)[4]) {
-    *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]));
 }
 
 __global__ void __launch_bounds__(256) prep_kernel(const Prep p) {
@@ -822,26 +764,14 @@ void prefill_std(const Prefill& args, const gpu::Facts& facts, const gpu::Paths&
                  Stream stream) {
     (void)facts;
     (void)paths;
-    const bool expl = args.kpos != nullptr;
-    const bool fp8 = args.format == kv::Format::fp8;
-    const bool fused = args.aux != nullptr;
-    if (fp8) {
-        if (expl) {
-            if (fused) launch_prefill_std<true, true, true>(args, stream);
-            else launch_prefill_std<true, true, false>(args, stream);
-        } else {
-            if (fused) launch_prefill_std<true, false, true>(args, stream);
-            else launch_prefill_std<true, false, false>(args, stream);
-        }
-    } else {
-        if (expl) {
-            if (fused) launch_prefill_std<false, true, true>(args, stream);
-            else launch_prefill_std<false, true, false>(args, stream);
-        } else {
-            if (fused) launch_prefill_std<false, false, true>(args, stream);
-            else launch_prefill_std<false, false, false>(args, stream);
-        }
-    }
+    dispatch_bool(args.format == kv::Format::fp8, [&](auto fp8_c) {
+        dispatch_bool(args.kpos != nullptr, [&](auto expl_c) {
+            dispatch_bool(args.aux != nullptr, [&](auto fused_c) {
+                launch_prefill_std<decltype(fp8_c)::value, decltype(expl_c)::value,
+                                   decltype(fused_c)::value>(args, stream);
+            });
+        });
+    });
 }
 
 void prep_impl(const Prep& args, Stream stream) {

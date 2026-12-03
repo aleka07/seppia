@@ -15,6 +15,12 @@
 namespace seppia::kernels::dense {
 namespace {
 
+__device__ __forceinline__ float warp_bf16_row_amax(const __nv_bfloat16* wr, int cols, int lane) {
+    float amax = 0.0f;
+    for (int k = lane; k < cols; k += 32) amax = fmaxf(amax, fabsf(__bfloat162float(wr[k])));
+    return warp_reduce_max(amax);
+}
+
 __global__ void __launch_bounds__(256) fp8_rows_kernel(const __nv_bfloat16* __restrict__ w,
                                                        int rows, int cols,
                                                        __nv_fp8_storage_t* __restrict__ q,
@@ -25,10 +31,7 @@ __global__ void __launch_bounds__(256) fp8_rows_kernel(const __nv_bfloat16* __re
                     5;
     if (row >= rows) return;
     const __nv_bfloat16* wr = w + static_cast<std::size_t>(row) * cols;
-    float amax = 0.0f;
-    for (int k = lane; k < cols; k += 32) amax = fmaxf(amax, fabsf(__bfloat162float(wr[k])));
-    amax = warp_reduce_max(amax);
-    const float s = amax / 448.0f;
+    const float s = warp_bf16_row_amax(wr, cols, lane) / 448.0f;
     if (lane == 0) scales[row] = s;
     for (int k = lane; k < cols; k += 32) {
         q[static_cast<std::size_t>(row) * cols + k] =
@@ -48,10 +51,7 @@ __global__ void __launch_bounds__(256) int8_rows_kernel(const __nv_bfloat16* __r
                     5;
     if (row >= rows) return;
     const __nv_bfloat16* wr = w + static_cast<std::size_t>(row) * cols;
-    float amax = 0.0f;
-    for (int k = lane; k < cols; k += 32) amax = fmaxf(amax, fabsf(__bfloat162float(wr[k])));
-    amax = warp_reduce_max(amax);
-    const float s = amax / 127.0f;
+    const float s = warp_bf16_row_amax(wr, cols, lane) / 127.0f;
     if (lane == 0) scales[row] = s;
     for (int k4 = lane; k4 < cols / 4; k4 += 32) {
         uint32_t m[4], g[4];
@@ -225,20 +225,10 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
         dequant_tile_rows_kernel<k_fmt><<<grid, 256, 0, stream>>>(w, total8, dst);
     };
 
-    switch (w.format) {
-        case weights::DenseFormat::bf16:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{}); break;
-        case weights::DenseFormat::int4:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int4>{}); break;
-        case weights::DenseFormat::q4_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q4_0>{}); break;
-        case weights::DenseFormat::q5_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q5_0>{}); break;
-        case weights::DenseFormat::q8_0:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q8_0>{}); break;
-        case weights::DenseFormat::q4_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q4_k>{}); break;
-        case weights::DenseFormat::q5_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q5_k>{}); break;
-        case weights::DenseFormat::q6_k:   launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q6_k>{}); break;
-        case weights::DenseFormat::iq4_nl: launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_nl>{}); break;
-        case weights::DenseFormat::iq4_xs: launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::iq4_xs>{}); break;
-        case weights::DenseFormat::mxfp4:  launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp4>{}); break;
-        default:
-            SEPPIA_CHECK(false, "dense::dequant_rows: unsupported format");
+    if (w.format == weights::DenseFormat::bf16) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
+    } else {
+        dispatch_quant_format(w.format, "dense::dequant_rows: unsupported format", launch);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -266,47 +256,37 @@ void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, 
     CUDA_CHECK(cudaGetLastError());
 }
 
-void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream) {
+template <bool ToFp8>
+void launch_unpack_int8(const weights::Dense& w, void* out, int pad_rows, const char* layout_err,
+                        const char* ptr_err, Stream stream) {
     SEPPIA_CHECK(w.format == weights::DenseFormat::int8 && w.rows >= 0 && pad_rows >= w.rows &&
                      w.cols > 0 && (w.cols % 16 == 0),
-                 "dense::unpack_int8_rows: invalid layout");
+                 layout_err);
     if (pad_rows == 0) return;
-    SEPPIA_CHECK(w.data != nullptr && out_i8 != nullptr, "dense::unpack_int8_rows: null pointer");
+    SEPPIA_CHECK(w.data != nullptr && out != nullptr, ptr_err);
     const int cols16 = w.cols >> 4;
     if (w.row_map == nullptr) {
         const int64_t valid16 = static_cast<int64_t>(w.rows) * cols16;
         const int64_t total16 = static_cast<int64_t>(pad_rows) * cols16;
-        unpack_int8_linear_kernel<false><<<static_cast<unsigned>((total16 + 1023) / 1024), 256, 0,
+        unpack_int8_linear_kernel<ToFp8><<<static_cast<unsigned>((total16 + 1023) / 1024), 256, 0,
                                            stream>>>(static_cast<const uint4*>(w.data), valid16,
-                                                     total16, reinterpret_cast<uint4*>(out_i8));
+                                                     total16, static_cast<uint4*>(out));
     } else {
         const dim3 grid(1u, static_cast<unsigned>(pad_rows));
-        unpack_int8_mapped_kernel<false><<<grid, 256, 0, stream>>>(
-            static_cast<const uint4*>(w.data), w.row_map, w.rows, cols16,
-            reinterpret_cast<uint4*>(out_i8));
+        unpack_int8_mapped_kernel<ToFp8><<<grid, 256, 0, stream>>>(
+            static_cast<const uint4*>(w.data), w.row_map, w.rows, cols16, static_cast<uint4*>(out));
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
+void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream) {
+    launch_unpack_int8<false>(w, out_i8, pad_rows, "dense::unpack_int8_rows: invalid layout",
+                              "dense::unpack_int8_rows: null pointer", stream);
+}
+
 void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream) {
-    SEPPIA_CHECK(w.format == weights::DenseFormat::int8 && w.rows >= 0 && w.cols > 0 &&
-                     (w.cols % 16 == 0),
-                 "dense::unpack_int8_to_fp8: invalid layout");
-    if (w.rows == 0) return;
-    SEPPIA_CHECK(w.data != nullptr && out_fp8 != nullptr, "dense::unpack_int8_to_fp8: null pointer");
-    const int cols16 = w.cols >> 4;
-    if (w.row_map == nullptr) {
-        const int64_t total16 = static_cast<int64_t>(w.rows) * cols16;
-        unpack_int8_linear_kernel<true><<<static_cast<unsigned>((total16 + 1023) / 1024), 256, 0,
-                                          stream>>>(static_cast<const uint4*>(w.data), total16,
-                                                    total16, static_cast<uint4*>(out_fp8));
-    } else {
-        const dim3 grid(1u, static_cast<unsigned>(w.rows));
-        unpack_int8_mapped_kernel<true><<<grid, 256, 0, stream>>>(
-            static_cast<const uint4*>(w.data), w.row_map, w.rows, cols16,
-            static_cast<uint4*>(out_fp8));
-    }
-    CUDA_CHECK(cudaGetLastError());
+    launch_unpack_int8<true>(w, out_fp8, w.rows, "dense::unpack_int8_to_fp8: invalid layout",
+                             "dense::unpack_int8_to_fp8: null pointer", stream);
 }
 
 }  // namespace seppia::kernels::dense

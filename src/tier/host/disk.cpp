@@ -1,12 +1,11 @@
 #include "tier/host/disk.h"
 
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "core/host/perf.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -15,10 +14,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 namespace seppia::tier::disk {
 namespace {
@@ -37,30 +32,18 @@ struct FileHeader {
     uint64_t last_used_tick = 0;
 };
 
-void write_u32(std::byte* dst, uint32_t v) noexcept {
-    for (int i = 0; i < 4; ++i) {
+template <class T>
+void write_le(std::byte* dst, T v) noexcept {
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
         dst[i] = static_cast<std::byte>((v >> (i * 8)) & 0xFFu);
     }
 }
 
-void write_u64(std::byte* dst, uint64_t v) noexcept {
-    for (int i = 0; i < 8; ++i) {
-        dst[i] = static_cast<std::byte>((v >> (i * 8)) & 0xFFu);
-    }
-}
-
-uint32_t read_u32(const std::byte* src) noexcept {
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) {
-        v |= static_cast<uint32_t>(std::to_integer<uint8_t>(src[i])) << (i * 8);
-    }
-    return v;
-}
-
-uint64_t read_u64(const std::byte* src) noexcept {
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) {
-        v |= static_cast<uint64_t>(std::to_integer<uint8_t>(src[i])) << (i * 8);
+template <class T>
+T read_le(const std::byte* src) noexcept {
+    T v = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+        v |= static_cast<T>(std::to_integer<uint8_t>(src[i])) << (i * 8);
     }
     return v;
 }
@@ -68,42 +51,36 @@ uint64_t read_u64(const std::byte* src) noexcept {
 std::array<std::byte, k_header_bytes> encode_header(const FileHeader& h) noexcept {
     std::array<std::byte, k_header_bytes> buf{};
     std::memcpy(buf.data(), k_magic.data(), 4);
-    write_u32(buf.data() + 4, k_version);
-    write_u64(buf.data() + 8, h.fingerprint.model_hash);
-    write_u64(buf.data() + 16, h.fingerprint.policy_hash);
-    write_u64(buf.data() + 24, h.fingerprint.edit_hash);
-    write_u64(buf.data() + 32, h.fingerprint.drafter_hash);
-    write_u32(buf.data() + 40, static_cast<uint32_t>(h.fingerprint.kv_format));
-    write_u32(buf.data() + 44, h.fingerprint.layout_version);
-    write_u64(buf.data() + 48, h.token_count);
-    write_u64(buf.data() + 56, h.drafter_context_count);
-    write_u64(buf.data() + 64, h.payload_bytes);
-    write_u64(buf.data() + 72, h.last_used_tick);
+    write_le<uint32_t>(buf.data() + 4, k_version);
+    write_le<uint64_t>(buf.data() + 8, h.fingerprint.model_hash);
+    write_le<uint64_t>(buf.data() + 16, h.fingerprint.policy_hash);
+    write_le<uint64_t>(buf.data() + 24, h.fingerprint.edit_hash);
+    write_le<uint64_t>(buf.data() + 32, h.fingerprint.drafter_hash);
+    write_le<uint32_t>(buf.data() + 40, static_cast<uint32_t>(h.fingerprint.kv_format));
+    write_le<uint32_t>(buf.data() + 44, h.fingerprint.layout_version);
+    write_le<uint64_t>(buf.data() + 48, h.token_count);
+    write_le<uint64_t>(buf.data() + 56, h.drafter_context_count);
+    write_le<uint64_t>(buf.data() + 64, h.payload_bytes);
+    write_le<uint64_t>(buf.data() + 72, h.last_used_tick);
     return buf;
 }
 
 std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_bytes> buf) noexcept {
     if (std::memcmp(buf.data(), k_magic.data(), 4) != 0) return std::nullopt;
-    if (read_u32(buf.data() + 4) != k_version) return std::nullopt;
+    if (read_le<uint32_t>(buf.data() + 4) != k_version) return std::nullopt;
 
     FileHeader h{};
-    h.fingerprint.model_hash = read_u64(buf.data() + 8);
-    h.fingerprint.policy_hash = read_u64(buf.data() + 16);
-    h.fingerprint.edit_hash = read_u64(buf.data() + 24);
-    h.fingerprint.drafter_hash = read_u64(buf.data() + 32);
-    h.fingerprint.kv_format = static_cast<kv::Format>(read_u32(buf.data() + 40));
-    h.fingerprint.layout_version = read_u32(buf.data() + 44);
-    h.token_count = read_u64(buf.data() + 48);
-    h.drafter_context_count = read_u64(buf.data() + 56);
-    h.payload_bytes = read_u64(buf.data() + 64);
-    h.last_used_tick = read_u64(buf.data() + 72);
+    h.fingerprint.model_hash = read_le<uint64_t>(buf.data() + 8);
+    h.fingerprint.policy_hash = read_le<uint64_t>(buf.data() + 16);
+    h.fingerprint.edit_hash = read_le<uint64_t>(buf.data() + 24);
+    h.fingerprint.drafter_hash = read_le<uint64_t>(buf.data() + 32);
+    h.fingerprint.kv_format = static_cast<kv::Format>(read_le<uint32_t>(buf.data() + 40));
+    h.fingerprint.layout_version = read_le<uint32_t>(buf.data() + 44);
+    h.token_count = read_le<uint64_t>(buf.data() + 48);
+    h.drafter_context_count = read_le<uint64_t>(buf.data() + 56);
+    h.payload_bytes = read_le<uint64_t>(buf.data() + 64);
+    h.last_used_tick = read_le<uint64_t>(buf.data() + 72);
     return h;
-}
-
-std::string hex_u64(uint64_t value) {
-    char buf[17]{};
-    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
-    return std::string(buf, 16);
 }
 
 uint64_t hash_tokens(std::span<const int32_t> tokens) noexcept {
@@ -111,20 +88,9 @@ uint64_t hash_tokens(std::span<const int32_t> tokens) noexcept {
     return math::hash_combine(h, static_cast<uint64_t>(tokens.size()));
 }
 
-uint64_t process_id() noexcept {
-#if defined(_WIN32)
-    return 0;
-#else
-    return static_cast<uint64_t>(::getpid());
-#endif
-}
-
 bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
                   const Entry& entry, std::span<const std::byte> blob) {
-    static std::atomic<uint64_t> seq{0};
-    const uint64_t tag = seq.fetch_add(1, std::memory_order_relaxed);
-    const std::filesystem::path tmp_path =
-        file_path.string() + ".tmp." + std::to_string(process_id()) + "." + std::to_string(tag);
+    const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
 
     auto cleanup = [&]() noexcept {
         std::error_code ec;
@@ -343,7 +309,7 @@ class DiskStore final : public Store {
     };
 
     std::filesystem::path entry_path(std::span<const int32_t> tokens) const {
-        return dir_ / (hex_u64(fingerprint_.model_hash) + "_" + hex_u64(hash_tokens(tokens)) + ".kv");
+        return dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" + os::hex_u64(hash_tokens(tokens)) + ".kv");
     }
 
     void erase_at_locked(std::size_t idx, bool unlink_file) {

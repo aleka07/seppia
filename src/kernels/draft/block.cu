@@ -269,41 +269,34 @@ __global__ void __launch_bounds__(k_row_threads)
     *dst = mix_row(row_taps, col, a, wv, scratch);
 }
 
-__global__ void __launch_bounds__(k_head_dim)
+__global__ void __launch_bounds__(32 * k_rope_cta_warps)
     commit_store_kernel(const float* kv, const Params* p, CtxLayers layers) {
-    __shared__ float scratch[33];
-    __shared__ float pair[k_head_dim];
     pdl_trigger();
     pdl_wait();
-    const int r = blockIdx.x;
-    const int g = blockIdx.y;
-    const int l = blockIdx.z;
-    const int d = threadIdx.x;
+    const int wid = (static_cast<int>(blockIdx.x) * k_rope_cta_warps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int g = wid % k_kv_heads;
+    const int l = (wid / k_kv_heads) % k_layers;
+    const int r = wid / (k_kv_heads * k_layers);
     if (r >= p->commit_rows) return;
     const int pos = p->start + r;
     const int slot = pos % layers.ring_slots[l];
     const float* row =
         kv + std::size_t(r) * k_layers * 2 * k_kv_dim + std::size_t(l) * 2 * k_kv_dim;
-    const float x = row[g * k_head_dim + d];
-    const float ss = block_reduce_sum(x * x, scratch);
-    const float rs = rsqrtf(ss / static_cast<float>(k_head_dim) + k_eps);
-    const float y = round_bf16(__fmul_rn(__fmul_rn(x, rs), bf16_bits_to_f32(layers.k_norm_ctx_bf16[l][d])));
-    pair[d] = y;
-    __syncthreads();
-    const int half = k_head_dim / 2;
-    const int i = d & (half - 1);
-    const float inv = exp2f(k_rope_log2_step * static_cast<float>(i));
-    float s = 0.0f;
-    float c = 0.0f;
-    sincosf(__fmul_rn(static_cast<float>(pos), inv), &s, &c);
-    const float x1 = pair[i];
-    const float x2 = pair[i + half];
-    const float k = round_bf16(d < half ? __fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s))
-                                        : __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s)));
-    const std::size_t at = (std::size_t(slot) * k_kv_heads + g) * k_head_dim + d;
-    store_cache(layers.k_cache[l], at, k, layers.is_fp8[l]);
-    store_cache(layers.v_cache[l], at, row[k_kv_dim + g * k_head_dim + d], layers.is_fp8[l]);
-    if (layers.ctx_pos[l] != nullptr && g == 0 && d == 0) layers.ctx_pos[l][slot] = pos;
+    float kx[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) kx[j] = row[g * k_head_dim + lane + 32 * j];
+    float ko[4];
+    norm_rope_head_warp(kx, layers.k_norm_ctx_bf16[l], pos, lane, ko);
+    const std::size_t base = (std::size_t(slot) * k_kv_heads + g) * k_head_dim;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = lane + 32 * j;
+        store_cache(layers.k_cache[l], base + d, ko[j], layers.is_fp8[l]);
+        store_cache(layers.v_cache[l], base + d, row[k_kv_dim + g * k_head_dim + d],
+                    layers.is_fp8[l]);
+    }
+    if (layers.ctx_pos[l] != nullptr && g == 0 && lane == 0) layers.ctx_pos[l][slot] = pos;
 }
 
 __global__ void __launch_bounds__(32 * k_rope_cta_warps)
@@ -431,6 +424,27 @@ __device__ __forceinline__ void mma_i4_group64(float (&c)[4], uint32_t ax, uint3
     c[1] = fmaf(sa, gc[1], c[1]);
     c[2] = fmaf(sb, gc[2], c[2]);
     c[3] = fmaf(sb, gc[3], c[3]);
+}
+
+__device__ __forceinline__ void mma_i4_pair128(float (&c)[4], const uint8_t* wa, const uint8_t* wb,
+                                               const uint32_t* sa_ptr, const uint32_t* sb_ptr,
+                                               std::size_t boff, int pair, uint64_t wpol,
+                                               const uint4& x0, const uint4& x1, const uint4& x2,
+                                               const uint4& x3) {
+    const uint4 av = l2::ld_stream<l2::Evict::first>(wa + boff, wpol);
+    const uint4 bv = l2::ld_stream<l2::Evict::first>(wb + boff, wpol);
+    const float2 sa = unpack_f16x2(__ldg(sa_ptr + pair));
+    const float2 sb = unpack_f16x2(__ldg(sb_ptr + pair));
+    mma_i4_group64(c, av.x, av.y, bv.x, bv.y, x0, x1, sa.x, sb.x);
+    mma_i4_group64(c, av.z, av.w, bv.z, bv.w, x2, x3, sa.y, sb.y);
+}
+
+__device__ __forceinline__ void store_cs_tile(float (&cs)[16][8], int g, int t,
+                                              const float (&c)[4]) {
+    cs[g][2 * t] = c[0];
+    cs[g][2 * t + 1] = c[1];
+    cs[g + 8][2 * t] = c[2];
+    cs[g + 8][2 * t + 1] = c[3];
 }
 
 __global__ void __launch_bounds__(256)
@@ -570,25 +584,15 @@ __global__ void __launch_bounds__(32 * SplitK)
     for (int pi = 0; pi < k_pairs_per_warp; ++pi) {
         const int pair = p0 + pi;
         const std::size_t boff = std::size_t(pair) * 64 + 16 * t;
-        const uint4 av = l2::ld_stream<l2::Evict::first>(wa + boff, wpol);
-        const uint4 bv = l2::ld_stream<l2::Evict::first>(wb + boff, wpol);
-        const float2 sa = unpack_f16x2(__ldg(sa_ptr + pair));
-        const float2 sb = unpack_f16x2(__ldg(sb_ptr + pair));
-
         const int k0 = pair * 128 + 16 * t;
         const uint4 x0 = *reinterpret_cast<const uint4*>(xg + k0);
         const uint4 x1 = *reinterpret_cast<const uint4*>(xg + k0 + 8);
         const uint4 x2 = *reinterpret_cast<const uint4*>(xg + k0 + 64);
         const uint4 x3 = *reinterpret_cast<const uint4*>(xg + k0 + 72);
-
-        mma_i4_group64(c, av.x, av.y, bv.x, bv.y, x0, x1, sa.x, sb.x);
-        mma_i4_group64(c, av.z, av.w, bv.z, bv.w, x2, x3, sa.y, sb.y);
+        mma_i4_pair128(c, wa, wb, sa_ptr, sb_ptr, boff, pair, wpol, x0, x1, x2, x3);
     }
 
-    cs[warp][g][2 * t] = c[0];
-    cs[warp][g][2 * t + 1] = c[1];
-    cs[warp][g + 8][2 * t] = c[2];
-    cs[warp][g + 8][2 * t + 1] = c[3];
+    store_cs_tile(cs[warp], g, t, c);
     __syncthreads();
 
     for (int idx = threadIdx.x; idx < M * 16; idx += 32 * SplitK) {
@@ -657,30 +661,12 @@ __global__ void __launch_bounds__(32 * SplitK)
         const uint4 x1 = *reinterpret_cast<const uint4*>(xg + k0 + 8);
         const uint4 x2 = *reinterpret_cast<const uint4*>(xg + k0 + 64);
         const uint4 x3 = *reinterpret_cast<const uint4*>(xg + k0 + 72);
-
-        const uint4 gva = l2::ld_stream<l2::Evict::first>(wga + boff, wpol);
-        const uint4 gvb = l2::ld_stream<l2::Evict::first>(wgb + boff, wpol);
-        const float2 sga = unpack_f16x2(__ldg(sga_ptr + pair));
-        const float2 sgb = unpack_f16x2(__ldg(sgb_ptr + pair));
-        mma_i4_group64(cg, gva.x, gva.y, gvb.x, gvb.y, x0, x1, sga.x, sgb.x);
-        mma_i4_group64(cg, gva.z, gva.w, gvb.z, gvb.w, x2, x3, sga.y, sgb.y);
-
-        const uint4 uva = l2::ld_stream<l2::Evict::first>(wua + boff, wpol);
-        const uint4 uvb = l2::ld_stream<l2::Evict::first>(wub + boff, wpol);
-        const float2 sua = unpack_f16x2(__ldg(sua_ptr + pair));
-        const float2 sub = unpack_f16x2(__ldg(sub_ptr + pair));
-        mma_i4_group64(cu, uva.x, uva.y, uvb.x, uvb.y, x0, x1, sua.x, sub.x);
-        mma_i4_group64(cu, uva.z, uva.w, uvb.z, uvb.w, x2, x3, sua.y, sub.y);
+        mma_i4_pair128(cg, wga, wgb, sga_ptr, sgb_ptr, boff, pair, wpol, x0, x1, x2, x3);
+        mma_i4_pair128(cu, wua, wub, sua_ptr, sub_ptr, boff, pair, wpol, x0, x1, x2, x3);
     }
 
-    cs_g[warp][g][2 * t] = cg[0];
-    cs_g[warp][g][2 * t + 1] = cg[1];
-    cs_g[warp][g + 8][2 * t] = cg[2];
-    cs_g[warp][g + 8][2 * t + 1] = cg[3];
-    cs_u[warp][g][2 * t] = cu[0];
-    cs_u[warp][g][2 * t + 1] = cu[1];
-    cs_u[warp][g + 8][2 * t] = cu[2];
-    cs_u[warp][g + 8][2 * t + 1] = cu[3];
+    store_cs_tile(cs_g[warp], g, t, cg);
+    store_cs_tile(cs_u[warp], g, t, cu);
     __syncthreads();
 
     for (int idx = threadIdx.x; idx < 128; idx += 32 * SplitK) {
@@ -780,8 +766,10 @@ void commit_store(const float* kv_f32, const Params* p, const CtxLayers& layers,
                          layers.v_cache[l] != nullptr,
                      "draft::commit_store: null layer pointer");
     }
-    launch_pdl(commit_store_kernel, dim3(k_block_tokens, k_kv_heads, k_layers), dim3(k_head_dim),
-               stream, enable_pdl, kv_f32, p, layers);
+    static_assert((k_block_tokens * k_kv_heads * k_layers) % k_rope_cta_warps == 0);
+    launch_pdl(commit_store_kernel,
+               dim3(static_cast<unsigned>((k_block_tokens * k_kv_heads * k_layers) / k_rope_cta_warps)),
+               dim3(32 * k_rope_cta_warps), stream, enable_pdl, kv_f32, p, layers);
 }
 
 void embed_block(const uint16_t* embed_bf16, const float* embed_norm_f32,
@@ -955,21 +943,15 @@ void gemv_int4_g64(const uint16_t* x_bf16, const Int4Matrix& w, float* out_f32, 
     const dim3 grid(static_cast<unsigned>(w.rows / 16));
     const auto* nib = static_cast<const uint8_t*>(w.nibbles);
     const int32_t* no_active = nullptr;
-    if (w.cols == 2304 && x_inputs == 1) {
-        launch_pdl(gemv_int4_g64_kernel<2304, 3, 1>, grid, dim3(96), stream, enable_pdl, x_bf16,
-                   nib, w.scales_f16, no_active, w.rows, out_f32);
-    } else if (w.cols == 2304 && x_inputs == 3) {
-        launch_pdl(gemv_int4_g64_kernel<2304, 3, 3>, grid, dim3(96), stream, enable_pdl, x_bf16,
-                   nib, w.scales_f16, no_active, w.rows, out_f32);
-    } else if (w.cols == 3072 && x_inputs == 1) {
-        launch_pdl(gemv_int4_g64_kernel<3072, 8, 1>, grid, dim3(256), stream, enable_pdl, x_bf16,
-                   nib, w.scales_f16, no_active, w.rows, out_f32);
-    } else if (w.cols == 9216 && x_inputs == 1) {
-        launch_pdl(gemv_int4_g64_kernel<9216, 12, 1>, grid, dim3(384), stream, enable_pdl, x_bf16,
-                   nib, w.scales_f16, no_active, w.rows, out_f32);
-    } else {
-        SEPPIA_CHECK(false, "draft::gemv_int4_g64: unsupported K dimension");
-    }
+    auto run = [&]<int K, int SplitK, int XIn>() {
+        launch_pdl(gemv_int4_g64_kernel<K, SplitK, XIn>, grid, dim3(32 * SplitK), stream,
+                   enable_pdl, x_bf16, nib, w.scales_f16, no_active, w.rows, out_f32);
+    };
+    if (w.cols == 2304 && x_inputs == 1) run.template operator()<2304, 3, 1>();
+    else if (w.cols == 2304 && x_inputs == 3) run.template operator()<2304, 3, 3>();
+    else if (w.cols == 3072 && x_inputs == 1) run.template operator()<3072, 8, 1>();
+    else if (w.cols == 9216 && x_inputs == 1) run.template operator()<9216, 12, 1>();
+    else SEPPIA_CHECK(false, "draft::gemv_int4_g64: unsupported K dimension");
 }
 
 void gemv_int4_g64_silu(const uint16_t* x_bf16, const Int4Matrix& gate_up, uint16_t* act_bf16,

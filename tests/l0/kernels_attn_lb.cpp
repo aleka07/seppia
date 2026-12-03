@@ -299,15 +299,6 @@ Deq dequant_cache(const LbFmt& f, const std::vector<uint8_t>& kc, const std::vec
     return q;
 }
 
-void clip_rows(std::vector<double>& x, int rows, int n, double t) {
-    for (int r = 0; r < rows; ++r) {
-        double ss = 0.0;
-        for (int i = 0; i < n; ++i) ss += x[static_cast<std::size_t>(r) * n + i] * x[static_cast<std::size_t>(r) * n + i];
-        const double f = std::min(1.0, t / (std::sqrt(ss) + 1e-6));
-        for (int i = 0; i < n; ++i) x[static_cast<std::size_t>(r) * n + i] *= f;
-    }
-}
-
 void make_cache_rows(Rng& rng, int rows, std::vector<float>& rk, std::vector<float>& rv) {
     rk.resize(static_cast<std::size_t>(rows) * k_c);
     rv.resize(rk.size());
@@ -534,7 +525,6 @@ bool run_decode_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int m, int p
     std::snprintf(what, sizeof(what), "%s decode p0=%d M=%d", f.name, p0, m);
     ok &= OracleCheck{what, 1.0 / 128.0, 2e-3, 0.05}(bf16_to_f32_vec(out_first), exact, &spec);
 
-    // Stale block invariance after p0 + m
     const int kb = block_bytes_of(f.kv, true);
     const int vb = block_bytes_of(f.kv, false);
     const int first = (p0 + m + k_blk - 1) / k_blk;

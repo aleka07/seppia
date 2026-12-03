@@ -22,16 +22,6 @@ namespace {
 
 constexpr int k_h = arch::k_hidden;
 
-void pack_int8_sm(const int* q, uint8_t* out) {
-    auto ms = [&](int m, int s) {
-        return static_cast<uint8_t>(std::abs(q[m]) | (q[s] < 0 ? 0x80 : 0));
-    };
-    out[0] = ms(0, 2);
-    out[1] = ms(3, 0);
-    out[2] = ms(1, 3);
-    out[3] = ms(2, 1);
-}
-
 weights::Storage storage_of(weights::DenseFormat fmt) {
     switch (fmt) {
         case weights::DenseFormat::q8_0: return weights::Storage::q8_0;
@@ -47,7 +37,7 @@ struct DenseMat {
     weights::DenseFormat fmt = weights::DenseFormat::bf16;
     int group_elems = 0;
     bool has_zeros = false;
-    std::vector<double> ref_vals;  // [rows, cols] effective dequantized values
+    std::vector<double> ref_vals;
     std::vector<float> row_scales;
     std::optional<DeviceArray<uint8_t>> data;
     std::optional<DeviceArray<uint8_t>> scales;
@@ -190,7 +180,7 @@ DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fmt, doub
                     for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
                     std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
                 }
-            } else {  // q6_k
+            } else {
                 for (int b = 0; b < cols / 256; ++b) {
                     kq::BlockQ6_K blk{};
                     blk.d = f32_to_f16(static_cast<float>(sd / 16.0 * rng.uniform(0.5, 1.5)));
@@ -208,20 +198,6 @@ DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fmt, doub
         m.data.emplace(raw);
     }
     return m;
-}
-
-std::vector<int> proj_segments(bool full, bool single_input) {
-    const int rows[8] = {3072, 3072, 384, 24, 1024, 1024, 32, 32};
-    const int input[8] = {0, 0, 0, 0, 1, 2, 1, 2};
-    std::vector<int> seg;
-    int base = 0;
-    for (int s = 0; s < (full ? 8 : 6); ++s) {
-        seg.push_back(base);
-        seg.push_back(base + rows[s]);
-        seg.push_back(single_input ? 0 : input[s]);
-        base += rows[s];
-    }
-    return seg;
 }
 
 bool test_proj(const GpuContext& ctx, Rng& rng, int m, weights::DenseFormat fmt, bool full,

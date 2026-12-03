@@ -3,9 +3,8 @@
 #include "core/cuda/check.h"
 #include "core/host/os.h"
 #include "core/host/perf.h"
+#include "tier/cuda/internal.h"
 #include "tier/host/disk.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -13,41 +12,11 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
-#include <string>
 #include <utility>
 #include <vector>
 
 namespace seppia::tier {
-
-std::unique_ptr<Store> make_host_ram(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier);
-
 namespace {
-
-template <class SpanT>
-std::size_t validate_spans(std::span<const SpanT> spans, const char* op) {
-    std::size_t total_bytes = 0;
-    for (const SpanT& s : spans) {
-        if (s.effective_stride_bytes() < s.row_bytes) {
-            throw std::invalid_argument(std::string("tier::CudaDisk::") + op +
-                                        ": stride_bytes < row_bytes");
-        }
-        if (s.rows > 0 && s.row_bytes > std::numeric_limits<std::size_t>::max() / s.rows) {
-            throw std::invalid_argument(std::string("tier::CudaDisk::") + op +
-                                        ": span byte count overflow");
-        }
-        const std::size_t packed = s.packed_bytes();
-        if (packed > 0 && s.ptr == nullptr) {
-            throw std::invalid_argument(std::string("tier::CudaDisk::") + op +
-                                        ": non-empty span has null pointer");
-        }
-        if (packed > std::numeric_limits<std::size_t>::max() - total_bytes) {
-            throw std::invalid_argument(std::string("tier::CudaDisk::") + op +
-                                        ": total span bytes overflow");
-        }
-        total_bytes += packed;
-    }
-    return total_bytes;
-}
 
 class CudaDisk final : public Store {
   public:
@@ -64,26 +33,15 @@ class CudaDisk final : public Store {
 
     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
                                  Stream stream) override {
-        const std::size_t total_bytes = validate_spans(src, "park");
+        const std::size_t total_bytes = validate_spans(src, "CudaDisk", "park");
         std::vector<std::byte> host(total_bytes);
-        std::byte* dst = host.data();
-        for (const ConstDeviceSpan& s : src) {
-            const std::size_t packed = s.packed_bytes();
-            if (packed == 0) continue;
-            if (s.rows == 1 || s.effective_stride_bytes() == s.row_bytes) {
-                CUDA_CHECK(cudaMemcpyAsync(dst, s.ptr, packed, cudaMemcpyDeviceToHost, stream));
-            } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(dst, s.row_bytes, s.ptr, s.effective_stride_bytes(),
-                                             s.row_bytes, s.rows, cudaMemcpyDeviceToHost, stream));
-            }
-            dst += packed;
-        }
+        copy_spans_d2h(host.data(), src, stream);
         if (total_bytes > 0) cuda::sync_download(stream);
         return inner_->park_bytes(std::move(entry), host);
     }
 
     bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) override {
-        const std::size_t dst_bytes = validate_spans(dst, "restore");
+        const std::size_t dst_bytes = validate_spans(dst, "CudaDisk", "restore");
         const auto m = inner_->meta(id);
         if (!m) return false;
         if (dst_bytes != m->payload_bytes) {
@@ -93,18 +51,7 @@ class CudaDisk final : public Store {
         std::vector<std::byte> host(dst_bytes);
         if (!inner_->restore_bytes(id, host)) return false;
 
-        const std::byte* src = host.data();
-        for (const DeviceSpan& s : dst) {
-            const std::size_t packed = s.packed_bytes();
-            if (packed == 0) continue;
-            if (s.rows == 1 || s.effective_stride_bytes() == s.row_bytes) {
-                CUDA_CHECK(cudaMemcpyAsync(s.ptr, src, packed, cudaMemcpyHostToDevice, stream));
-            } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(s.ptr, s.effective_stride_bytes(), src, s.row_bytes,
-                                             s.row_bytes, s.rows, cudaMemcpyHostToDevice, stream));
-            }
-            src += packed;
-        }
+        copy_spans_h2d(host.data(), dst, stream);
         if (dst_bytes > 0) cuda::sync_setup(stream);
         return true;
     }

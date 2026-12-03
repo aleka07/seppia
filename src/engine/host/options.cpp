@@ -37,10 +37,26 @@ bool parse_env_bool(const char* name) {
     return *parsed;
 }
 
-std::string first_non_empty_env(const char* a, const char* b, const char* c) {
+template <class Target, class ParseFn>
+void apply_env_enum(const char* name, Target& dst, ParseFn parse_fn, std::string_view err_msg) {
+    if (const std::string v = env::str(name); !v.empty()) {
+        const auto parsed = parse_fn(parse::ascii_lower(parse::trim_ascii(v)));
+        if (!parsed.has_value()) parse::fail(name, v, err_msg);
+        dst = *parsed;
+    }
+}
+
+template <class Target, class Table>
+void apply_env_named(const char* name, Target& dst, const Table& table) {
+    if (const std::string v = env::str(name); !v.empty()) {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        dst = parse::named(name, v, table, lower);
+    }
+}
+
+std::string first_non_empty_env(const char* a, const char* b) {
     if (std::string v = env::str(a); !v.empty()) return v;
-    if (std::string v = env::str(b); !v.empty()) return v;
-    return env::str(c);
+    return env::str(b);
 }
 
 }  // namespace
@@ -87,7 +103,7 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
 
 Options options_from_env(Options base) {
     if (base.model_path.empty()) {
-        const std::string model = first_non_empty_env("SEPPIA_MODEL", "SEPPIA_MODEL_PATH", "SEPPIA_MODEL_DIR");
+        const std::string model = first_non_empty_env("SEPPIA_MODEL", "SEPPIA_MODEL_PATH");
         if (!model.empty()) base.model_path = model;
     }
     if (!base.vision_path.has_value()) {
@@ -96,38 +112,21 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_DEVICE"); !v.empty()) {
         base.device_index = parse::number<int>("SEPPIA_DEVICE", v, v);
     }
-    if (const std::string v = env::str("SEPPIA_PROFILE"); !v.empty()) {
-        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
-        const auto parsed = gpu::parse(lower);
-        if (!parsed.has_value()) {
-            parse::fail("SEPPIA_PROFILE", v, "must be one of auto, 3090, 4090, 5090, none");
-        }
-        base.preset = *parsed;
-    }
-    if (const std::string v = env::str("SEPPIA_DENSE"); !v.empty()) {
-        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
-        const auto parsed = weights::parse_dense(lower);
-        if (!parsed.has_value()) parse::fail("SEPPIA_DENSE", v, "unknown dense weight format");
-        base.overrides.dense = *parsed;
-    }
-    if (const std::string v = env::str("SEPPIA_KV"); !v.empty()) {
-        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
-        const auto parsed = kv::parse(lower);
-        if (!parsed.has_value()) parse::fail("SEPPIA_KV", v, "unknown KV format");
-        base.overrides.kv = *parsed;
-    }
+    apply_env_enum("SEPPIA_PROFILE", base.preset, gpu::parse,
+                   "must be one of auto, 3090, 4090, 5090, none");
+    apply_env_enum("SEPPIA_DENSE", base.overrides.dense, weights::parse_dense,
+                   "unknown dense weight format");
+    apply_env_enum("SEPPIA_KV", base.overrides.kv, kv::parse, "unknown KV format");
+    apply_env_enum("SEPPIA_VISION_QUANT", base.overrides.vision, gpu::parse_vision,
+                   "unknown vision format");
     if (const std::string v = env::str("SEPPIA_CTX"); !v.empty()) {
         base.overrides.ctx = parse_ctx_limit(v);
     }
     if (const std::string v = env::str("SEPPIA_PREFILL_CHUNK"); !v.empty()) {
         base.overrides.prefill_chunk_tokens = parse::number<int>("SEPPIA_PREFILL_CHUNK", v, v);
     }
-    if (const std::string v = env::str("SEPPIA_DRAFTER"); !v.empty()) {
-        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
-        const auto parsed = draft::parse(lower);
-        if (!parsed.has_value()) parse::fail("SEPPIA_DRAFTER", v, "must be one of none, dspark, ngram");
-        base.overrides.drafter = *parsed;
-    }
+    apply_env_enum("SEPPIA_DRAFTER", base.overrides.drafter, draft::parse,
+                   "must be one of none, dspark, ngram");
     if (const std::string v = env::str("SEPPIA_DRAFTER_PATH"); !v.empty()) {
         base.drafter.weights_path = v;
     }
@@ -174,18 +173,12 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_CUDA_GRAPHS").empty()) {
         base.use_cuda_graphs = parse_env_bool("SEPPIA_CUDA_GRAPHS");
     }
-    if (const std::string v = env::str("SEPPIA_L2_HINTS"); !v.empty()) {
-        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
-        base.overrides.paths.l2_hints = parse::named("SEPPIA_L2_HINTS", v, k_l2_hint_names, lower);
+    if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
+        base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
     }
-    if (const std::string v = env::str("SEPPIA_PDL"); !v.empty()) {
-        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
-        base.overrides.paths.pdl = parse::named("SEPPIA_PDL", v, k_pdl_names, lower);
-    }
-    if (const std::string v = env::str("SEPPIA_MOE_MMA"); !v.empty()) {
-        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
-        base.overrides.paths.moe_mma = parse::named("SEPPIA_MOE_MMA", v, k_moe_mma_names, lower);
-    }
+    apply_env_named("SEPPIA_L2_HINTS", base.overrides.paths.l2_hints, k_l2_hint_names);
+    apply_env_named("SEPPIA_PDL", base.overrides.paths.pdl, k_pdl_names);
+    apply_env_named("SEPPIA_MOE_MMA", base.overrides.paths.moe_mma, k_moe_mma_names);
     return base;
 }
 

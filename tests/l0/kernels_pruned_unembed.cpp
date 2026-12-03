@@ -23,9 +23,11 @@ using namespace seppia::test::l0;
 namespace {
 
 constexpr int k_hidden = arch::k_hidden;
-constexpr const char* k_model_safetensors =
-    "/media/zuppif/Cancro/vllm-inkling/Inkling-2-Mini/model-00001-of-00001.safetensors";
-constexpr const char* k_real_xf_path = "/tmp/s4_07_real_decode_xf.bin";
+std::filesystem::path find_model_safetensors() {
+    const char* env = std::getenv("SEPPIA_MODEL_PATH");
+    if (env == nullptr || env[0] == '\0') return {};
+    return std::filesystem::path(env) / "model-00001-of-00001.safetensors";
+}
 
 float median(std::vector<float>& samples) {
     std::sort(samples.begin(), samples.end());
@@ -150,12 +152,13 @@ void run_synthetic_suite(const GpuContext& ctx) {
 }
 
 void run_real_inkling_suite(const GpuContext& ctx) {
-    if (!std::filesystem::exists(k_model_safetensors)) {
-        std::printf("SKIP real Inkling-2-Mini bench (model file not present)\n");
+    const std::filesystem::path model_st = find_model_safetensors();
+    if (model_st.empty() || !std::filesystem::exists(model_st)) {
+        std::printf("SKIP real Inkling-2-Mini bench (SEPPIA_MODEL_PATH not set or missing safetensors)\n");
         return;
     }
 
-    safetensors::File sf(k_model_safetensors);
+    safetensors::File sf(model_st);
     const auto& t = sf.require("model.llm.unembed.weight");
     const int rows = arch::k_vocab_padded;
     const int copy_rows = arch::k_vocab_unpadded;
@@ -167,8 +170,10 @@ void run_real_inkling_suite(const GpuContext& ctx) {
                           cudaMemcpyHostToDevice));
 
     std::vector<uint16_t> h_all_bf16;
-    if (std::filesystem::exists(k_real_xf_path)) {
-        std::ifstream in(k_real_xf_path, std::ios::binary | std::ios::ate);
+    const char* xf_env = std::getenv("SEPPIA_PRUNED_XF_PATH");
+    const std::filesystem::path xf_path = (xf_env != nullptr && xf_env[0] != '\0') ? std::filesystem::path(xf_env) : std::filesystem::path{};
+    if (!xf_path.empty() && std::filesystem::exists(xf_path)) {
+        std::ifstream in(xf_path, std::ios::binary | std::ios::ate);
         const std::size_t bytes = static_cast<std::size_t>(in.tellg());
         in.seekg(0);
         h_all_bf16.resize(bytes / sizeof(uint16_t));

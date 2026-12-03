@@ -1,8 +1,5 @@
 #pragma once
 
-// Kernel-safe weight descriptors (no <filesystem> or <string> so NVCC TUs stay fast).
-// Host-side layer policy structs live in include/seppia/weights_policy.h.
-
 #include "seppia/types.h"
 
 #include <array>
@@ -21,7 +18,6 @@ enum class Container : uint8_t {
     gguf,
 };
 
-// Unified scalar + ggml block storage type used across Tensor, Safetensors, GGUF, and Checkpoint.
 enum class Storage : uint8_t {
     f32,
     f16,
@@ -109,16 +105,11 @@ inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view,
     {"mxfp4", ExpertFormat::mxfp4},
 });
 
-// interleaved: even row 2i = gate, odd row 2i+1 = up (safetensors & re-ordered NVFP4).
-// split: contiguous [gate 0..I-1 | up 0..I-1] (GGUF K-quant experts).
 enum class GateUpLayout : uint8_t {
     interleaved,
     split,
 };
 
-// Trivially copyable device-safe descriptor for one dense matrix.
-// row_map: optional device row-indirection table used by DSpark's shortlist head (null for full matrices).
-// group_elems == 0 means per-row scales or implicit ggml block quantization.
 struct Dense {
     const void* data = nullptr;
     const void* scales = nullptr;
@@ -130,8 +121,6 @@ struct Dense {
     DenseFormat format = DenseFormat::bf16;
 };
 
-// Trivially copyable device-safe descriptor for 128 routed MoE experts.
-// w13_format and w2_format are independent so GGUF Q4_K_M (w13=q4_k, w2=q5_0/q8_0) fits natively.
 struct Expert {
     const void* w13 = nullptr;
     const void* w13_scale = nullptr;
@@ -157,7 +146,6 @@ constexpr std::optional<ExpertFormat> parse_expert(std::string_view s) noexcept 
     return lookup_value(k_expert_names, s);
 }
 
-// Block quantization never crosses row boundaries: checks (row_elems % qk) == 0 before scaling by rows.
 constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row_elems,
                                                    std::size_t rows = 1) noexcept {
     std::size_t qk = 1;

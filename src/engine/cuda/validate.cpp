@@ -1,6 +1,7 @@
 #include "engine/cuda/validate.h"
 
 #include "core/cuda/check.h"
+#include "engine/cuda/session.h"
 #include "engine/host/options.h"
 #include "model/cuda/data.h"
 #include "model/cuda/runtime.h"
@@ -16,7 +17,6 @@ namespace seppia::validate {
 namespace {
 
 constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{512} << 20;
-constexpr int k_min_fitted_ctx_tokens = 16;
 
 }  // namespace
 
@@ -31,33 +31,10 @@ LogitsSession::LogitsSession(const Options& options) {
 #endif
 
     edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr);
-
-    model::RuntimeConfig cfg{};
-    cfg.model_path = resolved.options.model_path;
-    cfg.vision_path = resolved.options.vision_path;
-    cfg.facts = facts;
-    cfg.profile = resolved.profile;
-    cfg.policy = resolved.weight_policy;
-    cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
-    cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
-    cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
-    cfg.enable_spec = false;
-
+    const model::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
     runtime_ = std::make_unique<model::Runtime>(cfg, std::move(edit_plan));
-
-    int fitted_ctx = resolved.profile.ctx.tokens;
-    if (resolved.profile.ctx.mode == gpu::CtxMode::auto_fit) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        fitted_ctx = gpu::fit_ctx(free_bytes, k_auto_fit_margin_bytes,
-                                  resolved.profile.precision.kv, resolved.profile.ctx.tokens);
-        if (fitted_ctx < k_min_fitted_ctx_tokens) {
-            throw std::runtime_error(
-                "validate::LogitsSession: insufficient free VRAM to fit minimum context");
-        }
-    }
-    runtime_->finalize_ctx_and_graphs(fitted_ctx);
+    runtime_->finalize_ctx_and_graphs(
+        fit_ctx_or_throw(resolved.profile, k_auto_fit_margin_bytes, "validate::LogitsSession"));
 }
 
 LogitsSession::~LogitsSession() noexcept {

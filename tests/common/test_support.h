@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/host/os.h"
+
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -87,6 +89,38 @@ class TempDir {
     std::filesystem::path path_;
 };
 
+class ScopedEnv {
+  public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const std::string prev = os::env_var(name);
+        if (!prev.empty()) {
+            had_prev_ = true;
+            prev_ = prev;
+        }
+        if (value != nullptr) {
+            os::set_env(name, value);
+        } else {
+            os::unset_env(name);
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_prev_) {
+            os::set_env(name_.c_str(), prev_.c_str());
+        } else {
+            os::unset_env(name_.c_str());
+        }
+    }
+
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+  private:
+    std::string name_;
+    std::string prev_;
+    bool had_prev_ = false;
+};
+
 template <class Fn>
 int run(const char* suite_name, Fn&& fn) {
     try {
@@ -104,9 +138,9 @@ int run(const char* suite_name, Fn&& fn) {
 
 }  // namespace seppia::test
 
-#define SEPPIA_TEST_CHECK(cond)                                                               \
+#define SEPPIA_TEST_CHECK(...)                                                                \
     do {                                                                                      \
-        if (!(cond)) ::seppia::test::fail_at(__FILE__, __LINE__, #cond);                      \
+        if (!(__VA_ARGS__)) ::seppia::test::fail_at(__FILE__, __LINE__, #__VA_ARGS__);        \
     } while (false)
 
 #define SEPPIA_TEST_EQ(lhs, rhs)                                                              \
