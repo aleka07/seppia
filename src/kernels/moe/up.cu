@@ -68,19 +68,19 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     const int gy = m == 1 ? k_topk : std::min(m * k_topk, k_fmt == 0 ? 24 : 16);
     const dim3 grid(2 * k_i / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
-        constexpr bool k_split = decltype(split_c)::value;
         dispatch_bool(m == 1, [&](auto m1_c) {
-            constexpr bool k_m1 = decltype(m1_c)::value;
             dispatch_evict(evict_first, [&](auto evict_c) {
-                constexpr l2::Evict k_evict = decltype(evict_c)::value;
-                if constexpr (k_fmt == 0 && !k_m1) {
-                    CUDA_CHECK(pdl_launch(moe_up_compact_w9_kernel<k_split, k_evict>, grid,
-                                          dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx,
-                                          w, ws, wf, m, out));
+                if constexpr (k_fmt == 0 && !decltype(m1_c)::value) {
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_compact_w9_kernel<decltype(split_c)::value, decltype(evict_c)::value>,
+                        grid, dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf,
+                        m, out));
                 } else {
-                    CUDA_CHECK(pdl_launch(moe_up_compact_kernel<k_fmt, k_split, k_m1, k_evict>,
-                                          grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x,
-                                          idx, w, ws, wf, m, out));
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_compact_kernel<k_fmt, decltype(split_c)::value, decltype(m1_c)::value,
+                                              decltype(evict_c)::value>,
+                        grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
+                        out));
                 }
             });
         });
@@ -205,11 +205,10 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
-        if constexpr (k_f == weights::ExpertFormat::nvfp4) {
+        if constexpr (decltype(fmt_tag)::value == weights::ExpertFormat::nvfp4) {
             launch_up_compact<0>(x_bf16, m, idx, expert, out_bf16, split, evict_first, enable_pdl,
                                  stream);
-        } else if constexpr (k_f == weights::ExpertFormat::mxfp8) {
+        } else if constexpr (decltype(fmt_tag)::value == weights::ExpertFormat::mxfp8) {
             launch_up_compact<1>(x_bf16, m, idx, expert, out_bf16, split, evict_first, enable_pdl,
                                  stream);
         } else {
@@ -217,7 +216,8 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_bool(loop, [&](auto loop_c) {
                     CUDA_CHECK(pdl_launch(
-                        moe_up_generic_kernel<k_f, decltype(split_c)::value, decltype(loop_c)::value>,
+                        moe_up_generic_kernel<decltype(fmt_tag)::value, decltype(split_c)::value,
+                                              decltype(loop_c)::value>,
                         grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
                         expert.w13_scale, expert.w13_factor, m, out_bf16));
                 });

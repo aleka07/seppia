@@ -140,9 +140,9 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
             if constexpr (k_fmt == 0) {
                 dispatch_bool(small_sm_grid, [&](auto pipe_c) {
                     CUDA_CHECK(pdl_launch(
-                        moe_down_m1_stream4_kernel<k_evict, decltype(pipe_c)::value>, dim3(k_h / 4),
-                        dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, wf, conv_w,
-                        conv_state, out, conv_hist));
+                        moe_down_m1_stream4_kernel<decltype(evict_c)::value, decltype(pipe_c)::value>,
+                        dim3(k_h / 4), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, wf,
+                        conv_w, conv_state, out, conv_hist));
                 });
             } else if (small_sm_grid) {
                 CUDA_CHECK(pdl_launch(moe_down_m1_stream2_mxfp8_kernel<k_evict>, dim3(k_h / 2),
@@ -295,9 +295,9 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
             });
-        } else if constexpr (k_i % expert_block_qk(k_f) == 0) {
+        } else if constexpr (k_i % expert_block_qk(decltype(fmt_tag)::value) == 0) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_generic<k_f, decltype(tree_c)::value>(
+                launch_down_generic<decltype(fmt_tag)::value, decltype(tree_c)::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, use_split, enable_pdl, stream);
             });

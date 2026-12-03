@@ -1056,12 +1056,12 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
     const WgemmArgs g{static_cast<const uint8_t*>(codes), scales, factors, a_bf16, work, out_bf16};
 
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
-        if constexpr (k_k % expert_block_qk(k_f) == 0) {
+        if constexpr (k_k % expert_block_qk(decltype(fmt_tag)::value) == 0) {
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_bool(tr == 32, [&](auto tr32_c) {
                     constexpr int k_tm = decltype(tr32_c)::value ? 32 : 128;
-                    wgemm_generic_kernel<k_f, k_mode, decltype(split_c)::value, k_k, k_tm>
+                    wgemm_generic_kernel<decltype(fmt_tag)::value, k_mode,
+                                         decltype(split_c)::value, k_k, k_tm>
                         <<<static_cast<unsigned>(grid), k_nt, 0, stream>>>(g);
                     CUDA_CHECK(cudaGetLastError());
                 });
@@ -1100,11 +1100,11 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
     const Wgemm8BitArgs<uint8_t> g{static_cast<const uint8_t*>(codes), scales, factors, a_fp8,
                                    a_scales, work, out_bf16};
     dispatch_bool(fmt == weights::ExpertFormat::nvfp4, [&](auto nvfp4_c) {
-        constexpr int k_fmt = decltype(nvfp4_c)::value ? k_fmt_nvfp4 : k_fmt_mxfp8;
         dispatch_bool(tr == 32, [&](auto tr32_c) {
+            constexpr int k_f = decltype(nvfp4_c)::value ? k_fmt_nvfp4 : k_fmt_mxfp8;
             constexpr int k_tm = decltype(tr32_c)::value ? 32 : 128;
-            launch_dyn_smem<wgemm_fp8_kernel<k_fmt, k_mode, k_k, k_tm>,
-                            WgemmFp8Cfg<k_fmt, k_k, k_tm>::k_smem_bytes>(grid, stream, g);
+            launch_dyn_smem<wgemm_fp8_kernel<k_f, k_mode, k_k, k_tm>,
+                            WgemmFp8Cfg<k_f, k_k, k_tm>::k_smem_bytes>(grid, stream, g);
         });
     });
 }
