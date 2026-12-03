@@ -859,22 +859,20 @@ void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
     p.pos_delta = args.pos_delta;
 
     dispatch_m<2, k_max_decode_m>(args.m, "attn::decode_tc: m must be in 2..8", [&](auto m_c) {
-        constexpr int k_m = decltype(m_c)::value;
         dispatch_bool(use_tree, [&](auto tree_c) {
-            constexpr bool k_tree = decltype(tree_c)::value;
             if (!full) {
                 dispatch_bool(use_cluster || facts.sms >= k_hkv * k_cs, [&](auto hi_c) {
                     constexpr int k_scs = decltype(hi_c)::value ? k_cs : (k_cs / 2);
-                    launch_tc_impl<k_m, false, false, k_scs, l2::Evict::none, k_tree>(
-                        p, facts, use_cluster, use_pdl, stream);
+                    launch_tc_impl<decltype(m_c)::value, false, false, k_scs, l2::Evict::none,
+                                   decltype(tree_c)::value>(p, facts, use_cluster, use_pdl, stream);
                 });
                 return;
             }
             dispatch_bool(fp8, [&](auto fp8_c) {
                 dispatch_bool(use_l2, [&](auto l2_c) {
                     constexpr l2::Evict k_ev = decltype(l2_c)::value ? l2::Evict::first : l2::Evict::none;
-                    launch_tc_impl<k_m, true, decltype(fp8_c)::value, k_cs, k_ev, k_tree>(
-                        p, facts, use_cluster, use_pdl, stream);
+                    launch_tc_impl<decltype(m_c)::value, true, decltype(fp8_c)::value, k_cs, k_ev,
+                                   decltype(tree_c)::value>(p, facts, use_cluster, use_pdl, stream);
                 });
             });
         });
