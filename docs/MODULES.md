@@ -138,8 +138,8 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `src/image/{image.h,image.cpp,resize.cpp,stb_image_impl.cpp}` | `seppia_image` [CPU] | `seppia::image` | PNG/JPEG/GIF/BMP/WebP decode (ARM64-safe `libwebp` config), fast RGB `memcpy`, alpha checkerboard, flat box-filter resize, content-hash token IDs |
 | `src/engine/host/{options,scheduler,fake}.{h,cpp}` | `seppia_engine_host` [CPU] | `seppia` | Single `Options` parser (only non-CLI `getenv` site), FIFO `Scheduler` (`CancelToken` cancellation), `FakeEngine` |
 | `src/engine/cuda/{session.h,session.cpp,live.cpp,validate.h,validate.cpp}` | `seppia_engine_cuda` [CUDA `.cpp`] | `seppia` | 4-tier prefix reuse + `tier::Store` parking, `[seppia:perf]` emit, `open_engine()`, and `validate` logits driver |
-| `src/serve/{http,openai,chat}.{h,cpp}`, `web/index.html` → `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | OpenAI `/v1/chat/completions` (zero-copy `prompt_ids` move), `/health`, `/v1/models`, `GET /v1/stats`, `GET /` sepia chat UI (generated via `${CMAKE_COMMAND} -P` and listed in `seppia_serve` `SOURCES` for Ninja safety) |
-| `src/cli/{args,banner,bench_suite,forced}.{h,cpp}`, `commands.h`, `{main,serve,bench,validate}.cpp` | `seppia` [CLI bin] | `seppia::cli`, `seppia::bench` | Unified `seppia` binary (`serve | bench | validate`), `llm-serving-bench v3.3` runner, `std::variant` `ArgParser`, ochre TTY banner |
+| `src/serve/{http,openai,chat}.{h,cpp}`, `web/index.html` → `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | OpenAI `/v1/chat/completions` (zero-copy `prompt_ids` move), `/health`, `/v1/models`, `GET /v1/stats`, `GET /` seppia chat UI (generated via `${CMAKE_COMMAND} -P` and listed in `seppia_serve` `SOURCES` for Ninja safety) |
+| `src/cli/{args,banner,bench_suite}.{h,cpp}`, `commands.h`, `{main,serve,bench,validate}.cpp` | `seppia` [CLI bin] | `seppia::cli`, `seppia::bench` | Unified `seppia` binary (`serve | bench | validate`), `llm-serving-bench v3.3` runner, `std::variant` `ArgParser`, ochre TTY banner |
 
 ---
 

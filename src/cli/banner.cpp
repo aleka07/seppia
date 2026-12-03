@@ -78,7 +78,7 @@ std::string parking_label(const tier::Stats& parking) {
     return "parking off";
 }
 
-}  // namespace
+}
 
 std::string format_banner(const LiveStats& stats, std::string_view url, bool is_tty) {
     char ready_buf[32];
@@ -122,4 +122,4 @@ void print_banner(const LiveStats& stats, std::string_view url, bool is_tty) {
     std::fflush(stdout);
 }
 
-}  // namespace seppia::cli
+}

@@ -690,7 +690,8 @@ int main() {
                                 false, p0, kpos);
         }
         for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
-                               kv::Format::k8v4, kv::Format::int4, kv::Format::fp4}) {
+                               kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
+                               kv::Format::tq4, kv::Format::tq3}) {
             for (int p0 : {0, 3013, 9005}) {
                 ok &= run_tree_case(ctx, rng,
                                     std::string("tree full ") + std::string(kv::name_of(fmt)) +

@@ -4,7 +4,6 @@
 #include "core/host/log.h"
 #include "core/host/os.h"
 #include "core/host/parse.h"
-#include "engine/host/fake.h"
 #include "image/image.h"
 #include "seppia/engine.h"
 #include "serve/http.h"
@@ -14,7 +13,7 @@
 
 #include <unistd.h>
 
-#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -26,7 +25,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <vector>
+#include <utility>
 
 namespace seppia::cli {
 namespace {
@@ -38,29 +37,22 @@ void on_signal(int) noexcept {
     if (g_stop_pipe[1] >= 0) (void)!::write(g_stop_pipe[1], &c, 1);
 }
 
+constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Level>>({
+    {"trace", log::Level::trace},
+    {"debug", log::Level::debug},
+    {"info", log::Level::info},
+    {"warn", log::Level::warn},
+    {"warning", log::Level::warn},
+    {"error", log::Level::error},
+    {"off", log::Level::off},
+});
+
 std::optional<log::Level> parse_log_level(std::string_view raw) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(raw));
-    if (lower == "trace") return log::Level::trace;
-    if (lower == "debug") return log::Level::debug;
-    if (lower == "info") return log::Level::info;
-    if (lower == "warn" || lower == "warning") return log::Level::warn;
-    if (lower == "error") return log::Level::error;
-    if (lower == "off") return log::Level::off;
-    return std::nullopt;
-}
-
-int tokenizer_max_length(const std::filesystem::path& model_path) {
-    if (!std::filesystem::is_directory(model_path)) return 65536;
-    std::ifstream in(model_path / "tokenizer_config.json");
-    if (!in) return 65536;
-    try {
-        const auto cfg = nlohmann::json::parse(in);
-        if (const auto it = cfg.find("model_max_length"); it != cfg.end() && it->is_number()) {
-            return static_cast<int>(std::min<double>(it->get<double>(), 1048576.0));
-        }
-    } catch (const nlohmann::json::exception&) {
+    for (const auto& [name, level] : k_log_levels) {
+        if (lower == name) return level;
     }
-    return 65536;
+    return std::nullopt;
 }
 
 Sampling generation_defaults(const std::filesystem::path& model_path) {
@@ -85,33 +77,7 @@ Sampling generation_defaults(const std::filesystem::path& model_path) {
     return s;
 }
 
-std::vector<int32_t> fake_echo_reply(const text::Tokenizer& tok, const Prompt& prompt) {
-    const std::string decoded = tok.decode(prompt.ids);
-    const std::string open = std::string(text::k_message_user) + std::string(text::k_content_text);
-    std::string last_user;
-    for (std::size_t pos = 0;;) {
-        const std::size_t a = decoded.find(open, pos);
-        if (a == std::string::npos) break;
-        const std::size_t b = decoded.find(text::k_end_message, a + open.size());
-        if (b == std::string::npos) break;
-        last_user = decoded.substr(a + open.size(), b - a - open.size());
-        pos = b + text::k_end_message.size();
-    }
-    const std::string no_think = std::string(text::k_message_model) + std::string(text::k_content_text);
-    std::string reply;
-    if (decoded.ends_with(no_think)) {
-        reply = "You said: " + last_user;
-        reply.append(text::k_end_message).append(text::k_end_sampling);
-    } else {
-        reply.append(text::k_message_model).append(text::k_content_thinking);
-        reply.append("Thinking about: ").append(last_user).append(text::k_end_message);
-        reply.append(text::k_message_model).append(text::k_content_text);
-        reply.append("You said: ").append(last_user).append(text::k_end_message).append(text::k_end_sampling);
-    }
-    return tok.encode(reply, true);
 }
-
-}  // namespace
 
 int serve(int argc, char** argv) {
     EngineFlags ef;
@@ -124,22 +90,19 @@ int serve(int argc, char** argv) {
     int image_max_tokens = 4096;
     int max_images = 16;
     int max_image_tokens = 32768;
-    double fake_delay = 0.02;
     double temperature = -1.0;
     double top_p = -1.0;
     int top_k = -1;
-    bool fake = false;
     bool no_banner = false;
 
-    ArgParser ap("seppia serve", "OpenAI-compatible HTTP/SSE server and offline sepia chat UI.");
+    ArgParser ap("seppia serve", "OpenAI-compatible HTTP/SSE server and offline seppia chat UI.");
     add_engine_flags(ap, ef);
+    ap.section("serve options");
     ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &host);
     ap.option("--port", "PORT", "port to listen on (default: 8003)", &port);
     ap.option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)", &max_queue);
     ap.option("--max-model-len", "N", "override API context limit", &max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &model_id);
-    ap.flag("--fake", "serve deterministic CPU FakeEngine", &fake);
-    ap.option("--fake-delay", "SEC", "per-token delay for --fake (default: 0.02)", &fake_delay);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &log_level);
     ap.flag("--no-banner", "suppress startup banner", &no_banner);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
@@ -184,21 +147,7 @@ int serve(int argc, char** argv) {
 
         const auto t_start = std::chrono::steady_clock::now();
         const text::ChatFormat fmt = text::ChatFormat::load(options.model_path);
-
-        std::unique_ptr<Engine> engine;
-        if (fake) {
-            FakeConfig cfg;
-            cfg.model_id = model_id.empty() ? "inkling-2-mini-fake" : model_id;
-            cfg.max_ctx_tokens = options.overrides.ctx.has_value()
-                                     ? options.overrides.ctx->tokens
-                                     : tokenizer_max_length(options.model_path);
-            cfg.has_vision = options.overrides.has_vision.value_or(true);
-            cfg.token_delay_s = std::max(0.0, fake_delay);
-            cfg.responder = [&fmt](const Prompt& p) { return fake_echo_reply(fmt.tokenizer(), p); };
-            engine = std::make_unique<FakeEngine>(std::move(cfg));
-        } else {
-            engine = open_engine(options);
-        }
+        std::unique_ptr<Engine> engine = open_engine(options);
 
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = max_queue;
@@ -259,4 +208,4 @@ int serve(int argc, char** argv) {
     }
 }
 
-}  // namespace seppia::cli
+}

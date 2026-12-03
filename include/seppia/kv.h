@@ -20,6 +20,8 @@ enum class Format : uint8_t {
     k8v4,
     int4,
     fp4,
+    tq4,
+    tq3,
 };
 
 inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view, Format>>({
@@ -29,6 +31,8 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
     {"k8v4", Format::k8v4},
     {"int4", Format::int4},
     {"fp4", Format::fp4},
+    {"tq4", Format::tq4},
+    {"tq3", Format::tq3},
 });
 
 struct Spec {
@@ -51,6 +55,8 @@ constexpr Spec spec(Format fmt) noexcept {
         case Format::k8v4: return {fmt, true,  true,  false, 16, 2080, 1024, 0};
         case Format::fp4:  return {fmt, true,  true,  false, 16, 1152, 1152, 0};
         case Format::int4: return {fmt, true,  true,  false, 16, 1056, 1024, 0};
+        case Format::tq4:  return {fmt, true,  true,  false, 16, 1056, 1024, 0};
+        case Format::tq3:  return {fmt, true,  true,  false, 16,  800,  768, 0};
     }
     return Spec{fmt, false, false, false, 1, 0, 0, 0};
 }

@@ -12,9 +12,9 @@ int main(int argc, char** argv) {
     const bool is_help = cmd.empty() || cmd == "-h" || cmd == "--help";
     std::fprintf(is_help ? stdout : stderr,
                  "usage: seppia {serve,bench,validate} MODEL [options]\n\n"
-                 "  serve     OpenAI-compatible HTTP/SSE server + sepia chat UI\n"
-                 "  bench     prefill and decode speed benchmark\n"
-                 "  validate  check the engine against golden outputs\n\n"
+                 "  serve     OpenAI-compatible HTTP/SSE server + seppia chat UI\n"
+                 "  bench     throughput and llm-serving-bench v3.3 benchmark\n"
+                 "  validate  verify logits, greedy generation, and speculative invariance\n\n"
                  "seppia <command> --help lists all options for a command.\n");
     return is_help ? 0 : 2;
 }

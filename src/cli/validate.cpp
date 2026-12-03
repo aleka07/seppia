@@ -103,14 +103,8 @@ text::RenderedPrompt render_prompt_item(const text::ChatFormat& fmt, const nlohm
 }
 
 StageMetrics compare_logits(const nlohmann::json& golden, const std::vector<float>& logits) {
-    double mx = -INFINITY;
-    int arg = 0;
-    for (std::size_t i = 0; i < logits.size(); ++i) {
-        if (logits[i] > mx) {
-            mx = logits[i];
-            arg = static_cast<int>(i);
-        }
-    }
+    const int arg = argmax_token(logits);
+    const double mx = static_cast<double>(logits[static_cast<std::size_t>(arg)]);
     double sum_exp = 0.0;
     for (float v : logits) sum_exp += std::exp(static_cast<double>(v) - mx);
     const double lse_c = mx + std::log(sum_exp);
@@ -332,18 +326,15 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
         const std::vector<int32_t> ids = cases[i].at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<int32_t>& out = emitted[i];
         const PathGapResult r = check_token_gaps(session, ids, out, tie_margin, gaps);
-        const int other = static_cast<int>(r.non_argmax);
-        const int first = r.first_diff;
-        const double worst = r.max_gap;
 
         StageMetrics s;
-        const bool margin_ok = max_gap_rate >= 0.0 || worst <= (with_spec ? tie_margin : 0.0);
+        const bool margin_ok = max_gap_rate >= 0.0 || r.max_gap <= (with_spec ? tie_margin : 0.0);
         s.top1 = static_cast<int>(out.size()) == path_tokens && margin_ok &&
-                 other <= (with_spec ? path_tokens / 20 : 0);
-        s.max_diff = worst;
+                 static_cast<int>(r.non_argmax) <= (with_spec ? path_tokens / 20 : 0);
+        s.max_diff = r.max_gap;
         tot.add(s);
-        std::printf("%-22s path: %zu tokens, %d not plain argmax (first at %d), largest gap %.4f logits  %s\n",
-                    name.c_str(), out.size(), other, first, worst, s.top1 ? "ok" : "FAIL");
+        std::printf("%-22s path: %zu tokens, %zu not plain argmax (first at %d), largest gap %.4f logits  %s\n",
+                    name.c_str(), out.size(), r.non_argmax, r.first_diff, r.max_gap, s.top1 ? "ok" : "FAIL");
     }
 }
 
@@ -576,20 +567,15 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
         const std::vector<int32_t> out = item.at("token_ids").get<std::vector<int32_t>>();
 
         const PathGapResult r = check_token_gaps(session, ids, out, tie_margin, gaps);
-        const std::size_t non_argmax = r.non_argmax;
-        const std::size_t over_margin = r.over_margin;
-        const int first_diff = r.first_diff;
-        const double worst_gap = r.max_gap;
-
         std::printf("%-22s verify: %zu tok, %zu non-argmax (%zu > %.2f), max_gap %.4f\n",
-                    name.c_str(), out.size(), non_argmax, over_margin, tie_margin, worst_gap);
+                    name.c_str(), out.size(), r.non_argmax, r.over_margin, tie_margin, r.max_gap);
         nlohmann::ordered_json cr;
         cr["name"] = name;
         cr["tokens"] = out.size();
-        cr["non_argmax"] = non_argmax;
-        cr["over_margin"] = over_margin;
-        cr["first_diff"] = first_diff;
-        cr["max_gap"] = worst_gap;
+        cr["non_argmax"] = r.non_argmax;
+        cr["over_margin"] = r.over_margin;
+        cr["first_diff"] = r.first_diff;
+        cr["max_gap"] = r.max_gap;
         case_reports.push_back(std::move(cr));
     }
 
@@ -614,7 +600,7 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
     return ok ? 0 : 1;
 }
 
-}  // namespace
+}
 
 int validate(int argc, char** argv) {
     EngineFlags ef;
@@ -637,8 +623,9 @@ int validate(int argc, char** argv) {
     double max_mean_kl = 0.01;
     double min_top1 = 0.95;
 
-    ArgParser ap("seppia validate", "Validate logits and greedy generation against golden outputs.");
+    ArgParser ap("seppia validate", "Verify logits, greedy generation, and speculative invariance.");
     add_engine_flags(ap, ef);
+    ap.section("validate options");
     ap.option("--golden", "DIR", "golden directory containing manifest.json", &golden);
     ap.option("--cases", "SUBSTR", "comma-separated case name substrings", &cases_filter);
     ap.option("--prompts", "FILE", "JSON prompt suite for logit recording or token dump", &prompts_path);
@@ -694,11 +681,20 @@ int validate(int argc, char** argv) {
         }
 
         const nlohmann::json manifest = load_json(golden_dir / "manifest.json");
-        std::map<std::pair<bool, bool>, std::vector<nlohmann::json>> groups;
+        std::map<std::pair<bool, kv::Format>, std::vector<nlohmann::json>> groups;
         for (const auto& c : manifest.at("cases")) {
             const std::string name = c.at("name").get<std::string>();
             if (!matches_filter(name, cases_filter)) continue;
-            groups[{c.at("ablated").get<bool>(), c.at("kv_fp8").get<bool>()}].push_back(
+            kv::Format case_kv = kv::Format::bf16;
+            if (c.contains("kv_format")) {
+                const std::string fmt_name = c.at("kv_format").get<std::string>();
+                const auto parsed = kv::parse(fmt_name);
+                if (!parsed.has_value()) throw std::runtime_error("unknown manifest kv_format: " + fmt_name);
+                case_kv = *parsed;
+            } else if (c.value("kv_fp8", false)) {
+                case_kv = kv::Format::fp8;
+            }
+            groups[{c.at("ablated").get<bool>(), case_kv}].push_back(
                 load_json(golden_dir / c.at("file").get<std::string>()));
         }
         if (groups.empty()) {
@@ -714,12 +710,19 @@ int validate(int argc, char** argv) {
             opt.preset = gpu::Preset::none;
             if (!key.first) opt.edit.ablation_path.reset();
             if (!base.overrides.kv.has_value()) {
-                opt.overrides.kv = key.second ? kv::Format::fp8 : kv::Format::bf16;
+                opt.overrides.kv = key.second;
             }
             if (!base.overrides.dense.has_value()) {
-                opt.overrides.dense = manifest.value("dense_fp8", true)
-                                          ? weights::DenseFormat::fp8
-                                          : weights::DenseFormat::bf16;
+                if (manifest.contains("dense_format")) {
+                    const std::string fmt_name = manifest.at("dense_format").get<std::string>();
+                    const auto parsed = weights::parse_dense(fmt_name);
+                    if (!parsed.has_value()) throw std::runtime_error("unknown manifest dense_format: " + fmt_name);
+                    opt.overrides.dense = *parsed;
+                } else {
+                    opt.overrides.dense = manifest.value("dense_fp8", true)
+                                              ? weights::DenseFormat::fp8
+                                              : weights::DenseFormat::bf16;
+                }
             }
             if (!ap.given("--ctx")) {
                 opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, manifest.value("max_ctx", 8192)};
@@ -730,8 +733,10 @@ int validate(int argc, char** argv) {
             opt.overrides.has_vision = false;
             opt.overrides.drafter = (generate_mode && with_spec) ? draft::Kind::dspark : draft::Kind::none;
 
-            std::printf("== %s model, %s full-attention KV\n",
-                        key.first ? "abliterated" : "original", key.second ? "FP8" : "BF16");
+            const std::string_view active_kv = kv::name_of(*opt.overrides.kv);
+            std::printf("== %s model, %.*s full-attention KV\n",
+                        key.first ? "abliterated" : "original",
+                        static_cast<int>(active_kv.size()), active_kv.data());
             if (path_tokens > 0) {
                 run_path(opt, cases, path_tokens, with_spec, tie_margin, max_gap_rate, tot, gaps);
             } else if (generate_mode) {
@@ -768,4 +773,4 @@ int validate(int argc, char** argv) {
     }
 }
 
-}  // namespace seppia::cli
+}

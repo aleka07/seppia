@@ -1,7 +1,6 @@
 #include "cli/args.h"
 #include "cli/bench_suite.h"
 #include "cli/commands.h"
-#include "cli/forced.h"
 #include "seppia/engine.h"
 #include "text/chat.h"
 
@@ -12,7 +11,6 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -63,7 +61,7 @@ void warmup_engine(Engine& engine, const text::ChatFormat& fmt, const std::strin
 }
 
 int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
-              double temperature, const std::string& effort, int long_prompt,
+              double temperature, const std::string& effort,
               const std::filesystem::path& json_out) {
     const text::Tokenizer& tok = fmt.tokenizer();
     const std::vector<int32_t> stop = fmt.stop_ids();
@@ -104,12 +102,12 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
         entry["decode_tok_s"] = med;
         entry["runs"] = rates;
         if (last.spec_rounds > 0) {
+            const double tpv = static_cast<double>(last.spec_accepted_tokens + last.spec_rounds) /
+                               static_cast<double>(last.spec_rounds);
             entry["spec"] = {
                 {"rounds", last.spec_rounds},
                 {"accepted_tokens", last.spec_accepted_tokens},
-                {"tokens_per_verify",
-                 static_cast<double>(last.spec_accepted_tokens + last.spec_rounds) /
-                     static_cast<double>(last.spec_rounds)},
+                {"tokens_per_verify", tpv},
             };
         }
         report[name] = std::move(entry);
@@ -124,32 +122,12 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
         std::fflush(stdout);
     }
 
-    if (long_prompt > 0) {
-        std::ifstream in(__FILE__, std::ios::binary);
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        const std::vector<int32_t> once = tok.encode(ss.str(), true);
-        std::vector<int32_t> ids;
-        while (static_cast<int>(ids.size()) < long_prompt && !once.empty()) {
-            ids.insert(ids.end(), once.begin(), once.end());
-        }
-        ids.resize(std::min<std::size_t>(ids.size(), static_cast<std::size_t>(long_prompt)));
-        Sampling greedy;
-        greedy.temperature = 0.0f;
-        const GenerateStats st = engine.generate(
-            Prompt{ids, {}}, 1, greedy, {}, [](std::span<const int32_t>) { return true; });
-        const double tok_s = st.prefill_s > 0.0 ? static_cast<double>(ids.size()) / st.prefill_s : 0.0;
-        report["prefill"] = {{"tokens", ids.size()}, {"tok_s", tok_s}};
-        std::printf("prefill %zu tokens: %.0f tok/s\n", ids.size(), tok_s);
-        std::fflush(stdout);
-    }
-
     if (!json_out.empty()) write_json_file(json_out, report);
     std::printf("%s\n", report.dump().c_str());
     return 0;
 }
 
-}  // namespace
+}
 
 int bench(int argc, char** argv) {
     EngineFlags ef;
@@ -157,21 +135,16 @@ int bench(int argc, char** argv) {
     int runs = 3;
     int repeat_long = 1;
     int limit = 0;
-    int long_prompt = 0;
-    int forced_items = 0;
-    int forced_skip = 0;
-    int forced_free = -1;
     double temperature = 0.0;
     std::string effort = "low";
     std::string suite_spec = "v3";
     std::string bench_dir;
     std::string lengths_spec;
     std::string json_out;
-    std::string forced;
-    std::string forced_trace;
 
     ArgParser ap("seppia bench", "End-to-end llm-serving-bench v3.3 and throughput benchmark.");
     add_engine_flags(ap, ef);
+    ap.section("bench options");
     ap.option("--suite", "SUITE", "benchmark suite: v3 (default), all, smoke, short, code, agent, long", &suite_spec);
     ap.option("--bench-dir", "DIR", "cache directory for llm-serving-bench v3.3 JSONL files", &bench_dir);
     ap.option("--limit", "N", "cap prompts per suite category / agent sessions (default: 0 = all)", &limit);
@@ -183,12 +156,6 @@ int bench(int argc, char** argv) {
     ap.option("--runs", "N", "repetitions per prompt / window <= 32K (default: 3)", &runs);
     ap.option("--effort", "LEVEL", "reasoning effort (default: low)", &effort);
     ap.option("--temperature", "F", "sampling temperature (default: 0.0)", &temperature);
-    ap.option("--long-prompt", "N", "also time prefill of a synthetic N-token prompt in smoke mode", &long_prompt);
-    ap.option("--forced", "FILE", "JSONL file for teacher-forced replay", &forced);
-    ap.option("--forced-items", "N", "replay at most N items from --forced", &forced_items);
-    ap.option("--forced-skip", "N", "skip first N items from --forced", &forced_skip);
-    ap.option("--forced-trace", "FILE", "append per-item JSONL trace to FILE", &forced_trace);
-    ap.option("--forced-free", "SEED", "sample freely from --forced prompts with SEED", &forced_free);
     ap.parse(argc, argv);
 
     try {
@@ -202,7 +169,7 @@ int bench(int argc, char** argv) {
 
         std::filesystem::path resolved_dir;
         bench::SuiteData suite_data;
-        if (forced.empty() && !mask.smoke) {
+        if (!mask.smoke) {
             resolved_dir = bench::ensure_suite(bench_dir, mask);
             suite_data = bench::load_suite(resolved_dir, mask);
         }
@@ -216,16 +183,9 @@ int bench(int argc, char** argv) {
                     engine->max_ctx_tokens());
         std::fflush(stdout);
 
-        if (!forced.empty()) {
-            const std::string out = run_forced(*engine, forced, temperature, forced_skip, forced_items,
-                                               forced_trace, forced_free);
-            std::printf("%s\n", out.c_str());
-            return 0;
-        }
-
         const text::ChatFormat fmt = text::ChatFormat::load(options.model_path);
         if (mask.smoke) {
-            return run_smoke(*engine, fmt, tokens, runs, temperature, effort, long_prompt, json_out);
+            return run_smoke(*engine, fmt, tokens, runs, temperature, effort, json_out);
         }
 
         const bench::LongItem* warmup_long = suite_data.long_items.empty() ? nullptr : &suite_data.long_items[0];
@@ -271,4 +231,4 @@ int bench(int argc, char** argv) {
     }
 }
 
-}  // namespace seppia::cli
+}

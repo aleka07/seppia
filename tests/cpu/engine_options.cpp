@@ -232,6 +232,19 @@ void test_cli_quant_flags() {
         SEPPIA_TEST_CHECK(opt.overrides.vision == gpu::VisionFormat::bf16);
     }
     {
+        const Options opt_tq4 = parse_args({"seppia", "model", "--quant", "kv=tq4"});
+        SEPPIA_TEST_CHECK(opt_tq4.overrides.kv == kv::Format::tq4);
+        const Options opt_tq3 = parse_args({"seppia", "model", "--quant", "kv=tq3"});
+        SEPPIA_TEST_CHECK(opt_tq3.overrides.kv == kv::Format::tq3);
+
+        cli::ArgParser ap("seppia", "test");
+        cli::EngineFlags flags{};
+        cli::add_engine_flags(ap, flags);
+        const std::string h = ap.help();
+        SEPPIA_TEST_CHECK(h.find("tq4") != std::string::npos);
+        SEPPIA_TEST_CHECK(h.find("tq3") != std::string::npos);
+    }
+    {
         const gpu::Facts f3090 = make_3090_facts();
         const gpu::Facts f4090 = make_4090_facts();
         Options o_auto = parse_args({"seppia", "model", "--quant", "vision=auto"});

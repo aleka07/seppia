@@ -7,37 +7,13 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
-#include <cmath>
-#include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <limits>
 #include <optional>
 #include <utility>
 
 namespace seppia::cli {
 namespace {
-
-bool parse_int_strict(const std::string& s, int* out) {
-    if (s.empty()) return false;
-    errno = 0;
-    char* end = nullptr;
-    const long v = std::strtol(s.c_str(), &end, 10);
-    if (errno != 0 || *end != '\0' || v < INT32_MIN || v > INT32_MAX) return false;
-    *out = static_cast<int>(v);
-    return true;
-}
-
-bool parse_double_strict(const std::string& s, double* out) {
-    if (s.empty()) return false;
-    errno = 0;
-    char* end = nullptr;
-    const double v = std::strtod(s.c_str(), &end);
-    if (errno == ERANGE || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
 
 std::string upper_metavar(std::string_view name) {
     if (name.starts_with("--")) name.remove_prefix(2);
@@ -59,7 +35,26 @@ std::vector<std::string> enum_choices(const std::array<std::pair<std::string_vie
     return out;
 }
 
-}  // namespace
+template <class Enum, std::size_t N>
+std::string join_names(const std::array<std::pair<std::string_view, Enum>, N>& table) {
+    std::string out;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (i > 0) out += ',';
+        out += table[i].first;
+    }
+    return out;
+}
+
+std::string format_help_row(const std::string& left, const std::string& help) {
+    std::string out = "  " + left;
+    if (out.size() <= 22) out.resize(24, ' ');
+    else out += "\n" + std::string(24, ' ');
+    out += help;
+    out += '\n';
+    return out;
+}
+
+}
 
 ArgParser::ArgParser(std::string prog, std::string description)
     : prog_(std::move(prog)), description_(std::move(description)) {}
@@ -68,30 +63,37 @@ void ArgParser::positional(std::string metavar, std::string help, std::string* o
     positionals_.push_back(Positional{std::move(metavar), std::move(help), out, required, false});
 }
 
+void ArgParser::section(std::string heading) {
+    sections_.emplace_back(args_.size(), std::move(heading));
+}
+
+void ArgParser::add_option(std::string name, std::string metavar, std::string help, Target target,
+                           std::vector<std::string> choices, bool required) {
+    if (!std::holds_alternative<bool*>(target) && metavar.empty()) metavar = upper_metavar(name);
+    args_.push_back(
+        Arg{std::move(name), std::move(metavar), std::move(help), target, std::move(choices), required, false});
+}
+
 void ArgParser::flag(std::string name, std::string help, bool* out) {
-    args_.push_back(Arg{std::move(name), {}, std::move(help), out, {}, false, false});
+    add_option(std::move(name), {}, std::move(help), out, {}, false);
 }
 
 void ArgParser::option(std::string name, std::string metavar, std::string help, std::string* out,
                        std::vector<std::string> choices, bool required) {
-    if (metavar.empty()) metavar = upper_metavar(name);
-    args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, std::move(choices), required, false});
+    add_option(std::move(name), std::move(metavar), std::move(help), out, std::move(choices), required);
 }
 
 void ArgParser::option(std::string name, std::string metavar, std::string help,
                        std::vector<std::string>* out, bool required) {
-    if (metavar.empty()) metavar = upper_metavar(name);
-    args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, {}, required, false});
+    add_option(std::move(name), std::move(metavar), std::move(help), out, {}, required);
 }
 
 void ArgParser::option(std::string name, std::string metavar, std::string help, int* out, bool required) {
-    if (metavar.empty()) metavar = upper_metavar(name);
-    args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, {}, required, false});
+    add_option(std::move(name), std::move(metavar), std::move(help), out, {}, required);
 }
 
 void ArgParser::option(std::string name, std::string metavar, std::string help, double* out, bool required) {
-    if (metavar.empty()) metavar = upper_metavar(name);
-    args_.push_back(Arg{std::move(name), std::move(metavar), std::move(help), out, {}, required, false});
+    add_option(std::move(name), std::move(metavar), std::move(help), out, {}, required);
 }
 
 void ArgParser::exclusive(std::vector<std::string> names, bool required) {
@@ -146,13 +148,13 @@ void ArgParser::store(Arg& arg, const std::string& value) {
                 *ptr = value;
             } else if constexpr (std::is_same_v<Ptr, std::vector<std::string>*>) {
                 ptr->push_back(value);
-            } else if constexpr (std::is_same_v<Ptr, int*>) {
-                if (!parse_int_strict(value, ptr)) {
-                    throw ArgError("argument " + arg.name + ": invalid int value '" + value + "'");
-                }
-            } else if constexpr (std::is_same_v<Ptr, double*>) {
-                if (!parse_double_strict(value, ptr)) {
-                    throw ArgError("argument " + arg.name + ": invalid float value '" + value + "'");
+            } else if constexpr (std::is_same_v<Ptr, int*> || std::is_same_v<Ptr, double*>) {
+                using T = std::remove_pointer_t<Ptr>;
+                try {
+                    *ptr = parse::number<T>(arg.name, value, value);
+                } catch (const std::invalid_argument&) {
+                    const char* kind = std::is_same_v<T, int> ? "int" : "float";
+                    throw ArgError("argument " + arg.name + ": invalid " + kind + " value '" + value + "'");
                 }
             }
         },
@@ -277,28 +279,11 @@ bool ArgParser::given(std::string_view name) const noexcept {
 }
 
 std::string ArgParser::usage() const {
-    std::string out = "usage: " + prog_ + " [-h]";
-    std::vector<std::string> grouped;
-    for (const Group& g : groups_) {
-        grouped.insert(grouped.end(), g.names.begin(), g.names.end());
-    }
-    for (const Arg& a : args_) {
-        if (std::find(grouped.begin(), grouped.end(), a.name) != grouped.end()) continue;
-        const std::string body = is_flag(a) ? a.name : a.name + " " + a.metavar;
-        out += a.required ? (" " + body) : (" [" + body + "]");
-    }
-    for (const Group& g : groups_) {
-        std::string body;
-        for (const std::string& n : g.names) {
-            const Arg* a = lookup(n);
-            if (!body.empty()) body += " | ";
-            body += (a && !is_flag(*a)) ? (n + " " + a->metavar) : n;
-        }
-        out += g.required ? (" (" + body + ")") : (" [" + body + "]");
-    }
+    std::string out = "usage: " + prog_;
     for (const Positional& p : positionals_) {
         out += p.required ? (" " + p.metavar) : (" [" + p.metavar + "]");
     }
+    if (!args_.empty()) out += " [options]";
     out += '\n';
     return out;
 }
@@ -308,34 +293,44 @@ std::string ArgParser::help() const {
     if (!positionals_.empty()) {
         out += "\npositional arguments:\n";
         for (const Positional& p : positionals_) {
-            std::string left = "  " + p.metavar;
-            if (left.size() <= 22) left.resize(24, ' ');
-            else left += "\n" + std::string(24, ' ');
-            out += left + p.help + "\n";
+            out += format_help_row(p.metavar, p.help);
         }
     }
-    out += "\noptions:\n  -h, --help            show this help message and exit\n";
-    for (const Arg& a : args_) {
-        std::string left = "  " + (is_flag(a) ? a.name : a.name + " " + a.metavar);
-        if (left.size() <= 22) left.resize(24, ' ');
-        else left += "\n" + std::string(24, ' ');
-        out += left + a.help + "\n";
+    std::size_t next_sec = 0;
+    const bool has_leading_sec = !sections_.empty() && sections_[0].first == 0;
+    if (!has_leading_sec) {
+        out += "\noptions:\n  -h, --help            show this help message and exit\n";
+    }
+    for (std::size_t i = 0; i < args_.size(); ++i) {
+        while (next_sec < sections_.size() && sections_[next_sec].first == i) {
+            out += "\n" + sections_[next_sec].second + ":\n";
+            if (next_sec == 0 && i == 0) {
+                out += "  -h, --help            show this help message and exit\n";
+            }
+            ++next_sec;
+        }
+        const Arg& a = args_[i];
+        out += format_help_row(is_flag(a) ? a.name : a.name + " " + a.metavar, a.help);
     }
     return out;
 }
 
 void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.positional("MODEL", "model checkpoint directory (Safetensors) or .gguf file", &f.model, false);
-    ap.option("--profile", "{auto,3090,4090,5090,none}",
+    ap.section("engine options");
+    ap.option("--profile", "{" + join_names(gpu::k_preset_names) + "}",
               "GPU serving profile (default: auto)", &f.profile,
               enum_choices(gpu::k_preset_names));
     ap.option("--quant", "COMP=FMT[,...]",
-              "quantization spec (repeatable): dense=<fmt>, kv=<fmt>, vision={auto,bf16,fp8,int8}",
+              "quantization spec (repeatable):\n"
+              "                        dense={" + join_names(weights::k_dense_names) + "}\n"
+              "                        kv={" + join_names(kv::k_format_names) + "}\n"
+              "                        vision={" + join_names(gpu::k_vision_format_names) + "}",
               &f.quant);
     ap.option("--ctx", "N|auto", "maximum context tokens or 'auto'", &f.ctx);
     ap.option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
-    ap.option("--drafter", "{none,dspark,ngram}", "speculative drafter kind", &f.drafter,
-              enum_choices(draft::k_kind_names));
+    ap.option("--drafter", "{" + join_names(draft::k_kind_names) + "}", "speculative drafter kind",
+              &f.drafter, enum_choices(draft::k_kind_names));
     ap.flag("--spec", "shorthand for --drafter dspark", &f.spec);
     ap.exclusive({"--drafter", "--spec"}, false);
     ap.option("--drafter-path", "PATH", "explicit drafter weights path", &f.drafter_path);
@@ -366,11 +361,8 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     Options opt = options_from_env();
 
     if (!f.model.empty()) opt.model_path = f.model;
-
     if (ap.given("--profile")) {
-        const auto p = gpu::parse(f.profile);
-        if (!p.has_value()) parse::fail("--profile", f.profile, "unknown profile");
-        opt.preset = *p;
+        opt.preset = parse::named("--profile", f.profile, gpu::k_preset_names);
     }
     for (const std::string& raw : f.quant) {
         std::size_t pos = 0;
@@ -389,17 +381,11 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
             const std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
             const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
             if (comp == "dense") {
-                const auto d = weights::parse_dense(fmt);
-                if (!d.has_value()) parse::fail("--quant", raw, "unknown dense format '" + fmt + "'");
-                opt.overrides.dense = *d;
+                opt.overrides.dense = parse::named("--quant", raw, weights::k_dense_names, fmt);
             } else if (comp == "kv") {
-                const auto k = kv::parse(fmt);
-                if (!k.has_value()) parse::fail("--quant", raw, "unknown KV format '" + fmt + "'");
-                opt.overrides.kv = *k;
+                opt.overrides.kv = parse::named("--quant", raw, kv::k_format_names, fmt);
             } else if (comp == "vision") {
-                const auto v = gpu::parse_vision(fmt);
-                if (!v.has_value()) parse::fail("--quant", raw, "unknown vision format '" + fmt + "'");
-                opt.overrides.vision = *v;
+                opt.overrides.vision = parse::named("--quant", raw, gpu::k_vision_format_names, fmt);
             } else {
                 parse::fail("--quant", raw, "unknown component '" + comp + "' (expected dense, kv, vision)");
             }
@@ -410,9 +396,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);
     if (ap.given("--prefill-chunk")) opt.overrides.prefill_chunk_tokens = f.prefill_chunk;
     if (ap.given("--drafter")) {
-        const auto d = draft::parse(f.drafter);
-        if (!d.has_value()) parse::fail("--drafter", f.drafter, "unknown drafter");
-        opt.overrides.drafter = *d;
+        opt.overrides.drafter = parse::named("--drafter", f.drafter, draft::k_kind_names);
     } else if (f.spec) {
         opt.overrides.drafter = draft::Kind::dspark;
     }
@@ -452,4 +436,4 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     return opt;
 }
 
-}  // namespace seppia::cli
+}
