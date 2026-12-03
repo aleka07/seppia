@@ -108,20 +108,32 @@ Graph Graph::capture_switch(Stream capture_stream, Stream upload_stream, int bra
         cudaStreamCaptureStatus status{};
         cudaGraph_t g = nullptr;
         const cudaGraphNode_t* deps = nullptr;
-        const cudaGraphEdgeData* edges = nullptr;
         std::size_t dep_count = 0;
+#if CUDART_VERSION >= 13000
+        const cudaGraphEdgeData* edges = nullptr;
         CUDA_CHECK(cudaStreamGetCaptureInfo(capture_stream, &status, nullptr, &g, &deps, &edges,
                                             &dep_count));
+#else
+        CUDA_CHECK(cudaStreamGetCaptureInfo(capture_stream, &status, nullptr, &g, &deps,
+                                            &dep_count));
+#endif
         cudaGraphNodeParams params{};
         params.type = cudaGraphNodeTypeConditional;
         params.conditional.handle = handle;
         params.conditional.type = cudaGraphCondTypeSwitch;
         params.conditional.size = static_cast<unsigned int>(branch_count);
         cudaGraphNode_t node = nullptr;
+#if CUDART_VERSION >= 13000
         CUDA_CHECK(cudaGraphAddNode(&node, g, deps, edges, dep_count, &params));
         bodies = params.conditional.phGraph_out;
         CUDA_CHECK(cudaStreamUpdateCaptureDependencies(capture_stream, &node, nullptr, 1,
                                                        cudaStreamSetCaptureDependencies));
+#else
+        CUDA_CHECK(cudaGraphAddNode(&node, g, deps, dep_count, &params));
+        bodies = params.conditional.phGraph_out;
+        CUDA_CHECK(cudaStreamUpdateCaptureDependencies(capture_stream, &node, 1,
+                                                       cudaStreamSetCaptureDependencies));
+#endif
     });
 
     for (int i = 0; i < branch_count; ++i) {
