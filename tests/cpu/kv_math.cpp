@@ -1,5 +1,6 @@
 #include "seppia/kv.h"
 #include "test_support.h"
+#include "tq_tables.h"
 
 #include <algorithm>
 #include <array>
@@ -29,34 +30,6 @@ uint32_t sim_byte_perm(uint32_t a, uint32_t b, uint32_t sel) noexcept {
         if (nib & 8u) byte = (byte & 0x80u) ? 0xFFu : 0x00u;
         out |= static_cast<uint32_t>(byte) << (8 * i);
     }
-    return out;
-}
-
-float f16_bits_to_f32(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x3FFu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            int e = -14;
-            uint32_t m = mant;
-            while ((m & 0x400u) == 0) {
-                m <<= 1;
-                --e;
-            }
-            m &= 0x3FFu;
-            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &bits, 4);
     return out;
 }
 
@@ -203,28 +176,25 @@ void test_turboquant_bitplane_and_lut_roundtrip() {
     constexpr uint32_t k_tq4_lo1 = 0x77237906u;
     constexpr uint32_t k_tq4_hi0 = 0x3B393630u;
     constexpr uint32_t k_tq4_hi1 = 0x41403E3Du;
-    constexpr std::array<uint16_t, 8> k_tq4_fp16 = {
-        0x301Cu, 0x3636u, 0x3941u, 0x3B8Au, 0x3D06u, 0x3E79u, 0x4023u, 0x4177u};
     constexpr std::array<float, 8> k_tq4_ref = {
         0.1284f, 0.3881f, 0.6568f, 0.9424f, 1.2562f, 1.6180f, 2.0690f, 2.7326f};
 
     constexpr uint32_t k_tq3_lo = 0x4E600CD8u;
     constexpr uint32_t k_tq3_hi = 0x403D3A33u;
-    constexpr std::array<uint16_t, 4> k_tq3_fp16 = {0x33D8u, 0x3A0Cu, 0x3D60u, 0x404Eu};
     constexpr std::array<float, 4> k_tq3_ref = {0.2451f, 0.7560f, 1.3440f, 2.1520f};
 
     for (int i = 0; i < 8; ++i) {
-        SEPPIA_TEST_CHECK(std::fabs(f16_bits_to_f32(k_tq4_fp16[i]) - k_tq4_ref[i]) < 1e-3f);
+        SEPPIA_TEST_CHECK(std::fabs(f16_to_f32(test::k_tq4_fp16[i]) - k_tq4_ref[i]) < 1e-3f);
     }
     for (int i = 0; i < 4; ++i) {
-        SEPPIA_TEST_CHECK(std::fabs(f16_bits_to_f32(k_tq3_fp16[i]) - k_tq3_ref[i]) < 1e-3f);
+        SEPPIA_TEST_CHECK(std::fabs(f16_to_f32(test::k_tq3_fp16[i]) - k_tq3_ref[i]) < 1e-3f);
     }
 
     auto exp_tq4 = [&](int code) -> uint16_t {
-        return static_cast<uint16_t>(k_tq4_fp16[code & 7] | ((code & 8) ? 0x8000u : 0u));
+        return static_cast<uint16_t>(test::k_tq4_fp16[code & 7] | ((code & 8) ? 0x8000u : 0u));
     };
     auto exp_tq3 = [&](int code) -> uint16_t {
-        return static_cast<uint16_t>(k_tq3_fp16[code & 3] | ((code & 4) ? 0x8000u : 0u));
+        return static_cast<uint16_t>(test::k_tq3_fp16[code & 3] | ((code & 4) ? 0x8000u : 0u));
     };
 
     for (uint32_t seed = 0; seed < 64; ++seed) {
@@ -389,17 +359,9 @@ void test_turboquant_bitplane_and_lut_roundtrip() {
             const double e4 = z - (n - 7.5) * 0.3352;
             mse_i4 += e4 * e4;
 
-            const float ax = std::fabs(x);
-            const int m4 = static_cast<int>(ax > 0.2582f) + static_cast<int>(ax > 0.5224f) +
-                           static_cast<int>(ax > 0.7996f) + static_cast<int>(ax > 1.0993f) +
-                           static_cast<int>(ax > 1.4371f) + static_cast<int>(ax > 1.8435f) +
-                           static_cast<int>(ax > 2.4008f);
-            const double q4 = (x < 0.0f ? -1.0 : 1.0) * f16_bits_to_f32(k_tq4_fp16[m4]);
+            const double q4 = test::tq4_val(test::tq4_code_of(x));
             mse_tq4 += (z - q4) * (z - q4);
-
-            const int m3 = static_cast<int>(ax > 0.5006f) + static_cast<int>(ax > 1.0500f) +
-                           static_cast<int>(ax > 1.7480f);
-            const double q3 = (x < 0.0f ? -1.0 : 1.0) * f16_bits_to_f32(k_tq3_fp16[m3]);
+            const double q3 = test::tq3_val(test::tq3_code_of(x));
             mse_tq3 += (z - q3) * (z - q3);
         }
     }

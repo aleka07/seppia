@@ -163,7 +163,7 @@ __device__ __forceinline__ float val_of(int code) {
     const uint32_t hi = __byte_perm(k_hi0, k_hi1, m) & 0xFFu;
     return h2f(static_cast<uint16_t>(lo | (hi << 8) | (static_cast<uint32_t>(code & 8) << 12)));
 }
-}  // namespace tq4
+}
 
 namespace tq3 {
 inline constexpr int k_lo_bytes = 32 * 16;
@@ -210,7 +210,7 @@ __device__ __forceinline__ constexpr int v_lo_off(int j, int gid) {
 __device__ __forceinline__ constexpr int v_hi_off(int j, int gid) {
     return k_lo_bytes + 8 * (gid * 4 + ((j & 7) >> 1)) + 2 * ((j & 1) + 2 * (j >> 3));
 }
-}  // namespace tq3
+}
 
 }  // namespace kvf
 
@@ -1085,6 +1085,56 @@ struct KvCodec<kv::Format::fp4> {
 
 };
 
+template <bool Tq3>
+__device__ __forceinline__ void pack_tq_k_warp(const float (&k_reg)[4], int lane,
+                                               int pos_in_blk, void* k_blk) {
+    float y[4] = {k_reg[0], k_reg[1], k_reg[2], k_reg[3]};
+    const float norm = sqrtf(warp_reduce_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]));
+    rotate_row(y, lane);
+    const float inv = norm > 0.0f ? (1.0f / norm) : 0.0f;
+    float num = 0.0f;
+    float den = 0.0f;
+    uint32_t codes = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int n = Tq3 ? kvf::tq3::code_of(y[e] * inv) : kvf::tq4::code_of(y[e] * inv);
+        codes |= static_cast<uint32_t>(n) << (4 * e);
+        const float c = Tq3 ? kvf::tq3::val_of(n) : kvf::tq4::val_of(n);
+        num = fmaf(y[e], c, num);
+        den = fmaf(c, c, den);
+    }
+    num = warp_reduce_sum(num);
+    den = warp_reduce_sum(den);
+    auto* kb = static_cast<char*>(k_blk);
+    if constexpr (Tq3) {
+        pack_ktq3_shfl(codes, lane, pos_in_blk, kb);
+    } else {
+        pack_k4_shfl(codes, lane, pos_in_blk, kb);
+    }
+    if (lane == 16) {
+        const int off = Tq3 ? kvf::tq3::k_scale_off(pos_in_blk) : kvf::i4::k_scale_off(pos_in_blk);
+        *reinterpret_cast<__half*>(kb + off) = __float2half_rn(num / den);
+    }
+}
+
+template <bool Tq3>
+__device__ __forceinline__ void pack_tq_v_warp(const float (&v_reg)[4], int lane,
+                                               int pos_in_blk, void* v_blk) {
+    float y[4] = {v_reg[0], v_reg[1], v_reg[2], v_reg[3]};
+    rotate_row(y, lane);
+    uint32_t codes = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int n = Tq3 ? kvf::tq3::code_of(y[e] * k_rsqrt_d) : kvf::tq4::code_of(y[e] * k_rsqrt_d);
+        codes |= static_cast<uint32_t>(n) << (4 * e);
+    }
+    if constexpr (Tq3) {
+        pack_vtq3_shfl(codes, lane, pos_in_blk, static_cast<char*>(v_blk));
+    } else {
+        pack_v4_shfl(codes, lane, pos_in_blk, static_cast<char*>(v_blk));
+    }
+}
+
 template <>
 struct KvCodec<kv::Format::tq4> {
     static constexpr std::size_t k_key_block_bytes = kv::spec(kv::Format::tq4).k_block_bytes;
@@ -1100,40 +1150,12 @@ struct KvCodec<kv::Format::tq4> {
 
     __device__ __forceinline__ static void pack_k_warp(const float (&k_reg)[4], int lane,
                                                        int pos_in_blk, void* k_blk) {
-        float y[4] = {k_reg[0], k_reg[1], k_reg[2], k_reg[3]};
-        const float norm = sqrtf(warp_reduce_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]));
-        rotate_row(y, lane);
-        const float inv = norm > 0.0f ? (1.0f / norm) : 0.0f;
-        float num = 0.0f;
-        float den = 0.0f;
-        uint32_t nibs4 = 0;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int n = kvf::tq4::code_of(y[e] * inv);
-            nibs4 |= static_cast<uint32_t>(n) << (4 * e);
-            const float c = kvf::tq4::val_of(n);
-            num = fmaf(y[e], c, num);
-            den = fmaf(c, c, den);
-        }
-        num = warp_reduce_sum(num);
-        den = warp_reduce_sum(den);
-        auto* kb = static_cast<char*>(k_blk);
-        pack_k4_shfl(nibs4, lane, pos_in_blk, kb);
-        if (lane == 16) {
-            *reinterpret_cast<__half*>(kb + kvf::i4::k_scale_off(pos_in_blk)) = __float2half_rn(num / den);
-        }
+        pack_tq_k_warp<false>(k_reg, lane, pos_in_blk, k_blk);
     }
 
     __device__ __forceinline__ static void pack_v_warp(const float (&v_reg)[4], int lane,
                                                        int pos_in_blk, void* v_blk) {
-        float y[4] = {v_reg[0], v_reg[1], v_reg[2], v_reg[3]};
-        rotate_row(y, lane);
-        uint32_t nibs4 = 0;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            nibs4 |= static_cast<uint32_t>(kvf::tq4::code_of(y[e] * k_rsqrt_d)) << (4 * e);
-        }
-        pack_v4_shfl(nibs4, lane, pos_in_blk, static_cast<char*>(v_blk));
+        pack_tq_v_warp<false>(v_reg, lane, pos_in_blk, v_blk);
     }
 
     __device__ __forceinline__ static void copy_k_slot(const void* src_blk, int js, void* dst_blk,
@@ -1162,40 +1184,12 @@ struct KvCodec<kv::Format::tq3> {
 
     __device__ __forceinline__ static void pack_k_warp(const float (&k_reg)[4], int lane,
                                                        int pos_in_blk, void* k_blk) {
-        float y[4] = {k_reg[0], k_reg[1], k_reg[2], k_reg[3]};
-        const float norm = sqrtf(warp_reduce_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]));
-        rotate_row(y, lane);
-        const float inv = norm > 0.0f ? (1.0f / norm) : 0.0f;
-        float num = 0.0f;
-        float den = 0.0f;
-        uint32_t c4 = 0;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int n = kvf::tq3::code_of(y[e] * inv);
-            c4 |= static_cast<uint32_t>(n) << (4 * e);
-            const float c = kvf::tq3::val_of(n);
-            num = fmaf(y[e], c, num);
-            den = fmaf(c, c, den);
-        }
-        num = warp_reduce_sum(num);
-        den = warp_reduce_sum(den);
-        auto* kb = static_cast<char*>(k_blk);
-        pack_ktq3_shfl(c4, lane, pos_in_blk, kb);
-        if (lane == 16) {
-            *reinterpret_cast<__half*>(kb + kvf::tq3::k_scale_off(pos_in_blk)) = __float2half_rn(num / den);
-        }
+        pack_tq_k_warp<true>(k_reg, lane, pos_in_blk, k_blk);
     }
 
     __device__ __forceinline__ static void pack_v_warp(const float (&v_reg)[4], int lane,
                                                        int pos_in_blk, void* v_blk) {
-        float y[4] = {v_reg[0], v_reg[1], v_reg[2], v_reg[3]};
-        rotate_row(y, lane);
-        uint32_t c4 = 0;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            c4 |= static_cast<uint32_t>(kvf::tq3::code_of(y[e] * k_rsqrt_d)) << (4 * e);
-        }
-        pack_vtq3_shfl(c4, lane, pos_in_blk, static_cast<char*>(v_blk));
+        pack_tq_v_warp<true>(v_reg, lane, pos_in_blk, v_blk);
     }
 
     __device__ __forceinline__ static void copy_k_slot(const void* src_blk, int js, void* dst_blk,

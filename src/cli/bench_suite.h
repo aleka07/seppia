@@ -183,4 +183,4 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
 void print_report(const SuiteReport& report);
 nlohmann::ordered_json report_json(const SuiteReport& report);
 
-}  // namespace seppia::bench
+}

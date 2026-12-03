@@ -40,15 +40,9 @@ std::string to_upper(std::string_view sv) {
 }
 
 int parse_positive_int(std::string_view sv, std::string_view ctx) {
-    if (sv.empty()) throw std::invalid_argument(std::string(ctx) + ": empty integer");
-    std::string tmp(sv);
-    errno = 0;
-    char* end = nullptr;
-    const long v = std::strtol(tmp.c_str(), &end, 10);
-    if (errno != 0 || *end != '\0' || v <= 0 || v > 2147483647L) {
-        throw std::invalid_argument(std::string(ctx) + ": invalid positive integer '" + tmp + "'");
-    }
-    return static_cast<int>(v);
+    const int v = parse::number<int>(ctx, sv, sv);
+    if (v <= 0) parse::fail(ctx, sv, "must be a positive integer");
+    return v;
 }
 
 double median_of(std::vector<double> xs) {
@@ -255,7 +249,7 @@ std::string format_window_label(int tokens) {
     return std::to_string(tokens);
 }
 
-}  // namespace
+}
 
 std::filesystem::path cache_dir(const std::filesystem::path& explicit_dir) {
     if (!explicit_dir.empty()) return explicit_dir;
@@ -536,6 +530,9 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
     const std::vector<WindowSpec> windows = cfg.windows.empty() ? parse_lengths({}) : cfg.windows;
     const int max_ctx = engine.max_ctx_tokens();
     const double tok_per_char = calibrate_tok_per_char(fmt, item, cfg.effort);
+    const std::size_t corpus_chars = item.context.size();
+    bool ran_full_corpus = false;
+    int full_corpus_tokens = 0;
 
     for (const WindowSpec& w : windows) {
         LongWindowStats ws;
@@ -550,6 +547,21 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
 
         const int target_prompt = w.tokens > 2048 ? (w.tokens - 2048) : (w.tokens / 2);
         int budget_chars = std::max(1, static_cast<int>(std::lround(static_cast<double>(target_prompt) / tok_per_char)));
+        const bool exceeds_corpus = corpus_chars > 0 && static_cast<std::size_t>(budget_chars) >= corpus_chars;
+        if (exceeds_corpus && ran_full_corpus) {
+            ws.fitted = false;
+            ws.status = "exceeds corpus (" + std::to_string(full_corpus_tokens) + " tok)";
+            std::printf("long %-6s %s\n", ws.label.c_str(), ws.status.c_str());
+            std::fflush(stdout);
+            res.windows.push_back(std::move(ws));
+            continue;
+        }
+        if (exceeds_corpus) {
+            std::fprintf(stderr,
+                         "seppia bench: warning: window %s (%d target tokens) exceeds loaded long corpus; "
+                         "running full corpus once and skipping larger capped windows\n",
+                         ws.label.c_str(), w.tokens);
+        }
         const int n_runs = (w.tokens <= 32768) ? std::max(1, cfg.runs) : std::max(1, std::min(cfg.runs, cfg.repeat_long));
 
         std::vector<double> prefills;
@@ -605,6 +617,10 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
                     f_ttfts_ms.push_back(rb.stats.ttft_s * 1000.0);
                     peak_vram_bytes = std::max(peak_vram_bytes, engine.live_stats().vram_used_bytes);
                 }
+            }
+            if (exceeds_corpus) {
+                ran_full_corpus = true;
+                full_corpus_tokens = ws.prompt_tokens;
             }
             ws.fitted = true;
             ws.status = "ok";
@@ -765,4 +781,4 @@ nlohmann::ordered_json report_json(const SuiteReport& report) {
     return out;
 }
 
-}  // namespace seppia::bench
+}

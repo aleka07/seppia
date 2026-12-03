@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -25,6 +26,7 @@ class ArgParser {
     ArgParser(std::string prog, std::string description);
 
     void positional(std::string metavar, std::string help, std::string* out, bool required = false);
+    void section(std::string heading);
     void flag(std::string name, std::string help, bool* out);
     void option(std::string name, std::string metavar, std::string help, std::string* out,
                 std::vector<std::string> choices = {}, bool required = false);
@@ -68,6 +70,8 @@ class ArgParser {
     };
 
     static bool is_flag(const Arg& arg) noexcept { return std::holds_alternative<bool*>(arg.target); }
+    void add_option(std::string name, std::string metavar, std::string help, Target target,
+                    std::vector<std::string> choices, bool required);
     const Arg* lookup(std::string_view name) const noexcept;
     Arg* find(std::string_view name);
     void store(Arg& arg, const std::string& value);
@@ -76,6 +80,7 @@ class ArgParser {
     std::string description_;
     std::vector<Positional> positionals_;
     std::vector<Arg> args_;
+    std::vector<std::pair<std::size_t, std::string>> sections_;
     std::vector<Group> groups_;
 };
 
@@ -112,4 +117,4 @@ struct EngineFlags {
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);
 Options build_engine_options(const ArgParser& ap, const EngineFlags& flags);
 
-}  // namespace seppia::cli
+}

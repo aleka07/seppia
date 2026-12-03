@@ -1,4 +1,5 @@
 #include "l0_common.h"
+#include "tq_tables.h"
 
 #include "kernels/attn/attn.h"
 
@@ -101,38 +102,15 @@ constexpr LbFmt k_formats[] = {
     {kv::Format::tq3, "tq3", Code::tq3, Code::tq3},
 };
 
-constexpr uint16_t k_tq4_fp16[8] = {
-    0x301Cu, 0x3636u, 0x3941u, 0x3B8Au, 0x3D06u, 0x3E79u, 0x4023u, 0x4177u};
-constexpr uint16_t k_tq3_fp16[4] = {0x33D8u, 0x3A0Cu, 0x3D60u, 0x404Eu};
+using test::tq3_code_of;
+using test::tq3_val;
+using test::tq4_code_of;
+using test::tq4_val;
 
 double bound_of(Code c) noexcept {
     if (c == Code::i8) return 0.015;
     if (c == Code::tq3) return 0.22;
     return 0.15;
-}
-
-int tq4_code_of(float x) noexcept {
-    const float ax = std::fabs(x);
-    const int mag = static_cast<int>(ax > 0.2582f) + static_cast<int>(ax > 0.5224f) +
-                    static_cast<int>(ax > 0.7996f) + static_cast<int>(ax > 1.0993f) +
-                    static_cast<int>(ax > 1.4371f) + static_cast<int>(ax > 1.8435f) +
-                    static_cast<int>(ax > 2.4008f);
-    return (std::signbit(x) ? 8 : 0) | mag;
-}
-
-int tq3_code_of(float x) noexcept {
-    const float ax = std::fabs(x);
-    const int mag = static_cast<int>(ax > 0.5006f) + static_cast<int>(ax > 1.0500f) +
-                    static_cast<int>(ax > 1.7480f);
-    return (std::signbit(x) ? 4 : 0) | mag;
-}
-
-double tq4_val(int code) noexcept {
-    return ((code & 8) ? -1.0 : 1.0) * f16_to_f32(k_tq4_fp16[code & 7]);
-}
-
-double tq3_val(int code) noexcept {
-    return ((code & 4) ? -1.0 : 1.0) * f16_to_f32(k_tq3_fp16[code & 3]);
 }
 
 int ordered_level(Code c, int code) noexcept {
@@ -180,33 +158,39 @@ int code_of_byte(uint8_t b, uint8_t mask) noexcept {
 
 int tq3_k_scale_off(int j) noexcept { return 768 + 2 * ((j & 7) * 2 + (j >> 3)); }
 
+struct Tq3Addr {
+    int lo_off;
+    int hi_off;
+    int lo_bytes;
+    int hi_bytes;
+    int lo_shift;
+    int hi_bit;
+};
+
+Tq3Addr tq3_addr(bool is_key, int j, int d) noexcept {
+    if (is_key) {
+        const int kk = d >> 5;
+        const int t4 = (d & 7) >> 1;
+        const int q_idx = (d >> 3) & 3;
+        const int is_hi = d & 1;
+        return {16 * ((j & 7) * 4 + t4) + 8 * (j >> 3) + 2 * kk,
+                512 + 8 * ((j & 7) * 4 + t4) + 4 * (j >> 3),
+                2, 4, 8 * (q_idx & 1) + 4 * is_hi + 2 * (q_idx >> 1), 16 * is_hi + 4 * kk + q_idx};
+    }
+    const int dt = d >> 4;
+    const int r = (d >> 3) & 1;
+    const int lane = (d & 7) * 4 + ((j & 7) >> 1);
+    const int tok = (j & 1) + 2 * (j >> 3);
+    return {16 * lane + 4 * tok, 512 + 8 * lane + 2 * tok, 4, 2, 4 * dt + 2 * r, 2 * dt + r};
+}
+
 int read_code(Code c, bool is_key, const uint8_t* blk, int j, int d) noexcept {
     if (c == Code::tq3) {
-        if (is_key) {
-            const int kk = d >> 5;
-            const int t4 = (d & 7) >> 1;
-            const int q_idx = (d >> 3) & 3;
-            const int is_hi = d & 1;
-            const int lo_off = 16 * ((j & 7) * 4 + t4) + 8 * (j >> 3) + 2 * kk;
-            const int hi_off = 512 + 8 * ((j & 7) * 4 + t4) + 4 * (j >> 3);
-            uint16_t lo16 = 0;
-            uint32_t hi32 = 0;
-            std::memcpy(&lo16, blk + lo_off, 2);
-            std::memcpy(&hi32, blk + hi_off, 4);
-            const int lo_shift = 8 * (q_idx & 1) + 4 * is_hi + 2 * (q_idx >> 1);
-            const int hi_bit = 16 * is_hi + 4 * kk + q_idx;
-            return static_cast<int>(((lo16 >> lo_shift) & 3u) | (((hi32 >> hi_bit) & 1u) << 2));
-        }
-        const int dt = d >> 4;
-        const int gid = d & 7;
-        const int r = (d >> 3) & 1;
-        const int lane = gid * 4 + ((j & 7) >> 1);
-        const int tok = (j & 1) + 2 * (j >> 3);
-        uint32_t lo32 = 0;
-        uint16_t hi16 = 0;
-        std::memcpy(&lo32, blk + 16 * lane + 4 * tok, 4);
-        std::memcpy(&hi16, blk + 512 + 8 * lane + 2 * tok, 2);
-        return static_cast<int>(((lo32 >> (4 * dt + 2 * r)) & 3u) | (((hi16 >> (2 * dt + r)) & 1u) << 2));
+        const Tq3Addr a = tq3_addr(is_key, j, d);
+        uint32_t lo = 0, hi = 0;
+        std::memcpy(&lo, blk + a.lo_off, static_cast<std::size_t>(a.lo_bytes));
+        std::memcpy(&hi, blk + a.hi_off, static_cast<std::size_t>(a.hi_bytes));
+        return static_cast<int>(((lo >> a.lo_shift) & 3u) | (((hi >> a.hi_bit) & 1u) << 2));
     }
     const auto [byte, mask] = code_at(c, is_key, j, d);
     return code_of_byte(blk[byte], mask);
@@ -214,40 +198,14 @@ int read_code(Code c, bool is_key, const uint8_t* blk, int j, int d) noexcept {
 
 void write_code(Code c, bool is_key, uint8_t* blk, int j, int d, int code) noexcept {
     if (c == Code::tq3) {
-        if (is_key) {
-            const int kk = d >> 5;
-            const int t4 = (d & 7) >> 1;
-            const int q_idx = (d >> 3) & 3;
-            const int is_hi = d & 1;
-            const int lo_off = 16 * ((j & 7) * 4 + t4) + 8 * (j >> 3) + 2 * kk;
-            const int hi_off = 512 + 8 * ((j & 7) * 4 + t4) + 4 * (j >> 3);
-            uint16_t lo16 = 0;
-            uint32_t hi32 = 0;
-            std::memcpy(&lo16, blk + lo_off, 2);
-            std::memcpy(&hi32, blk + hi_off, 4);
-            const int lo_shift = 8 * (q_idx & 1) + 4 * is_hi + 2 * (q_idx >> 1);
-            const int hi_bit = 16 * is_hi + 4 * kk + q_idx;
-            lo16 = static_cast<uint16_t>((lo16 & ~(3u << lo_shift)) | ((code & 3u) << lo_shift));
-            hi32 = (hi32 & ~(1u << hi_bit)) | (static_cast<uint32_t>((code >> 2) & 1) << hi_bit);
-            std::memcpy(blk + lo_off, &lo16, 2);
-            std::memcpy(blk + hi_off, &hi32, 4);
-            return;
-        }
-        const int dt = d >> 4;
-        const int gid = d & 7;
-        const int r = (d >> 3) & 1;
-        const int lane = gid * 4 + ((j & 7) >> 1);
-        const int tok = (j & 1) + 2 * (j >> 3);
-        uint32_t lo32 = 0;
-        uint16_t hi16 = 0;
-        std::memcpy(&lo32, blk + 16 * lane + 4 * tok, 4);
-        std::memcpy(&hi16, blk + 512 + 8 * lane + 2 * tok, 2);
-        const int lo_shift = 4 * dt + 2 * r;
-        const int hi_bit = 2 * dt + r;
-        lo32 = (lo32 & ~(3u << lo_shift)) | (static_cast<uint32_t>(code & 3) << lo_shift);
-        hi16 = static_cast<uint16_t>((hi16 & ~(1u << hi_bit)) | (((code >> 2) & 1u) << hi_bit));
-        std::memcpy(blk + 16 * lane + 4 * tok, &lo32, 4);
-        std::memcpy(blk + 512 + 8 * lane + 2 * tok, &hi16, 2);
+        const Tq3Addr a = tq3_addr(is_key, j, d);
+        uint32_t lo = 0, hi = 0;
+        std::memcpy(&lo, blk + a.lo_off, static_cast<std::size_t>(a.lo_bytes));
+        std::memcpy(&hi, blk + a.hi_off, static_cast<std::size_t>(a.hi_bytes));
+        lo = (lo & ~(3u << a.lo_shift)) | (static_cast<uint32_t>(code & 3) << a.lo_shift);
+        hi = (hi & ~(1u << a.hi_bit)) | (static_cast<uint32_t>((code >> 2) & 1) << a.hi_bit);
+        std::memcpy(blk + a.lo_off, &lo, static_cast<std::size_t>(a.lo_bytes));
+        std::memcpy(blk + a.hi_off, &hi, static_cast<std::size_t>(a.hi_bytes));
         return;
     }
     const auto [byte, mask] = code_at(c, is_key, j, d);

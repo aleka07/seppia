@@ -310,6 +310,25 @@ void test_runner_with_fake_engine() {
     SEPPIA_TEST_EQ(j.at("agent").at("turn_count").get<int>(), 2);
     SEPPIA_TEST_EQ(j.at("long").at("32K").get<std::string>(), std::string("does not fit"));
     SEPPIA_TEST_CHECK(j.at("long").at("4K").at("correct").get<bool>());
+
+    FakeConfig big_cfg;
+    big_cfg.model_id = "fake-bench-big";
+    big_cfg.max_ctx_tokens = 131072;
+    big_cfg.has_vision = false;
+    big_cfg.token_delay_s = 0.0;
+    big_cfg.responder = [&](const Prompt&) {
+        return fmt.tokenizer().encode("The correct answer is (B).", true);
+    };
+    FakeEngine big_engine(std::move(big_cfg));
+    bench::RunConfig cap_rc;
+    cap_rc.runs = 1;
+    cap_rc.repeat_long = 1;
+    cap_rc.windows = bench::parse_lengths("32768,65536");
+    const bench::LongResult cap_lr = bench::run_long(big_engine, fmt, data.long_items[0], cap_rc);
+    SEPPIA_TEST_EQ(cap_lr.windows.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(cap_lr.windows[0].fitted);
+    SEPPIA_TEST_CHECK(!cap_lr.windows[1].fitted);
+    SEPPIA_TEST_CHECK(cap_lr.windows[1].status.find("exceeds corpus") != std::string::npos);
 }
 
 }  // namespace
