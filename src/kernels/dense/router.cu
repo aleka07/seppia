@@ -1,3 +1,4 @@
+#include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
 
 #include <cooperative_groups.h>
@@ -18,7 +19,7 @@ namespace {
 
 using namespace detail;
 
-constexpr int k_experts = arch::k_experts;
+constexpr int k_experts = 128;
 
 enum class RouterSync : uint8_t {
     coop_grid,
@@ -173,10 +174,59 @@ int pick_cluster_size_16_or_8() {
 
 }  // namespace
 
+__global__ void __launch_bounds__(256)
+router_generic_logits_kernel(const __nv_bfloat16* __restrict__ x,
+                             const __nv_bfloat16* __restrict__ w, int hidden, int experts,
+                             float* __restrict__ logits) {
+    const int tok = static_cast<int>(blockIdx.y);
+    const int e = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (e >= experts) return;
+    const __nv_bfloat16* xr = x + static_cast<std::size_t>(tok) * hidden;
+    const __nv_bfloat16* wr = w + static_cast<std::size_t>(e) * hidden;
+    float acc = 0.0f;
+    for (int i = lane; i < hidden; i += 32) {
+        acc += __bfloat162float(xr[i]) * __bfloat162float(wr[i]);
+    }
+    acc = group_reduce_sum<32>(acc);
+    if (lane == 0) logits[static_cast<std::size_t>(tok) * experts + e] = acc;
+}
+
+__global__ void __launch_bounds__(256)
+router_generic_topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                           int experts, int top_k, int32_t* __restrict__ idx,
+                           float* __restrict__ wts) {
+    const int tok = static_cast<int>(blockIdx.x);
+    common::block_sigmoid_topk_256<false>(logits + static_cast<std::size_t>(tok) * experts, bias,
+                                          experts, top_k, idx + static_cast<std::size_t>(tok) * top_k,
+                                          wts + static_cast<std::size_t>(tok) * top_k, nullptr);
+}
+
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "dense::router: m must be in 1..8");
-    SEPPIA_CHECK(args.x_bf16 && args.w_bf16 && args.bias && args.idx && args.wts,
+    SEPPIA_CHECK(args.hidden > 0 && args.experts > 0 &&
+                     args.experts <= common::k_max_generic_topk_experts && args.top_k > 0 &&
+                     args.top_k <= common::k_max_generic_topk && args.top_k <= args.experts,
+                 "dense::router: invalid shape");
+    SEPPIA_CHECK(args.x_bf16 && args.w_bf16 && args.idx && args.wts,
                  "dense::router: null argument");
+
+    if (args.hidden != k_h || args.experts != k_experts || args.top_k != 8 || args.bias == nullptr) {
+        SEPPIA_CHECK(args.workspace.scratch != nullptr &&
+                         args.workspace.scratch_bytes >= router_logits_bytes(args.m, args.experts),
+                     "dense::router: workspace.scratch too small");
+        auto* ws_logits = static_cast<float*>(args.workspace.scratch);
+        const dim3 grid(static_cast<unsigned>((args.experts + 7) / 8),
+                        static_cast<unsigned>(args.m));
+        router_generic_logits_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(args.x_bf16),
+            static_cast<const __nv_bfloat16*>(args.w_bf16), args.hidden, args.experts, ws_logits);
+        CUDA_CHECK(cudaGetLastError());
+        router_generic_topk_kernel<<<static_cast<unsigned>(args.m), 256, 0, stream>>>(
+            ws_logits, args.bias, args.experts, args.top_k, args.idx, args.wts);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
 

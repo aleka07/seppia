@@ -4,12 +4,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace seppia::os {
+
+using FileHandle = std::intptr_t;
+inline constexpr FileHandle k_invalid_file = -1;
 
 class MappedFile {
   public:
@@ -42,13 +46,22 @@ class MappedFile {
 std::vector<std::byte> read_file(const std::filesystem::path& path);
 std::string read_text(const std::filesystem::path& path);
 
+FileHandle open_readonly(const std::filesystem::path& path);
+void close_file(FileHandle handle) noexcept;
+void pread_all(FileHandle handle, uint64_t offset_bytes, std::size_t size_bytes, std::byte* dst);
+
+void* open_library(std::initializer_list<const char*> names) noexcept;
+void* library_symbol(void* lib, const char* symbol) noexcept;
+
 void* alloc_aligned(std::size_t bytes, std::size_t align_bytes = 64);
 void free_aligned(void* ptr) noexcept;
 
 void* alloc_hugepage(std::size_t bytes);
 void free_hugepage(void* ptr, std::size_t bytes) noexcept;
+std::size_t page_size_bytes() noexcept;
 
 bool within_pin_limit(std::size_t bytes) noexcept;
+bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept;
 
 std::size_t ram_total_bytes() noexcept;
 std::size_t ram_available_bytes() noexcept;
@@ -64,6 +77,7 @@ void unset_env(const char* name);
 
 uint64_t process_id() noexcept;
 std::string hex_u64(uint64_t value);
+std::string local_time_hms_ms();
 std::filesystem::path unique_temp_path(const std::filesystem::path& target);
 
 }  // namespace seppia::os

@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <new>
@@ -25,6 +27,7 @@
 #include <malloc.h>
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -42,14 +45,6 @@ namespace {
 constexpr std::size_t k_hugepage_bytes = std::size_t{2} << 20;
 
 #ifndef _WIN32
-std::size_t page_size_bytes() noexcept {
-    static const std::size_t pg = [] {
-        const long sz = ::sysconf(_SC_PAGESIZE);
-        return sz > 0 ? static_cast<std::size_t>(sz) : std::size_t{4096};
-    }();
-    return pg;
-}
-
 std::size_t round_up_page(std::size_t bytes) noexcept {
     return math::align_up(bytes, page_size_bytes());
 }
@@ -247,6 +242,116 @@ std::vector<std::byte> read_file(const std::filesystem::path& path) {
 
 std::string read_text(const std::filesystem::path& path) { return read_stream<std::string>(path); }
 
+FileHandle open_readonly(const std::filesystem::path& path) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("os::open_readonly: cannot open " + path.string() +
+                                 " (win32 error " + std::to_string(GetLastError()) + ")");
+    }
+    return reinterpret_cast<FileHandle>(h);
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::runtime_error("os::open_readonly: cannot open " + path.string() + ": " +
+                                 std::strerror(errno));
+    }
+    return static_cast<FileHandle>(fd);
+#endif
+}
+
+void close_file(FileHandle handle) noexcept {
+    if (handle == k_invalid_file) return;
+#ifdef _WIN32
+    (void)CloseHandle(reinterpret_cast<HANDLE>(handle));
+#else
+    (void)::close(static_cast<int>(handle));
+#endif
+}
+
+void pread_all(FileHandle handle, uint64_t offset_bytes, std::size_t size_bytes, std::byte* dst) {
+    if (size_bytes == 0) return;
+    if (handle == k_invalid_file || dst == nullptr) {
+        throw std::invalid_argument("os::pread_all: invalid handle or destination");
+    }
+#ifdef _WIN32
+    HANDLE file = reinterpret_cast<HANDLE>(handle);
+    struct EventGuard {
+        HANDLE h = nullptr;
+        ~EventGuard() noexcept {
+            if (h) CloseHandle(h);
+        }
+    } ev{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!ev.h) {
+        throw std::runtime_error("os::pread_all: CreateEventW failed (win32 error " +
+                                 std::to_string(GetLastError()) + ")");
+    }
+    while (size_bytes > 0) {
+        const DWORD want =
+            static_cast<DWORD>(std::min<std::size_t>(size_bytes, std::size_t{1} << 30));
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(offset_bytes & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(offset_bytes >> 32);
+        ov.hEvent = ev.h;
+        ResetEvent(ev.h);
+        DWORD got = 0;
+        if (!ReadFile(file, dst, want, &got, &ov)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                throw std::runtime_error("os::pread_all: ReadFile failed (win32 error " +
+                                         std::to_string(err) + ")");
+            }
+            if (!GetOverlappedResult(file, &ov, &got, TRUE)) {
+                throw std::runtime_error("os::pread_all: GetOverlappedResult failed (win32 error " +
+                                         std::to_string(GetLastError()) + ")");
+            }
+        }
+        if (got == 0) throw std::runtime_error("os::pread_all: unexpected EOF");
+        dst += got;
+        offset_bytes += static_cast<uint64_t>(got);
+        size_bytes -= static_cast<std::size_t>(got);
+    }
+#else
+    const int fd = static_cast<int>(handle);
+    while (size_bytes > 0) {
+        const std::size_t want = std::min<std::size_t>(size_bytes, std::size_t{1} << 30);
+        const ssize_t got = ::pread(fd, dst, want, static_cast<off_t>(offset_bytes));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("os::pread_all: pread failed: ") +
+                                     std::strerror(errno));
+        }
+        if (got == 0) throw std::runtime_error("os::pread_all: unexpected EOF");
+        dst += got;
+        offset_bytes += static_cast<uint64_t>(got);
+        size_bytes -= static_cast<std::size_t>(got);
+    }
+#endif
+}
+
+void* open_library(std::initializer_list<const char*> names) noexcept {
+    for (const char* name : names) {
+        if (!name || !*name) continue;
+#ifdef _WIN32
+        if (HMODULE lib = LoadLibraryA(name)) return reinterpret_cast<void*>(lib);
+#else
+        if (void* lib = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL)) return lib;
+#endif
+    }
+    return nullptr;
+}
+
+void* library_symbol(void* lib, const char* symbol) noexcept {
+    if (!lib || !symbol || !*symbol) return nullptr;
+#ifdef _WIN32
+    return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), symbol));
+#else
+    return ::dlsym(lib, symbol);
+#endif
+}
+
 void* alloc_aligned(std::size_t bytes, std::size_t align_bytes) {
     if (bytes == 0) throw std::invalid_argument("os::alloc_aligned: size must be nonzero");
     if (!math::is_pow2(align_bytes)) {
@@ -320,6 +425,20 @@ void free_hugepage(void* ptr, std::size_t bytes) noexcept {
 #endif
 }
 
+std::size_t page_size_bytes() noexcept {
+    static const std::size_t pg = [] {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize > 0 ? static_cast<std::size_t>(info.dwPageSize) : std::size_t{4096};
+#else
+        const long sz = ::sysconf(_SC_PAGESIZE);
+        return sz > 0 ? static_cast<std::size_t>(sz) : std::size_t{4096};
+#endif
+    }();
+    return pg;
+}
+
 bool within_pin_limit(std::size_t bytes) noexcept {
     const std::string raw = env_var("SEPPIA_HOST_PIN_LIMIT_MB");
     if (raw.empty()) return true;
@@ -374,6 +493,13 @@ std::size_t ram_available_bytes() noexcept {
 #endif
     if (over > 0) return avail > 0 ? std::min(avail, over) : over;
     return avail;
+}
+
+bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept {
+    if (bytes == 0) return false;
+    const std::size_t avail = ram_available_bytes();
+    if (avail == 0) return true;
+    return bytes <= avail && (avail - bytes) >= headroom_bytes;
 }
 
 bool is_tty(int fd) noexcept {
@@ -455,6 +581,23 @@ std::string hex_u64(uint64_t value) {
     char buf[17]{};
     std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
     return std::string(buf, 16);
+}
+
+std::string local_time_hms_ms() {
+    const auto now = std::chrono::system_clock::now();
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &tt);
+#else
+    localtime_r(&tt, &tm_buf);
+#endif
+    char buf[32];
+    const int n = std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03d", tm_buf.tm_hour,
+                                tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string();
 }
 
 std::filesystem::path unique_temp_path(const std::filesystem::path& target) {

@@ -1,14 +1,39 @@
 #include "core/host/log.h"
 
+#include "core/host/os.h"
+
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <deque>
 #include <mutex>
 #include <string>
 
 namespace seppia::log {
 namespace {
+
+constexpr std::size_t k_ring_capacity = 200;
+
+struct RingState {
+    std::mutex mu;
+    std::deque<Entry> entries;
+    uint64_t next_seq = 1;
+};
+
+RingState& ring_state() {
+    static RingState st;
+    return st;
+}
+
+void push_entry(std::string_view level, std::string_view message) {
+    auto& st = ring_state();
+    std::lock_guard lock(st.mu);
+    if (st.entries.size() >= k_ring_capacity) st.entries.pop_front();
+    st.entries.push_back(
+        Entry{st.next_seq++, os::local_time_hms_ms(), std::string(level), std::string(message)});
+}
 
 spdlog::level::level_enum to_spdlog(Level level) noexcept {
     switch (level) {
@@ -22,7 +47,7 @@ spdlog::level::level_enum to_spdlog(Level level) noexcept {
     return spdlog::level::info;
 }
 
-}  // namespace
+}
 
 void init(Level level) {
     static std::once_flag once;
@@ -42,12 +67,39 @@ void emit(std::string_view word, std::string_view fields) {
         line += ' ';
         line += fields;
     }
+    push_entry("info", line);
     line += '\n';
     std::fwrite(line.data(), 1, line.size(), stderr);
 }
 
-void info(std::string_view msg) { spdlog::info("{}", msg); }
-void warn(std::string_view msg) { spdlog::warn("{}", msg); }
-void error(std::string_view msg) { spdlog::error("{}", msg); }
+void info(std::string_view msg) {
+    push_entry("info", msg);
+    spdlog::info("{}", msg);
+}
 
-}  // namespace seppia::log
+void warn(std::string_view msg) {
+    push_entry("warn", msg);
+    spdlog::warn("{}", msg);
+}
+
+void error(std::string_view msg) {
+    push_entry("error", msg);
+    spdlog::error("{}", msg);
+}
+
+std::vector<Entry> recent(std::size_t max_entries) {
+    auto& st = ring_state();
+    std::lock_guard lock(st.mu);
+    const std::size_t count = std::min(max_entries, st.entries.size());
+    const std::size_t start = st.entries.size() - count;
+    return std::vector<Entry>(st.entries.begin() + static_cast<std::ptrdiff_t>(start),
+                              st.entries.end());
+}
+
+void clear_recent() {
+    auto& st = ring_state();
+    std::lock_guard lock(st.mu);
+    st.entries.clear();
+}
+
+}
