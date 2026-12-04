@@ -1,3 +1,4 @@
+#include "models/qwen4/mtp.h"
 #include "models/qwen4/qwen4_internal.h"
 
 #include "core/cuda/check.h"
@@ -167,6 +168,13 @@ class Loader {
             const auto fmt = storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported quantized dense format for " + std::string(name));
+            if (*fmt == weights::DenseFormat::q8_0) {
+                const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
+                    std::pair{&t, rows}};
+                if (const auto split = upload_q8_split(part, rows, cols, t.bytes)) {
+                    return *split;
+                }
+            }
             void* d = raw_upload(t);
             return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
         }
@@ -219,7 +227,68 @@ class Loader {
         return weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
     }
 
-    weights::Expert experts_for_layer(int layer, int num_experts, int inter, int hidden) {
+    std::optional<weights::Dense> upload_q8_split(
+        std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
+        int cols, std::size_t total_bytes) {
+        if (total_rows < 1 || (cols % 32) != 0) return std::nullopt;
+        const std::size_t n_blk =
+            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols / 32);
+        if (total_bytes != n_blk * 34) return std::nullopt;
+        for (const auto& [tp, rp] : parts) {
+            if (tp == nullptr || tp->data == nullptr || rp < 0) return std::nullopt;
+        }
+        const std::size_t qs_bytes = static_cast<std::size_t>(total_rows) * cols;
+        q8_repack_.resize(total_bytes);
+        uint8_t* qs_dst = q8_repack_.data();
+        uint8_t* ds_dst = q8_repack_.data() + qs_bytes;
+        std::size_t boff = 0;
+        for (const auto& [tp, rp] : parts) {
+            const std::size_t nb =
+                static_cast<std::size_t>(rp) * static_cast<std::size_t>(cols / 32);
+            const auto* sb = reinterpret_cast<const uint8_t*>(tp->data);
+            for (std::size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = sb + b * 34;
+                std::memcpy(ds_dst + (boff + b) * 2, blk, 2);
+                std::memcpy(qs_dst + (boff + b) * 32, blk + 2, 32);
+            }
+            boff += nb;
+        }
+        void* d = heap_.alloc(total_bytes, 256);
+        CUDA_CHECK(cudaMemcpyAsync(d, q8_repack_.data(), total_bytes, cudaMemcpyHostToDevice,
+                                   stream_));
+        cuda::sync_setup(stream_);
+        return weights::Dense{d, static_cast<uint8_t*>(d) + qs_bytes, nullptr, nullptr, total_rows,
+                              cols, 0, weights::DenseFormat::q8_0};
+    }
+
+    weights::Dense dense_stacked_3(std::string_view n0, int r0, std::string_view n1, int r1,
+                                   std::string_view n2, int r2, int cols) {
+        const checkpoint::TensorInfo& t0 = bundle_.require(n0);
+        const checkpoint::TensorInfo& t1 = bundle_.require(n1);
+        const checkpoint::TensorInfo& t2 = bundle_.require(n2);
+        if (is_float_storage(t0.storage) || t0.storage != t1.storage || t0.storage != t2.storage) {
+            return {};
+        }
+        const auto fmt = storage_to_dense(t0.storage);
+        if (!fmt.has_value()) return {};
+        const int total_rows = r0 + r1 + r2;
+        const std::size_t total_bytes = t0.bytes + t1.bytes + t2.bytes;
+        if (*fmt == weights::DenseFormat::q8_0) {
+            const std::array<std::pair<const checkpoint::TensorInfo*, int>, 3> parts{
+                std::pair{&t0, r0}, std::pair{&t1, r1}, std::pair{&t2, r2}};
+            if (const auto split = upload_q8_split(parts, total_rows, cols, total_bytes)) {
+                return *split;
+            }
+        }
+        auto* d = static_cast<std::byte*>(heap_.alloc(total_bytes, 256));
+        queue_slice(t0, d);
+        queue_slice(t1, d + t0.bytes);
+        queue_slice(t2, d + t0.bytes + t1.bytes);
+        return weights::Dense{d, nullptr, nullptr, nullptr, total_rows, cols, 0, *fmt};
+    }
+
+    weights::Expert experts_for_layer(int layer, int num_experts, int inter, int hidden,
+                                      std::string_view hf_layer_prefix = {}) {
         weights::Expert ex{};
         ex.gate_up = weights::GateUpLayout::split;
 
@@ -273,7 +342,9 @@ class Loader {
 
         if (!is_gguf_) {
             const std::string pfx =
-                hf_prefix_ + "layers." + std::to_string(layer) + ".mlp.experts.";
+                hf_layer_prefix.empty()
+                    ? (hf_prefix_ + "layers." + std::to_string(layer) + ".mlp.experts.")
+                    : (std::string(hf_layer_prefix) + "mlp.experts.");
             const checkpoint::TensorInfo& w13 = bundle_.require(pfx + "gate_up_proj");
             const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "down_proj");
             load_single_3d(w13, 2 * inter, hidden, true, ex.w13, ex.w13_scale, ex.w13_factor,
@@ -323,6 +394,7 @@ class Loader {
     bool is_gguf_ = false;
     std::string hf_prefix_;
     std::vector<cuda::UploadSlice> pending_;
+    std::vector<uint8_t> q8_repack_;
 };
 
 HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_prefix,
@@ -486,9 +558,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     const int total_qkv = q_heads * head_dim * 2 + 2 * kv_heads * head_dim;
                     lw.qsa.qkv = ld.dense(gp + "attn_qkv.weight", total_qkv, hidden);
                 } else {
-                    lw.qsa.q = ld.dense(gp + "attn_q.weight", q_heads * head_dim * 2, hidden);
-                    lw.qsa.k = ld.dense(gp + "attn_k.weight", kv_heads * head_dim, hidden);
-                    lw.qsa.v = ld.dense(gp + "attn_v.weight", kv_heads * head_dim, hidden);
+                    lw.qsa.qkv = ld.dense_stacked_3(
+                        gp + "attn_q.weight", q_heads * head_dim * 2, gp + "attn_k.weight",
+                        kv_heads * head_dim, gp + "attn_v.weight", kv_heads * head_dim, hidden);
+                    if (lw.qsa.qkv.data == nullptr) {
+                        lw.qsa.q = ld.dense(gp + "attn_q.weight", q_heads * head_dim * 2, hidden);
+                        lw.qsa.k = ld.dense(gp + "attn_k.weight", kv_heads * head_dim, hidden);
+                        lw.qsa.v = ld.dense(gp + "attn_v.weight", kv_heads * head_dim, hidden);
+                    }
                 }
                 lw.qsa.o = ld.dense(gp + "attn_output.weight", hidden, q_heads * head_dim);
                 lw.qsa.q_norm = ld.norm_f32(gp + "attn_q_norm.weight", head_dim, false);
@@ -627,10 +704,133 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
     }
 
+    if (ld.is_gguf()) {
+        const std::string mtp_pfx = "blk." + std::to_string(model.num_layers) + ".";
+        w->has_mtp_tensors = bundle.contains(mtp_pfx + "nextn.eh_proj.weight") &&
+                             bundle.contains(mtp_pfx + "nextn.enorm.weight") &&
+                             bundle.contains(mtp_pfx + "nextn.hnorm.weight");
+    } else {
+        w->has_mtp_tensors = bundle.contains("mtp.fc_embedding.weight") &&
+                             bundle.contains("mtp.fc_hidden.weight") &&
+                             bundle.contains("mtp.layers.0.self_attn.q_proj.weight");
+    }
+
     uint64_t h = 14695981039346656037ULL;
     h = fnv1a_bytes(h, &model, sizeof(model));
     const std::string path_s = cfg.model_path.string();
     h = fnv1a_bytes(h, path_s.data(), path_s.size());
+    w->hash = h;
+
+    return w;
+}
+
+std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const ModelConfig& model,
+                                             Stream stream) {
+    checkpoint::Bundle bundle(cfg.model_path);
+    cuda::Uploader uploader;
+
+    auto w = std::make_unique<MtpWeights>();
+    w->heap.reserve(std::size_t{2} << 30);
+
+    weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
+    if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
+        dense_fmt = weights::DenseFormat::int8;
+    }
+    Loader ld(bundle, uploader, w->heap, stream, dense_fmt);
+
+    const int hidden = model.hidden;
+    const int hc_count = model.hc_count > 0 ? model.hc_count : k_hc_count;
+    const int hc_lowrank = model.hc_lowrank > 0 ? model.hc_lowrank : k_hc_lowrank;
+    const int hc_dim = hc_count * hidden;
+    const int q_heads = model.q_heads;
+    const int kv_heads = model.kv_heads;
+    const int head_dim = model.head_dim;
+    const int experts = model.experts;
+    const int moe_inter = model.inter_size;
+    const int sh_inter = model.shared_inter_size > 0 ? model.shared_inter_size : k_shared_inter;
+    const int mtp_idx = model.num_layers;
+
+    LayerWeights& lw = w->layer;
+    lw.idx = mtp_idx;
+    lw.full_attn = true;
+    lw.has_ple = false;
+
+    if (ld.is_gguf()) {
+        const std::string gp = "blk." + std::to_string(mtp_idx) + ".";
+        w->enorm = ld.norm_f32(gp + "nextn.enorm.weight", static_cast<std::size_t>(hidden), false);
+        w->hnorm = ld.norm_f32(gp + "nextn.hnorm.weight", static_cast<std::size_t>(hc_dim), false);
+        w->eh_proj = ld.dense(gp + "nextn.eh_proj.weight", hidden, 2 * hidden);
+        w->hc_head = load_hc(ld, gp + "nextn.hc_head", "", hc_count, hidden, hc_lowrank, false);
+
+        lw.hc_attn = load_hc(ld, gp + "hc_attn", "", hc_count, hidden, hc_lowrank, true);
+        lw.hc_mlp = load_hc(ld, gp + "hc_ffn", "", hc_count, hidden, hc_lowrank, true);
+
+        if (bundle.contains(gp + "attn_qkv.weight")) {
+            const int total_qkv = q_heads * head_dim * 2 + 2 * kv_heads * head_dim;
+            lw.qsa.qkv = ld.dense(gp + "attn_qkv.weight", total_qkv, hidden);
+        } else {
+            lw.qsa.q = ld.dense(gp + "attn_q.weight", q_heads * head_dim * 2, hidden);
+            lw.qsa.k = ld.dense(gp + "attn_k.weight", kv_heads * head_dim, hidden);
+            lw.qsa.v = ld.dense(gp + "attn_v.weight", kv_heads * head_dim, hidden);
+        }
+        lw.qsa.o = ld.dense(gp + "attn_output.weight", hidden, q_heads * head_dim);
+        lw.qsa.q_norm =
+            ld.norm_f32(gp + "attn_q_norm.weight", static_cast<std::size_t>(head_dim), false);
+        lw.qsa.k_norm =
+            ld.norm_f32(gp + "attn_k_norm.weight", static_cast<std::size_t>(head_dim), false);
+
+        lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
+        lw.moe.experts = ld.experts_for_layer(mtp_idx, experts, moe_inter, hidden);
+        lw.moe.shared_gate = ld.dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden);
+        lw.moe.shared_up = ld.dense(gp + "ffn_up_shexp.weight", sh_inter, hidden);
+        lw.moe.shared_down = ld.dense(gp + "ffn_down_shexp.weight", hidden, sh_inter);
+        lw.moe.shared_gate_inp =
+            ld.dense(gp + "ffn_gate_inp_shexp.weight", 1, hidden, weights::DenseFormat::bf16);
+    } else {
+        const std::string lp = "mtp.layers.0.";
+        w->enorm = ld.norm_f32("mtp.pre_fc_norm_embedding.weight",
+                               static_cast<std::size_t>(hidden), true);
+        w->hnorm = ld.norm_f32("mtp.pre_fc_norm_hidden.weight",
+                               static_cast<std::size_t>(hc_dim), true);
+        w->fc_embedding = ld.dense("mtp.fc_embedding.weight", hidden, hidden);
+        w->fc_hidden = ld.dense("mtp.fc_hidden.weight", hidden, hidden);
+        w->hc_head =
+            load_hc(ld, "", "mtp.hyper_connection_mixer.", hc_count, hidden, hc_lowrank, false);
+
+        lw.hc_attn = load_hc(ld, "", lp + "attn_hyper_connection.", hc_count, hidden, hc_lowrank,
+                             true);
+        lw.hc_mlp =
+            load_hc(ld, "", lp + "mlp_hyper_connection.", hc_count, hidden, hc_lowrank, true);
+
+        const std::string ap = lp + "self_attn.";
+        lw.qsa.q = ld.dense(ap + "q_proj.weight", q_heads * head_dim * 2, hidden);
+        lw.qsa.k = ld.dense(ap + "k_proj.weight", kv_heads * head_dim, hidden);
+        lw.qsa.v = ld.dense(ap + "v_proj.weight", kv_heads * head_dim, hidden);
+        lw.qsa.o = ld.dense(ap + "o_proj.weight", hidden, q_heads * head_dim);
+        lw.qsa.q_norm =
+            ld.norm_f32(ap + "q_norm.weight", static_cast<std::size_t>(head_dim), true);
+        lw.qsa.k_norm =
+            ld.norm_f32(ap + "k_norm.weight", static_cast<std::size_t>(head_dim), true);
+
+        const std::string mp = lp + "mlp.";
+        lw.moe.router_w = ld.bf16_matrix(mp + "gate.weight", experts, hidden);
+        lw.moe.experts = ld.experts_for_layer(0, experts, moe_inter, hidden, lp);
+        lw.moe.shared_gate = ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
+        lw.moe.shared_up = ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
+        lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
+        lw.moe.shared_gate_inp =
+            ld.dense(mp + "shared_expert_gate.weight", 1, hidden, weights::DenseFormat::bf16);
+    }
+
+    ld.flush();
+    w->heap.trim();
+    cuda::sync_setup(stream);
+
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_bytes(h, &model, sizeof(model));
+    const std::string path_s = cfg.model_path.string();
+    h = fnv1a_bytes(h, path_s.data(), path_s.size());
+    h = fnv1a_bytes(h, &mtp_idx, sizeof(mtp_idx));
     w->hash = h;
 
     return w;

@@ -163,6 +163,9 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_CHECK(res->body.find("local inference") != std::string::npos);
         SEPPIA_TEST_CHECK(res->body.find("/v1/stats") != std::string::npos);
         SEPPIA_TEST_CHECK(res->body.find("system-prompt") == std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("x_completion_tokens") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("DECODE SPEED") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("hud-spark") != std::string::npos);
     }
 
     {
@@ -198,6 +201,18 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(j.at("drafter").at("kind").get<std::string>(), std::string("dspark"));
         SEPPIA_TEST_EQ(j.at("queue").at("max_queue").get<int>(), 2);
         SEPPIA_TEST_CHECK(!j.at("has_vision").get<bool>());
+        const Json& gpu = j.at("gpu");
+        SEPPIA_TEST_CHECK(gpu.contains("util_pct") && (gpu["util_pct"].is_null() || gpu["util_pct"].is_number()));
+        SEPPIA_TEST_CHECK(gpu.contains("power_w") && (gpu["power_w"].is_null() || gpu["power_w"].is_number()));
+        SEPPIA_TEST_CHECK(gpu.contains("power_limit_w") &&
+                          (gpu["power_limit_w"].is_null() || gpu["power_limit_w"].is_number()));
+        SEPPIA_TEST_CHECK(gpu.contains("temp_c") && (gpu["temp_c"].is_null() || gpu["temp_c"].is_number()));
+        const Json& sys = j.at("system");
+        SEPPIA_TEST_CHECK(sys.at("cpu_name").is_string());
+        SEPPIA_TEST_CHECK(sys.contains("cpu_pct") && (sys["cpu_pct"].is_null() || sys["cpu_pct"].is_number()));
+        SEPPIA_TEST_CHECK(sys.at("ram_total_bytes").get<uint64_t>() > 0);
+        SEPPIA_TEST_CHECK(sys.at("ram_used_bytes").get<uint64_t>() <= sys.at("ram_total_bytes").get<uint64_t>());
+        SEPPIA_TEST_CHECK(sys.at("swap_used_bytes").get<uint64_t>() <= sys.at("swap_total_bytes").get<uint64_t>());
     }
 
     {
@@ -240,6 +255,9 @@ void test_http_endpoints_and_completions() {
         std::string content;
         bool saw_done = false;
         bool saw_usage = false;
+        int usage_completion_tokens = 0;
+        int last_x_completion_tokens = 0;
+        int x_token_chunks = 0;
         std::string finish;
 
         std::size_t pos = 0;
@@ -254,7 +272,11 @@ void test_http_endpoints_and_completions() {
                 break;
             }
             const Json chunk = Json::parse(payload);
-            if (chunk.contains("usage") && !chunk["usage"].is_null()) saw_usage = true;
+            if (chunk.contains("usage") && !chunk["usage"].is_null()) {
+                saw_usage = true;
+                usage_completion_tokens = chunk["usage"].at("completion_tokens").get<int>();
+                SEPPIA_TEST_CHECK(!chunk.contains("x_completion_tokens"));
+            }
             if (chunk.at("choices").empty()) continue;
             const Json& c0 = chunk.at("choices")[0];
             if (!c0.at("finish_reason").is_null()) finish = c0.at("finish_reason").get<std::string>();
@@ -265,9 +287,21 @@ void test_http_endpoints_and_completions() {
             if (d.contains("content") && d["content"].is_string()) {
                 content += d["content"].get<std::string>();
             }
+            if ((d.contains("reasoning_content") && !d["reasoning_content"].get<std::string>().empty()) || (d.contains("content") && !d["content"].get<std::string>().empty())) {
+                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null());
+                SEPPIA_TEST_CHECK(chunk.contains("x_completion_tokens"));
+                const int xt = chunk.at("x_completion_tokens").get<int>();
+                SEPPIA_TEST_CHECK(xt > 0);
+                SEPPIA_TEST_CHECK(xt >= last_x_completion_tokens);
+                last_x_completion_tokens = xt;
+                ++x_token_chunks;
+            }
         }
         SEPPIA_TEST_CHECK(saw_done);
         SEPPIA_TEST_CHECK(saw_usage);
+        SEPPIA_TEST_CHECK(x_token_chunks > 0);
+        SEPPIA_TEST_CHECK(last_x_completion_tokens > x_token_chunks);
+        SEPPIA_TEST_EQ(last_x_completion_tokens, usage_completion_tokens);
         SEPPIA_TEST_EQ(reasoning, std::string("step 1"));
         SEPPIA_TEST_EQ(content, std::string("Hello from seppia!"));
         SEPPIA_TEST_EQ(finish, std::string("stop"));
@@ -512,6 +546,7 @@ void test_adversarial_http_and_sse_boundaries() {
         SEPPIA_TEST_CHECK(res != nullptr);
         SEPPIA_TEST_EQ(res->status, 200);
         SEPPIA_TEST_CHECK(res->body.find("data: [DONE]") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("x_completion_tokens") == std::string::npos);
         emit_deep_tool = false;
     }
 

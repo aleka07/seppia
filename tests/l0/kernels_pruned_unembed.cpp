@@ -34,6 +34,34 @@ float median(std::vector<float>& samples) {
     return samples[samples.size() / 2];
 }
 
+void verify_topk_rows(int m, int rows, int top_k, const std::vector<float>& logits_host,
+                      const std::vector<int32_t>& tk_ids, const std::vector<float>& tk_vals) {
+    for (int row_i = 0; row_i < m; ++row_i) {
+        std::vector<std::pair<float, int32_t>> ref_row(static_cast<std::size_t>(rows));
+        const float* rptr = logits_host.data() + static_cast<std::size_t>(row_i) * rows;
+        for (int v = 0; v < rows; ++v) {
+            const float rv = (rptr[v] == 0.0f) ? 0.0f : rptr[v];
+            ref_row[static_cast<std::size_t>(v)] = {rv, v};
+        }
+        auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        };
+        std::partial_sort(ref_row.begin(), ref_row.begin() + top_k, ref_row.end(), cmp);
+        for (int k = 0; k < top_k; ++k) {
+            const std::size_t off =
+                static_cast<std::size_t>(row_i) * static_cast<std::size_t>(top_k) +
+                static_cast<std::size_t>(k);
+            SEPPIA_TEST_EQ(tk_ids[off], ref_row[static_cast<std::size_t>(k)].second);
+            const float rv_ref = ref_row[static_cast<std::size_t>(k)].first;
+            const float rv_got = tk_vals[off];
+            const float mag = std::max(std::fabs(rv_ref), std::fabs(rv_got));
+            const float ulp = (mag == 0.0f) ? 0.0f : std::ldexp(1.0f, std::ilogb(mag) - 7);
+            SEPPIA_TEST_CHECK(std::fabs(rv_got - rv_ref) <= ulp);
+        }
+    }
+}
+
 struct WeightBundle {
     DeviceArray<uint8_t> data;
     DeviceArray<float> scales;
@@ -104,6 +132,8 @@ void run_synthetic_suite(const GpuContext& ctx) {
     DeviceArray<float> ref_logits(static_cast<std::size_t>(8) * rows);
     DeviceArray<int32_t> ref_out(8);
     DeviceArray<int32_t> got_out(8);
+    DeviceArray<int32_t> got_topk_ids(static_cast<std::size_t>(8) * head::pruned::k_max_top_k);
+    DeviceArray<float> got_topk_vals(static_cast<std::size_t>(8) * head::pruned::k_max_top_k);
     DeviceArray<head::pruned::Stats> stats_dev(1);
 
     for (weights::DenseFormat fmt :
@@ -146,9 +176,22 @@ void run_synthetic_suite(const GpuContext& ctx) {
                 SEPPIA_TEST_EQ(g_vec[static_cast<std::size_t>(i)],
                                r_vec[static_cast<std::size_t>(i)]);
             }
+
+            dense::gemv(x_dev.get(), m, k_hidden, wb.desc, ref_logits.get(), ctx.facts, ctx.paths,
+                        ctx.stream.get());
+            ctx.sync();
+            const auto logits_host = ref_logits.download();
+            for (int top_k : {1, 8, 16, 32}) {
+                head::pruned::topk(x_dev.get(), m, top_k, wb.desc, idx, got_topk_ids.get(),
+                                   got_topk_vals.get(), ws, ctx.stream.get(), stats_dev.get());
+                ctx.sync();
+                const auto tk_ids = got_topk_ids.download();
+                const auto tk_vals = got_topk_vals.download();
+                verify_topk_rows(m, rows, top_k, logits_host, tk_ids, tk_vals);
+            }
         }
     }
-    std::printf("PASS synthetic exactness (int8/fp8/bf16, M=1..8, ties, zero-vec)\n");
+    std::printf("PASS synthetic exactness (argmax + topk k=1,8,16,32, int8/fp8/bf16, M=1..8, ties, zero-vec)\n");
 }
 
 void run_real_inkling_suite(const GpuContext& ctx) {
@@ -348,6 +391,65 @@ void run_real_inkling_suite(const GpuContext& ctx) {
             head::argmax(ref_logits.get(), 4, rows, rows, ref_out.get(), hws, ctx.stream.get());
             ctx.sync();
             SEPPIA_TEST_CHECK(got_out.download() == ref_out.download());
+
+            constexpr int k_df_m = 7;
+            constexpr int k_df_k = 16;
+            if (n_vecs >= k_df_m) {
+                DeviceArray<uint16_t> x7(
+                    std::span<const uint16_t>(h_all_bf16.data(),
+                                              static_cast<std::size_t>(k_df_m) * k_hidden));
+                DeviceArray<int32_t> tk_ids_dev(static_cast<std::size_t>(k_df_m) * k_df_k);
+                DeviceArray<float> tk_vals_dev(static_cast<std::size_t>(k_df_m) * k_df_k);
+                cuda::Graph gk;
+                gk.capture(ctx.stream.get(), [&] {
+                    head::pruned::topk(x7.get(), k_df_m, k_df_k, wb.desc, idx, tk_ids_dev.get(),
+                                       tk_vals_dev.get(), ws, ctx.stream.get(), stats_dev.get());
+                });
+                gk.instantiate(ctx.stream.get());
+                gk.launch(ctx.stream.get());
+                dense::gemv(x7.get(), k_df_m, k_hidden, wb.desc, ref_logits.get(), ctx.facts,
+                            ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const auto tk_ids = tk_ids_dev.download();
+                const auto tk_vals = tk_vals_dev.download();
+                const auto lhost = ref_logits.download();
+                verify_topk_rows(k_df_m, rows, k_df_k, lhost, tk_ids, tk_vals);
+                const auto tk_st = stats_dev.download()[0];
+                std::vector<float> tk_base, tk_pruned;
+                const int n_blocks = dense::gemv_topk_blocks(rows);
+                DeviceArray<float> st_vals(static_cast<std::size_t>(k_df_m) * n_blocks * k_df_k);
+                DeviceArray<int32_t> st_ids(static_cast<std::size_t>(k_df_m) * n_blocks * k_df_k);
+                for (int w_it = 0; w_it < 2; ++w_it) {
+                    dense::gemv_topk(x7.get(), k_df_m, k_hidden, wb.desc, rows, k_df_k,
+                                     st_vals.get(), st_ids.get(), ctx.facts, ctx.paths,
+                                     ctx.stream.get());
+                    gk.launch(ctx.stream.get());
+                }
+                ctx.sync();
+                for (int it = 0; it < 5; ++it) {
+                    ev0.record(ctx.stream.get());
+                    dense::gemv_topk(x7.get(), k_df_m, k_hidden, wb.desc, rows, k_df_k,
+                                     st_vals.get(), st_ids.get(), ctx.facts, ctx.paths,
+                                     ctx.stream.get());
+                    ev1.record(ctx.stream.get());
+                    ctx.sync();
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.get(), ev1.get()));
+                    tk_base.push_back(ms * 1000.0f);
+
+                    ev0.record(ctx.stream.get());
+                    gk.launch(ctx.stream.get());
+                    ev1.record(ctx.stream.get());
+                    ctx.sync();
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.get(), ev1.get()));
+                    tk_pruned.push_back(ms * 1000.0f);
+                }
+                const float tb = median(tk_base);
+                const float tp = median(tk_pruned);
+                std::printf("  topk int8 M=%d k=%d | mismatch=0/%d | gemv_topk=%6.1f us | pruned_topk=%6.1f us | speedup=%.2fx | surv4=%.2f%%\n",
+                            k_df_m, k_df_k, k_df_m * k_df_k, tb, tp, tb / tp,
+                            100.0 * static_cast<double>(tk_st.surv4_rows) / static_cast<double>(rows));
+            }
         }
 
         std::printf("PASS real fmt=%.*s (build=%.1f ms): 0/%d mismatches | surv2=%.2f%% surv3=%.2f%% surv4=%.2f%% (pruned=%.2f%%)\n",

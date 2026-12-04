@@ -13,6 +13,7 @@
 #include "models/common/model.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -122,6 +123,7 @@ struct Weights {
 
     PleHostTable ple_table;
     bool has_ple_table = false;
+    bool has_mtp_tensors = false;
 
     weights::Policy resolved_policy{};
     uint64_t hash = 0;
@@ -131,6 +133,7 @@ struct GraphKey {
     int m = 1;
     int part = 0;
     bool snapshots = false;
+    bool sparse_qsa = false;
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
@@ -222,6 +225,8 @@ struct State {
     std::vector<int32_t> ckpt_token_history;
     int cur_pos = 0;
     int ckpt_pos = 0;
+    int64_t rope_pos_delta = 0;
+    int64_t ckpt_rope_pos_delta = 0;
     int last_set_m = 1;
     std::array<int32_t, k_max_decode_m> last_set_tokens{};
 };
@@ -247,12 +252,16 @@ class Qwen4Runtime final : public ModelRuntime {
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
-    bool has_vision() const noexcept override { return false; }
+    bool has_vision() const noexcept override { return vision_ != nullptr; }
+    int vision_tile_px() const noexcept override { return vk::k_tile; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
+    bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
 
     draft::SharedWeights shared_drafter_weights() const noexcept override;
+    std::unique_ptr<draft::Drafter> make_native_drafter(
+        draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
@@ -285,16 +294,24 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
   private:
+    friend class MtpDrafter;
+
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
     void run_linear_bf16(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x,
                          nn::Tensor<__nv_bfloat16> out) const;
     nn::Tensor<__nv_bfloat16> run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                                               nn::Tensor<const __nv_bfloat16> x) const;
-    nn::Tensor<__nv_bfloat16> run_shared_mlp(nn::Ctx& c, const MoeWeights& mw,
-                                             nn::Tensor<const __nv_bfloat16> x) const;
+    void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
+                                  nn::Tensor<const __nv_bfloat16> x,
+                                  nn::Tensor<__nv_bfloat16> out, bool q8_ready) const;
+    nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
+                                                       nn::Tensor<const __nv_bfloat16> x,
+                                                       bool q8_ready) const;
     const float* next_layer_norm_w(int layer_idx, int end_layer,
                                    bool fuse_head_norm) const noexcept;
+    bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
+                                int tokens) const noexcept;
 
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
@@ -304,26 +321,34 @@ class Qwen4Runtime final : public ModelRuntime {
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                          nn::Tensor<const __nv_bfloat16> hc_state,
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
-                                         float* inject_out) const;
+                                         float* inject_out, bool xn_q8_ready, bool emit_x_q8,
+                                         uint16_t* taps, int num_taps, int tap_slot,
+                                         bool& x_q8_ready) const;
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, bool record_snapshots) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
-                                            nn::Tensor<const __nv_bfloat16> x, bool is_prefill,
-                                            bool record_snapshots) const;
+                                            nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
+                                            bool is_prefill, bool record_snapshots) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
-                                            nn::Tensor<const __nv_bfloat16> x, int pos0,
-                                            const int64_t* pos_dev, bool is_prefill) const;
+                                            nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
+                                            int pos0, const int64_t* pos_dev,
+                                            const int32_t* mrope_thw, bool is_prefill,
+                                            bool sparse_qsa) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
-                             nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
-                             const float* next_norm_w, nn::Tensor<__nv_bfloat16> hc_norm_out,
-                             bool is_prefill) const;
+                             bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
+                             const float* inject_w, const float* next_norm_w,
+                             nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
+                             bool& next_hc_q8_ready, bool is_prefill) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
-                   nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid,
-                   const float* next_norm_w, int pos0, const int64_t* pos_dev, bool is_prefill,
-                   bool record_snapshots) const;
+                   nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
+                   const float* next_norm_w, bool want_next_hc_q8, int pos0,
+                   const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
+                   bool sparse_qsa, bool record_snapshots, uint16_t* taps_out) const;
 
-    void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots) const;
-    void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots) const;
+    void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots,
+                           bool sparse_qsa = true) const;
+    void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots,
+                           bool sparse_qsa = true) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void rollback_recurrent_to(int accepted_idx);
     void seal_step_all_layers(int m) const;
@@ -334,9 +359,11 @@ class Qwen4Runtime final : public ModelRuntime {
     cuda::OwnedStream stream_;
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<State> state_;
+    std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
+    bool wants_raw_hc_ = false;
     model::GraphCache<GraphKey, std::monostate, 32> graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;

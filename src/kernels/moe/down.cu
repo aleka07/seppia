@@ -140,11 +140,11 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
-    const bool small_sm_grid = facts.sms > 0 && facts.sms < 100;
 
     dispatch_evict(evict_first, [&](auto evict_c) {
         if (m == 1) {
             if constexpr (k_fmt == 0) {
+                const bool small_sm_grid = facts.sms > 0 && facts.sms < 100;
                 dispatch_bool(small_sm_grid, [&](auto pipe_c) {
                     CUDA_CHECK(pdl_launch(
                         moe_down_m1_stream4_kernel<kH, kI, std::decay_t<decltype(evict_c)>::value,
@@ -152,7 +152,7 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
                         dim3(kH / 4), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, wf,
                         conv_w, conv_state, out, conv_hist));
                 });
-            } else if (kI == 1152 && small_sm_grid) {
+            } else if constexpr (kI == 1152) {
                 CUDA_CHECK(pdl_launch(
                     moe_down_m1_stream2_mxfp8_kernel<std::decay_t<decltype(evict_c)>::value>,
                     dim3(kH / 2), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, conv_w,
@@ -176,7 +176,7 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
                 wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
         };
 
-        if (facts.sms > 0 && facts.sms < 160) {
+        if (facts.sms > 0) {
             const bool want_streamk = (facts.sms >= 100) || (m >= 5);
             if (want_streamk) {
                 const int grid_n = std::max(D::k_down_tiles + 1, 2 * facts.sms);
@@ -234,6 +234,61 @@ void launch_down_generic(const uint16_t* act, int m, const int32_t* idx, const f
             wts, w, expert.w2_scale, expert.w2_factor, m, conv_w, conv_state, out, conv_hist,
             static_cast<uint16_t*>(ws.scratch), ws.counters, tree_mask));
     });
+}
+
+template <int kH, int kI, int kExperts, weights::ExpertFormat kF, l2::Evict kE>
+void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+                         const weights::Expert& expert, const float* conv_w, float* conv_state,
+                         float* out_f32, float* conv_hist_f32, const uint8_t* active_tree_mask,
+                         const Workspace& ws, const gpu::Facts& facts, bool use_tree,
+                         bool enable_pdl, Stream stream) {
+    const auto* w = static_cast<const uint8_t*>(expert.w2);
+    if (m == 1) {
+        if constexpr (kF == weights::ExpertFormat::q4_k) {
+            CUDA_CHECK(pdl_launch(moe_down_q4k_m1_direct_kernel<kH, kI, kE>, dim3(kH / 4),
+                                  dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
+                                  conv_state, out_f32, conv_hist_f32));
+        } else {
+            CUDA_CHECK(pdl_launch(moe_down_q8_m1_fast_kernel<kH, kI, kF, kE>, dim3(kH / 8),
+                                  dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
+                                  conv_state, out_f32, conv_hist_f32));
+        }
+    } else if (kF == weights::ExpertFormat::q4_k && facts.cc() >= 89) {
+        if constexpr (kF == weights::ExpertFormat::q4_k) {
+            dispatch_bool(use_tree, [&](auto tree_c) {
+                CUDA_CHECK(pdl_launch(
+                    moe_down_q4k_multi_direct_kernel<kH, kI, kExperts,
+                                                     std::decay_t<decltype(tree_c)>::value, kE>,
+                    dim3(kH / 4), dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w, m,
+                    conv_w, conv_state, out_f32, conv_hist_f32, active_tree_mask));
+            });
+        }
+    } else {
+        const int nslots = m * k_topk;
+        const std::size_t q8_bytes =
+            static_cast<std::size_t>(nslots) * (kI / 32) * sizeof(Q8Block);
+        if (ws.scratch != nullptr && ws.scratch_bytes >= q8_bytes) {
+            auto* q_act = static_cast<Q8Block*>(ws.scratch);
+            CUDA_CHECK(pdl_launch(
+                quantize_q8_1_global_kernel<kI, kF == weights::ExpertFormat::q4_k>, dim3(nslots),
+                dim3(64), 0, stream, enable_pdl, act_bf16, nslots, q_act));
+            dispatch_bool(use_tree, [&](auto tree_c) {
+                CUDA_CHECK(pdl_launch(
+                    moe_down_q8_multi_preq_kernel<kH, kI, kExperts, kF,
+                                                  std::decay_t<decltype(tree_c)>::value, kE>,
+                    dim3(kH / 4), dim3(256), 0, stream, enable_pdl, q_act, idx, wts, w, m, conv_w,
+                    conv_state, out_f32, conv_hist_f32, active_tree_mask));
+            });
+        } else {
+            dispatch_bool(use_tree, [&](auto tree_c) {
+                CUDA_CHECK(pdl_launch(
+                    moe_down_q8_multi_kernel<kH, kI, kExperts, kF,
+                                             std::decay_t<decltype(tree_c)>::value, kE>,
+                    dim3(kH / 8), dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w, m,
+                    conv_w, conv_state, out_f32, conv_hist_f32, active_tree_mask));
+            });
+        }
+    }
 }
 
 template <int kH, int kI, int kExperts>
@@ -315,25 +370,11 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                                   weights::ExpertFormat::iq4_xs ||
                               std::decay_t<decltype(fmt_tag)>::value ==
                                   weights::ExpertFormat::q4_k)) {
-            const auto* w = static_cast<const uint8_t*>(expert.w2);
             dispatch_evict(evict_first, [&](auto evict_c) {
-                if (m == 1) {
-                    CUDA_CHECK(pdl_launch(
-                        moe_down_q8_m1_kernel<kH, kI, std::decay_t<decltype(fmt_tag)>::value,
-                                              std::decay_t<decltype(evict_c)>::value>,
-                        dim3(kH / 4), dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w,
-                        conv_w, conv_state, out_f32, conv_hist_f32));
-                } else {
-                    dispatch_bool(use_tree, [&](auto tree_c) {
-                        CUDA_CHECK(pdl_launch(
-                            moe_down_q8_multi_kernel<kH, kI, kExperts,
-                                                     std::decay_t<decltype(fmt_tag)>::value,
-                                                     std::decay_t<decltype(tree_c)>::value,
-                                                     std::decay_t<decltype(evict_c)>::value>,
-                            dim3(kH / 8), dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w,
-                            m, conv_w, conv_state, out_f32, conv_hist_f32, active_tree_mask));
-                    });
-                }
+                launch_down_q4_fast<kH, kI, kExperts, std::decay_t<decltype(fmt_tag)>::value,
+                                    std::decay_t<decltype(evict_c)>::value>(
+                    act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
+                    active_tree_mask, ws, facts, use_tree, enable_pdl, stream);
             });
         } else if constexpr (kI % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
             dispatch_bool(use_tree, [&](auto tree_c) {
@@ -354,14 +395,18 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const weights::Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream, const Shape& shape) {
-    if (shape.is_inkling_fast()) {
-        down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                   conv_hist_f32, nullptr, ws, facts, paths, stream);
-    } else if (shape.is_qwen4()) {
-        down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                  conv_hist_f32, nullptr, ws, facts, paths, stream);
-    } else {
-        SEPPIA_CHECK(false, "moe::down: unsupported MoE shape");
+    switch (shape.tile_spec()) {
+        case TileSpec::h2304_i1152_e128:
+            down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                       conv_hist_f32, nullptr, ws, facts, paths, stream);
+            return;
+        case TileSpec::h2048_i512_e256:
+            down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, nullptr, ws, facts, paths, stream);
+            return;
+        case TileSpec::unsupported:
+            SEPPIA_CHECK(false, "moe::down: unsupported MoE shape");
+            return;
     }
 }
 
@@ -370,14 +415,18 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
                const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
                Stream stream, const Shape& shape) {
-    if (shape.is_inkling_fast()) {
-        down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                   conv_hist_f32, tree_mask, ws, facts, paths, stream);
-    } else if (shape.is_qwen4()) {
-        down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                  conv_hist_f32, tree_mask, ws, facts, paths, stream);
-    } else {
-        SEPPIA_CHECK(false, "moe::down_tree: unsupported MoE shape");
+    switch (shape.tile_spec()) {
+        case TileSpec::h2304_i1152_e128:
+            down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                       conv_hist_f32, tree_mask, ws, facts, paths, stream);
+            return;
+        case TileSpec::h2048_i512_e256:
+            down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, tree_mask, ws, facts, paths, stream);
+            return;
+        case TileSpec::unsupported:
+            SEPPIA_CHECK(false, "moe::down_tree: unsupported MoE shape");
+            return;
     }
 }
 

@@ -1,4 +1,5 @@
 #include "models/qwen4/qwen4.h"
+#include "models/qwen4/mtp.h"
 #include "models/qwen4/qwen4_internal.h"
 
 #include "core/cuda/check.h"
@@ -60,6 +61,16 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
 
+    if (!cfg_.vision_disabled) {
+        std::optional<std::filesystem::path> vpath = cfg_.vision_path;
+        if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
+        if (vpath.has_value()) {
+            vision_ = std::make_unique<VisionEncoder>(*vpath, cfg_.facts,
+                                                      cfg_.profile.precision.paths,
+                                                      cfg_.profile.precision.vision, stream_.get());
+        }
+    }
+
     const gpu::Paths& paths = cfg_.profile.precision.paths;
     auto& ps = perf::state();
     ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
@@ -73,6 +84,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
     graphs_.clear();
+    vision_.reset();
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
     }
@@ -91,14 +103,28 @@ draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
     return sw;
 }
 
+bool Qwen4Runtime::has_native_mtp() const noexcept {
+    return weights_ != nullptr && weights_->has_mtp_tensors;
+}
+
+std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(
+    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+    if (!has_native_mtp()) return nullptr;
+    return make_mtp_drafter(*this, kind, settings, max_ctx_tokens);
+}
+
 void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
     graphs_.clear();
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
     num_taps_ = 0;
+    wants_raw_hc_ = false;
     if (drafter_ != nullptr && drafter_->has_taps()) {
         const std::span<const int> ids = drafter_->requested_tap_layers();
-        SEPPIA_CHECK(!ids.empty(), "qwen4::bind_drafter: tap drafter reported no target layers");
+        if (ids.empty()) {
+            wants_raw_hc_ = true;
+            return;
+        }
         for (std::size_t i = 0; i < ids.size(); ++i) {
             const int layer_id = ids[i];
             SEPPIA_CHECK(layer_id >= 0 && layer_id < model_.num_layers,
@@ -278,7 +304,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
         ArenaPack b;
         const std::size_t o_tok = b.add("tok", k_max_decode_m * sizeof(int32_t), k_align);
-        const std::size_t o_pos = b.add("pos", sizeof(int64_t), k_align);
+        const std::size_t o_pos = b.add("pos", 2 * sizeof(int64_t), k_align);
         const std::size_t o_emb =
             b.add("emb_stage", static_cast<std::size_t>(k_max_decode_m) * model_.hidden * 2, k_align);
         const std::size_t o_hc =
@@ -402,19 +428,29 @@ void Qwen4Runtime::allocate_scratch() {
     auto hc_state = mp.alloc<__nv_bfloat16>(chunk_cap, hc_dim);
     auto hc_norm = mp.alloc<__nv_bfloat16>(chunk_cap, hc_dim);
     if (num_taps_ > 0) (void)mp.alloc<uint16_t>(chunk_cap, num_taps_ * model_.hidden);
+    (void)mp.alloc<int32_t>(chunk_cap, 3);
     {
         auto sc = mp.scope();
         if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(chunk_cap, 1);
         (void)mp.alloc<__nv_bfloat16>(chunk_cap, model_.hidden);
     }
     bool hc_norm_valid = false;
+    bool hc_q8_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
-        run_layer(mp, il, hc_state, hc_norm, hc_norm_valid,
-                  next_layer_norm_w(il, model_.num_layers, false), 0, nullptr, true, false);
+        run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                  next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr, true,
+                  false, false, nullptr);
+    }
+    if (tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)] >= 0) {
+        bool dummy_q8 = false;
+        (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0, -1,
+                         dummy_q8);
     }
     {
         auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
-        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr);
+        bool dummy_q8 = false;
+        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr, false, false,
+                                  nullptr, 0, -1, dummy_q8);
         make_lm_head().forward(mp, final_h, {nullptr, 1, model_.vocab_size});
     }
     state_->prefill_scratch.resize(std::max(mp.total_bytes(), std::size_t{4096}));
@@ -424,6 +460,7 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     graphs_.clear();
     allocate_state(fitted_ctx_tokens);
     allocate_scratch();
+    resize_mtp_drafter_ctx(drafter_, fitted_ctx_tokens);
     reset_state();
     perf::state().decode_graph.hit(graphs_enabled_, "disabled by config", false);
     if (drafter_ != nullptr || cfg_.enable_spec) {
@@ -458,6 +495,7 @@ void Qwen4Runtime::reset_state() {
     }
     state_->token_history.clear();
     state_->cur_pos = 0;
+    state_->rope_pos_delta = 0;
 }
 
 std::size_t Qwen4Runtime::full_rows_bytes(int tokens) const noexcept {
@@ -498,6 +536,7 @@ void Qwen4Runtime::save_device_checkpoint() {
                                cudaMemcpyDeviceToDevice, stream_.get()));
     state_->ckpt_token_history = state_->token_history;
     state_->ckpt_pos = state_->cur_pos;
+    state_->ckpt_rope_pos_delta = state_->rope_pos_delta;
 }
 
 void Qwen4Runtime::restore_device_checkpoint() {
@@ -524,6 +563,7 @@ void Qwen4Runtime::restore_device_checkpoint() {
     }
     state_->token_history = state_->ckpt_token_history;
     state_->cur_pos = state_->ckpt_pos;
+    state_->rope_pos_delta = state_->ckpt_rope_pos_delta;
 }
 
 std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {

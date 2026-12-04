@@ -33,14 +33,15 @@ double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-int image_tile_tokens(const PromptImage& img) noexcept {
+int image_tile_tokens(const PromptImage& img, int tile_px) noexcept {
     if (img.height_px <= 0 || img.width_px <= 0) return 0;
-    const int rows = math::ceil_div(img.height_px, k_image_tile_px);
-    const int cols = math::ceil_div(img.width_px, k_image_tile_px);
+    const int step = tile_px > 0 ? tile_px : k_image_tile_px;
+    const int rows = math::ceil_div(img.height_px, step);
+    const int cols = math::ceil_div(img.width_px, step);
     return rows * cols;
 }
 
-void validate_prompt_images(const Prompt& prompt, bool has_vision) {
+void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) {
     if (!prompt.images.empty() && !has_vision) {
         throw std::invalid_argument("LiveEngine::generate: prompt has images but vision is disabled");
     }
@@ -53,7 +54,7 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision) {
                                    static_cast<std::size_t>(img.width_px) * 3) {
             throw std::invalid_argument("LiveEngine::generate: invalid prompt image dimensions");
         }
-        const int tokens = image_tile_tokens(img);
+        const int tokens = image_tile_tokens(img, tile_px);
         if (img.token_pos < end || static_cast<int64_t>(img.token_pos) + tokens > n) {
             throw std::invalid_argument("LiveEngine::generate: prompt images overlap or out of bounds");
         }
@@ -67,7 +68,7 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision) {
     }
     bool covered = negative_count == total_img_tokens;
     for (const PromptImage& img : prompt.images) {
-        const int tokens = image_tile_tokens(img);
+        const int tokens = image_tile_tokens(img, tile_px);
         for (int k = 0; covered && k < tokens; ++k) {
             covered = prompt.ids[static_cast<std::size_t>(img.token_pos + k)] < 0;
         }
@@ -108,28 +109,54 @@ class LiveEngine final : public Engine {
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
+        const bool has_dflash2_path =
+            resolved.options.drafter.weights_path.has_value() &&
+            dflash2::is_dflash2_checkpoint(*resolved.options.drafter.weights_path);
+        const bool has_native_mtp = runtime_->has_native_mtp();
         draft::Kind drafter_kind = resolved.profile.drafter;
         if (runtime_->family_name() != "inkling2" && !resolved.options.overrides.drafter) {
-            if (resolved.options.drafter.weights_path &&
-                dflash2::is_dflash2_checkpoint(*resolved.options.drafter.weights_path)) {
+            if (has_dflash2_path) {
                 drafter_kind = draft::Kind::dflash2;
-            } else if (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::hybrid) {
+            } else if (has_native_mtp) {
+                drafter_kind = draft::Kind::mtp;
+            } else if (drafter_kind == draft::Kind::dspark ||
+                       drafter_kind == draft::Kind::hybrid ||
+                       drafter_kind == draft::Kind::mtp) {
                 drafter_kind = draft::Kind::none;
             }
         }
         if (shared_weights.embed.data == nullptr &&
             (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::dflash2 ||
-             drafter_kind == draft::Kind::hybrid)) {
+             drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::hybrid)) {
             drafter_kind = draft::Kind::none;
         }
         draft::Settings draft_settings = resolved.options.drafter;
-        draft_settings.weight_format =
-            (resolved.profile.precision.dense == weights::DenseFormat::int8)
-                ? weights::DenseFormat::int8
-                : weights::DenseFormat::bf16;
-        drafter_ = draft::make(drafter_kind, draft_settings, facts,
-                               resolved.options.use_cuda_graphs, resolved.options.model_path,
-                               &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());
+        if (resolved.options.overrides.draft.has_value()) {
+            draft_settings.weight_format = *resolved.options.overrides.draft;
+        } else if (drafter_kind == draft::Kind::dflash2 ||
+                   (drafter_kind == draft::Kind::hybrid && has_dflash2_path)) {
+            draft_settings.weight_format =
+                (resolved.profile.precision.dense == weights::DenseFormat::bf16)
+                    ? weights::DenseFormat::bf16
+                    : weights::DenseFormat::int8;
+        } else {
+            draft_settings.weight_format =
+                (resolved.profile.precision.dense == weights::DenseFormat::int8)
+                    ? weights::DenseFormat::int8
+                    : weights::DenseFormat::bf16;
+        }
+        const bool use_native_mtp =
+            has_native_mtp &&
+            (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
+             (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
+        if (use_native_mtp) {
+            drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings,
+                                                     resolved.profile.ctx.tokens);
+        } else {
+            drafter_ = draft::make(drafter_kind, draft_settings, facts,
+                                   resolved.options.use_cuda_graphs, resolved.options.model_path,
+                                   &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());
+        }
         runtime_->bind_drafter(drafter_.get());
 
         runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
@@ -202,6 +229,7 @@ class LiveEngine final : public Engine {
     std::string_view model_id() const noexcept override { return model_id_; }
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
+    int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
 
     LiveStats live_stats() const override {
         LiveStats out;
@@ -223,7 +251,7 @@ class LiveEngine final : public Engine {
         if (max_new_tokens < 0) {
             throw std::invalid_argument("LiveEngine::generate: max_new_tokens must be non-negative");
         }
-        validate_prompt_images(prompt, runtime_->has_vision());
+        validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
 
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
         const int max_ctx = runtime_->max_ctx_tokens();

@@ -57,6 +57,7 @@ struct RuntimeConfig {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
+    bool vision_disabled = false;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
     gpu::Profile profile{};
@@ -105,11 +106,17 @@ class ModelRuntime {
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual kv::Format kv_format() const noexcept = 0;
     virtual bool has_vision() const noexcept = 0;
+    virtual int vision_tile_px() const noexcept { return 40; }
     virtual bool has_drafter() const noexcept = 0;
+    virtual bool has_native_mtp() const noexcept { return false; }
     virtual bool has_width(int m) const noexcept = 0;
     virtual std::span<const int> verify_widths() const noexcept = 0;
 
     virtual draft::SharedWeights shared_drafter_weights() const noexcept = 0;
+    virtual std::unique_ptr<draft::Drafter> make_native_drafter(
+        draft::Kind, const draft::Settings&, int) {
+        return nullptr;
+    }
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
     virtual void finalize_ctx_and_graphs(int fitted_ctx_tokens) = 0;
     virtual void reset_state() = 0;

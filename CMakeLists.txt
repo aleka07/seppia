@@ -411,11 +411,14 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_link(seppia_tier_cuda PUBLIC seppia_tier_host seppia_core_cuda)
 
   add_library(seppia_model_qwen4 STATIC
+    src/models/qwen4/mtp.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/qwen4_forward.cpp
     src/models/qwen4/qwen4_kernels.cu
     src/models/qwen4/qwen4_load.cpp
     src/models/qwen4/qwen4_spec.cpp
+    src/models/qwen4/vision.cpp
+    src/models/qwen4/kernels/vision/vision.cu
   )
   target_include_directories(seppia_model_qwen4 PUBLIC
     ${PROJECT_SOURCE_DIR}/include
@@ -563,6 +566,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 dflash2_kernels tests/l0/dflash2_kernels.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 kernels_draft_block tests/l0/kernels_draft_block.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_vision_vit tests/l0/kernels_vision_vit.cpp seppia_model_inkling2 seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_qwen4_vision tests/l0/kernels_qwen4_vision.cpp seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_bitlock tests/l0/kernels_bitlock.cpp seppia_kernels_dense seppia_kernels_moe seppia_kernels_attn seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp seppia_kernels_gdn seppia_gpu_cuda)
 
