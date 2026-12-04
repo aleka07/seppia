@@ -120,6 +120,9 @@ struct Weights {
     cuda::Heap heap;
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
+    std::vector<cuda::MappedHost> moe_mapped;
+    int moe_host_layers = 0;
+    std::size_t moe_host_bytes = 0;
     weights::Dense embed{};
     bool embed_on_host = false;
 
@@ -137,7 +140,6 @@ struct Weights {
 
 struct GraphKey {
     int m = 1;
-    int part = 0;
     bool snapshots = false;
     bool sparse_qsa = false;
     bool operator==(const GraphKey&) const noexcept = default;
@@ -213,6 +215,10 @@ struct State {
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
+
+    cuda::OwnedStream aux_stream;
+    cuda::Event fork_event;
+    cuda::Event join_event;
 
     cuda::OwnedStream ple_copy_stream;
     cuda::Event ple_ready_event;
@@ -400,10 +406,8 @@ class Qwen4Runtime final : public ModelRuntime {
                    const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
                    bool sparse_qsa, bool record_snapshots, uint16_t* taps_out) const;
 
-    void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots,
-                           bool sparse_qsa = true) const;
-    void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots,
-                           bool sparse_qsa = true) const;
+    void emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
+                          bool sparse_qsa = true) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void rollback_recurrent_to(int accepted_idx);
     void seal_step_all_layers(int m) const;

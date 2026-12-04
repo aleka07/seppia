@@ -13,7 +13,7 @@
 
 namespace seppia::cli {
 
-inline constexpr std::string_view k_version = "0.3.0";
+inline constexpr std::string_view k_version = "0.4.0";
 
 struct ArgError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
@@ -136,6 +136,8 @@ struct EngineFlags {
     std::string steer;
     double steer_scale = 1.0;
     std::string kv_host_budget;
+    std::string vram_budget;
+    std::string moe_host_mb;
     std::string kv_disk;
     std::string kv_disk_budget;
     int min_park_tokens = 256;
