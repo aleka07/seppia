@@ -106,7 +106,12 @@ class LiveEngine final : public Engine {
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
-        drafter_ = draft::make(resolved.profile.drafter, resolved.options.drafter, facts,
+        draft::Settings draft_settings = resolved.options.drafter;
+        draft_settings.weight_format =
+            (resolved.profile.precision.dense == weights::DenseFormat::int8)
+                ? weights::DenseFormat::int8
+                : weights::DenseFormat::bf16;
+        drafter_ = draft::make(resolved.profile.drafter, draft_settings, facts,
                                resolved.options.use_cuda_graphs, resolved.options.model_path,
                                &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());
         runtime_->bind_drafter(drafter_.get());
@@ -163,6 +168,7 @@ class LiveEngine final : public Engine {
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
         st.drafter = drafter_ ? drafter_->kind() : draft::Kind::none;
+        if (drafter_) st.drafter_label = std::string(drafter_->display_name());
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
