@@ -5,6 +5,7 @@
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
 #include "engine/host/options.h"
+#include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 
@@ -77,11 +78,12 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision) {
     }
 }
 
-std::string derive_model_id(edit::Kind edit_kind) {
+std::string derive_model_id(std::string_view family, edit::Kind edit_kind) {
+    const std::string base = (family == "qwen4") ? "qwen4-35b-a3b" : "inkling-2-mini";
     if (edit_kind == edit::Kind::ablation || edit_kind == edit::Kind::combined) {
-        return "inkling-2-mini-abliterated";
+        return base + "-abliterated";
     }
-    return "inkling-2-mini";
+    return base;
 }
 
 class LiveEngine final : public Engine {
@@ -106,23 +108,38 @@ class LiveEngine final : public Engine {
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
+        draft::Kind drafter_kind = resolved.profile.drafter;
+        if (runtime_->family_name() != "inkling2" && !resolved.options.overrides.drafter) {
+            if (resolved.options.drafter.weights_path &&
+                dflash2::is_dflash2_checkpoint(*resolved.options.drafter.weights_path)) {
+                drafter_kind = draft::Kind::dflash2;
+            } else if (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::hybrid) {
+                drafter_kind = draft::Kind::none;
+            }
+        }
+        if (shared_weights.embed.data == nullptr &&
+            (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::dflash2 ||
+             drafter_kind == draft::Kind::hybrid)) {
+            drafter_kind = draft::Kind::none;
+        }
         draft::Settings draft_settings = resolved.options.drafter;
         draft_settings.weight_format =
             (resolved.profile.precision.dense == weights::DenseFormat::int8)
                 ? weights::DenseFormat::int8
                 : weights::DenseFormat::bf16;
-        drafter_ = draft::make(resolved.profile.drafter, draft_settings, facts,
+        drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                resolved.options.use_cuda_graphs, resolved.options.model_path,
                                &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());
         runtime_->bind_drafter(drafter_.get());
 
-        runtime_->finalize_ctx_and_graphs(
-            fit_ctx_or_throw(resolved.profile, k_auto_fit_margin_bytes, "open_engine"));
+        runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
+            resolved.profile, k_auto_fit_margin_bytes, "open_engine", runtime_->config()));
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
-        precision.w13_expert = resolved_policy.w13_expert[0];
-        precision.w2_expert = resolved_policy.w2_expert[0];
+        if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
+        if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
+        precision.kv = runtime_->kv_format();
         kv_format_ = precision.kv;
 
         tier::Fingerprint fp{};
@@ -150,7 +167,7 @@ class LiveEngine final : public Engine {
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-        model_id_ = derive_model_id(runtime_->edit_plan().kind);
+        model_id_ = derive_model_id(runtime_->family_name(), runtime_->edit_plan().kind);
 
         LiveStats st{};
         st.model_id = model_id_;
@@ -163,7 +180,7 @@ class LiveEngine final : public Engine {
         st.precision_name = gpu::describe(precision);
         st.dense_summary = weights::summarize(resolved_policy);
         st.kv_format = kv_format_;
-        st.kv_bytes = kv::total_bytes(kv_format_, runtime_->max_ctx_tokens());
+        st.kv_bytes = kv::total_bytes(kv_format_, runtime_->max_ctx_tokens(), runtime_->config());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
