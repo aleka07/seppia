@@ -11,7 +11,7 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why seppia</b></a> | <a href="#run-qwen4-35b-a3b-in-60-seconds"><b>Quickstart &amp; 1M Context</b></a> | <a href="#qwen4-n-gram-table-ple-000-gib-vram"><b>0 GB VRAM N-Gram</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#build"><b>Build</b></a> | <a href="#documentation"><b>Docs</b></a> |
+| <a href="#about"><b>Why seppia</b></a> | <a href="#run-1m-context-in-60-seconds"><b>1M Context Quickstart</b></a> | <a href="#how-1m-context-fits-in-24-gib"><b>How 1M Fits in 24 GiB</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#build"><b>Build</b></a> | <a href="#references--credits"><b>References</b></a> |
 </p>
 
 ---
@@ -23,7 +23,9 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini
 
 **You should not need a $30,000 datacenter GPU or a Python stack to run frontier MoEs at hardware speed.**
 
-`seppia` is a zero-Python, single-binary C++20 and CUDA inference engine for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini). It fits **1,048,576 (1M) native context** on a single 24 GiB GPU with [SealKV](https://arxiv.org/abs/2612.02036), streams Qwen4's 20B n-gram table from host RAM at **0.00 GiB VRAM**, accelerates decoding with native [DFlash2](https://github.com/z-lab/dflash) and [DSpark](https://arxiv.org/abs/2607.05147), and ships an OpenAI-compatible server with a built-in chat UI. Native Linux and Windows builds for RTX 3090 (`sm_86`), RTX 4090 (`sm_89`), and Blackwell (`sm_120a`). Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
+`seppia` is a single-binary C++20 and CUDA inference engine for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini). It holds 1,048,576 native context tokens on one 24 GiB GPU with [SealKV](https://arxiv.org/abs/2612.02036) trellis-coded KV compression and streams Qwen4's 20.5B n-gram table from host RAM at `0.00 GiB` VRAM. Native [DFlash2](https://github.com/z-lab/dflash) and [DSpark](https://arxiv.org/abs/2607.05147) drafters accelerate decoding behind an OpenAI-compatible HTTP server and built-in chat UI.
+
+Native Linux and Windows builds target RTX 3090 `sm_86`, RTX 4090 `sm_89`, and Blackwell `sm_120a`. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
 <p align="center">
   <img alt="seppia streaming Inkling-2-Mini at 455.5 tok/s in 1x real-time on RTX 4090" src="docs/assets/seppia-demo-455tps.gif" width="100%">
@@ -35,52 +37,39 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini
 
 ---
 
-## Run Qwen4-35B-A3B in 60 Seconds
+## Run 1M Context in 60 Seconds
 
-### 1. Build (or grab a [Release binary](https://github.com/sfumato-ai/seppia/releases))
+### 1. Build or grab a [Release binary](https://github.com/sfumato-ai/seppia/releases)
 
-Requires CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+ (`12.8+` for Blackwell `sm_120a`).
+Requires CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+. Blackwell `sm_120a` requires CUDA 12.8+.
 
 ```bash
 git clone https://github.com/sfumato-ai/seppia.git && cd seppia
 cmake --preset sm89 && cmake --build --preset sm89 -j   # presets: sm86 (3090), sm89 (4090), sm120 (5090/PRO 6000)
 ```
 
-### 2. Download weights + optional `DFlash2` drafter
+### 2. Download Qwen4-35B-A3B and optional `DFlash2` drafter
 
-- **Model (`31 GB` on disk = `20 GB` weights + `11 GB` n-gram table):** [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
-- **`DFlash2` speculative drafter (`754 MB`, optional):** [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+Pull `UD-IQ4_XS` from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and the optional 754 MB drafter from [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). The checkpoint takes 31 GB on disk: 20 GB of weights in shard 1 and 11 GB for the n-gram table in shard 2.
 
 ```bash
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-IQ4_XS*" --local-dir ./Qwen4-35B-A3B/UD-IQ4_XS
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B/DFlash2
 ```
 
-### 3. Run
+### 3. Serve 1M (`1,048,576`) context on one 24 GiB GPU
 
-*(Swap `sm89` for `sm86` on RTX 3090 or `sm120` on Blackwell.)*
-
-**1M (`1,048,576`) native context on one 24 GiB GPU — plain (`22.0 GiB` VRAM):**
+Swap `sm89` for `sm86` on RTX 3090 or `sm120` on Blackwell. Both commands enable 2-bit [SealKV](https://arxiv.org/abs/2612.02036) via `--quant kv=seal2` so the full 1M context fits in 24 GiB VRAM.
 
 ```bash
-./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter none --quant kv=seal2 --embed-host --ctx 1048576 --port 8003
-```
-
-**1M (`1,048,576`) native context + `DFlash2` speculative decoding (`23.0 GiB` VRAM):**
-
-```bash
+# 1M context + DFlash2 speculative decoding (23.0 GiB VRAM)
 ./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
   --quant kv=seal2 --embed-host --ctx 1048576 --port 8003
-```
 
-**Fast `262K` context + `DFlash2` (`19.9 GiB` VRAM, extra headroom):**
-
-```bash
+# 1M context, plain decode (22.0 GiB VRAM)
 ./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=seal2 --embed-host --ctx 262144 --port 8003
+  --drafter none --quant kv=seal2 --embed-host --ctx 1048576 --port 8003
 ```
 
 Open `http://127.0.0.1:8003` for the built-in chat UI or point any OpenAI-compatible client at `http://127.0.0.1:8003/v1`.
@@ -90,38 +79,49 @@ Open `http://127.0.0.1:8003` for the built-in chat UI or point any OpenAI-compat
 ```bash
 hf download thinkingmachines/Inkling-2-Mini --local-dir ./Inkling-2-Mini
 
-# Native DSpark + SealKV (512K context, 18.7 GiB VRAM)
-./build/sm89/seppia serve ./Inkling-2-Mini --drafter hybrid --quant kv=seal2,dense=int8 --ctx 524288 --port 8003
+# 1M context + Hybrid DSpark (22.4 GiB VRAM)
+./build/sm89/seppia serve ./Inkling-2-Mini \
+  --drafter hybrid --quant kv=seal2,dense=int8,vision=int8 --ctx 1048576 --port 8003
 
-# DFlash2 drafter (262K context, 18.9 GiB VRAM)
-./build/sm89/seppia serve ./Inkling-2-Mini --drafter dflash2 --drafter-path ./Inkling-2-Mini-DFlash2 \
-  --quant kv=seal2,dense=int8 --ctx 262144 --port 8003
+# 512K context, plain decode (19.5 GiB VRAM)
+./build/sm89/seppia serve ./Inkling-2-Mini \
+  --drafter none --quant kv=seal2,dense=int8 --ctx 524288 --port 8003
 ```
 
 ---
 
-## Qwen4 N-Gram Table (PLE): `0.00 GiB` VRAM
+## How 1M Context Fits in 24 GiB
 
-Qwen4-35B-A3B ships with a **20.5B-parameter per-layer n-gram embedding table** (`11 GB` in shard 2).
+### 0.00 GiB VRAM N-Gram Table (PLE)
 
-- **VRAM:** `0.00 GiB`. It stays off the GPU completely.
-- **Host RAM:** `~11 GB` of system RAM via read-only hugepage `mmap` with zero startup copy. Active rows stream over PCIe overlapped behind layer 0 (`0.005 ms` GPU cost).
-- **Setup:** Automatic. Keep `00001-of-00002.gguf` and `00002-of-00002.gguf` in the same folder and pass shard 1 to `seppia`. To load shard 2 from another path, pass `--ple-path /path/to/ple.gguf`.
+Qwen4-35B-A3B stores a 20.5B-parameter per-layer n-gram embedding table in shard 2. `seppia` maps that 11 GB file into host RAM via read-only hugepage `mmap` with zero startup copy and `0.00 GiB` GPU VRAM. Active rows stream over PCIe overlapped behind layer 0 at `0.005 ms` GPU cost. Keep `00001-of-00002.gguf` and `00002-of-00002.gguf` in the same folder and pass shard 1 to `seppia`; if shard 2 sits elsewhere, pass `--ple-path /path/to/ple.gguf`.
+
+### KV Cache Formats
+
+Uncompressed KV caches overflow a 24 GiB card well before 1M tokens. `seppia` implements [TurboQuant](https://arxiv.org/abs/2504.19874) and trellis-coded [SealKV](https://arxiv.org/abs/2612.02036) in zero-spill CUDA kernels; `seal2` packs 1M full-attention KV tokens on Inkling-2-Mini into `4.82 GiB` with zero speculative verification violations. Full scaling curves and algorithm details live in [docs/sealkv.md](docs/sealkv.md).
+
+| Format | Bits / Val | KV VRAM @ 1M | 4K Mean KL ↓ | Top-1 Match ↑ | Spec Violations |
+|---|---:|---:|---:|---:|---:|
+| `k8v4` | 6.06 | 12.13 GiB | 0.003474 | 94.12% | — |
+| `tq4` | 4.06 | 8.13 GiB | 0.002057 | 97.06% | 1 |
+| `tq3` | 3.06 | 6.13 GiB | 0.011500 | 97.06% | 2 |
+| `seal4` | 4.41 | 8.82 GiB | 0.001062 | 100.00% | 0 |
+| `seal3` | 3.41 | 6.82 GiB | 0.002047 | 97.06% | 0 |
+| **`seal2`** | **2.41** | **4.82 GiB** | **0.004645** | **97.06%** | **0** |
+
+*Measured on Inkling-2-Mini against unquantized BF16 with `dense=int8`. Lower Mean KL stays closer to BF16 logits; higher Top-1 Match agrees more often on the greedy token; Spec Violations counts speculative verify mismatches against BF16, where `0` is exact.*
 
 ---
 
 ## Benchmarks
 
-- **Dataset:** [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench) (`v3.3`)
-- **Runner code:** [`src/cli/bench.cpp`](src/cli/bench.cpp) and [`src/cli/bench_suite.cpp`](src/cli/bench_suite.cpp) — reproduce with `./build/sm89/seppia bench MODEL --suite short` or `--suite code`
+All numbers come from [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench) `v3.3`, executed by [`src/cli/bench.cpp`](src/cli/bench.cpp) and [`src/cli/bench_suite.cpp`](src/cli/bench_suite.cpp). Reproduce any suite with `./build/sm89/seppia bench MODEL --suite short` or `--suite code`.
 
 <p align="center">
   <img src="docs/assets/fig_seppia_vs_sglang.png" alt="seppia on 1x RTX 4090 vs SGLang on 1x H200 and Qwen4 1M Native Context" width="100%">
 </p>
 
-All `seppia` runs below were measured on idle local **RTX 4090 (`24 GiB`, `sm_89`)** and **RTX 3090 (`24 GiB`, `sm_86`, `300 W`)** GPUs with `tokens=256`, `temperature=0.0`, `kv=seal2`, and CUDA Graphs enabled.
-
-*Metric key: **tok/s** = decode throughput in tokens per second (higher is better); values in parentheses are accepted tokens per verify step (**tok/verify**, higher is better).*
+Runs below were measured on idle local RTX 4090 `sm_89` and RTX 3090 `sm_86` 300 W GPUs with `tokens=256`, `temperature=0.0`, `kv=seal2`, and CUDA Graphs enabled. Throughput is decode speed in **tok/s** where higher is better; values in parentheses show accepted tokens per verify step (**tok/verify**, higher is better).
 
 ### Qwen4-35B-A3B (`UD-IQ4_XS`, `kv=seal2`, `--embed-host`, `0.00 GiB` N-Gram VRAM)
 
@@ -133,7 +133,7 @@ All `seppia` runs below were measured on idle local **RTX 4090 (`24 GiB`, `sm_89
 | `DFlash2` (`--effort none`) | 19.9 GiB | 9.2 s | 154.9 tok/s (1.90) | 173.6 tok/s (2.25) | **280.7 tok/s** (3.60) | **307.3 tok/s** (3.86) |
 | `DFlash2` (`--effort low`) | 19.9 GiB | 9.7 s | **185.2 tok/s** (2.28) | 177.7 tok/s (2.22) | — | **338.9 tok/s** (4.23) |
 
-With `--ctx 1048576` (QSA sparse prefill + `seal2`), `seppia` boots in `7.8 s` using `22.0 GiB` VRAM (`23.0 GiB` with `DFlash2`), passes **`2/2` needle recall** at `1,009,499` and `1,009,494` tokens (`25%` and `75%` depth), and decodes at **`97.5–100.9 tok/s`** at full 1M depth.
+At `--ctx 1048576` with QSA sparse prefill and `seal2`, RTX 4090 boots in 7.8 s at `22.0 GiB` VRAM, or `23.0 GiB` with `DFlash2`. It passes `2/2` needle recall at 1,009,499 tokens at 25% depth and 1,009,494 tokens at 75% depth, decoding at `97.5–100.9 tok/s` at full 1M depth.
 
 #### RTX 3090 (24 GiB, 300 W)
 
@@ -142,7 +142,7 @@ With `--ctx 1048576` (QSA sparse prefill + `seal2`), `seppia` boots in `7.8 s` u
 | Plain (`--drafter none`) | 19.2 GiB | 4.8 s | **123.3 tok/s** | **122.1 tok/s** | 121.0 tok/s | 120.5 tok/s |
 | `DFlash2` (`--effort none`) | 20.2 GiB | 5.0 s | 71.8 tok/s (1.91) | 80.1 tok/s (2.26) | **129.0 tok/s** (3.53) | **130.7 tok/s** (3.59) |
 
-At `--ctx 1048576`, RTX 3090 boots in `4.8 s` using `22.4 GiB` VRAM (`118.5–122.3 tok/s` short-prompt decode).
+At `--ctx 1048576`, RTX 3090 boots in 4.8 s at `22.4 GiB` VRAM and decodes short prompts at `118.5–122.3 tok/s`.
 
 ### Inkling-2-Mini (`NVFP4 + MXFP8`, `kv=seal2,dense=int8`, `ctx=262,144`)
 
@@ -161,7 +161,7 @@ At `--ctx 1048576`, RTX 3090 boots in `4.8 s` using `22.4 GiB` VRAM (`118.5–12
 | Plain (`--drafter none`) | 18.6 GiB | 17.1 s | 162.7 tok/s | 161.1 tok/s | 159.2 tok/s | 159.5 tok/s |
 | `DSpark` (`--drafter hybrid`) | 19.0 GiB | 8.5 s | **198.6 tok/s** (1.85) | **237.2 tok/s** (2.55) | **241.0 tok/s** (2.50) | **255.4 tok/s** (2.80) |
 
-On RTX 4090, `Inkling-2-Mini` with `seal2` + Hybrid `DSpark` + `int8` Vision fits `1,048,576` tokens in `22.4 GiB` (`108.5 tok/s` at 802K depth), and plain `seal2` reaches **`1,400,000`** tokens in `23.4 GiB`. See [docs/sealkv.md](docs/sealkv.md) for full curves and KL fidelity tables.
+On RTX 4090, `seal2` with Hybrid `DSpark` and `int8` vision holds 1,048,576 tokens in `22.4 GiB` VRAM and decodes at `108.5 tok/s` at 802K depth. Plain `seal2` reaches 1,400,000 tokens in `23.4 GiB` VRAM; see [docs/sealkv.md](docs/sealkv.md) for full depth curves.
 
 ---
 
@@ -174,16 +174,70 @@ cmake --workflow --preset cpu-tests                    # CPU unit tests, no GPU 
 
 Every `sm_86` and `sm_89` kernel is verified at zero register spills (`STACK:0 LOCAL:0`) via `cuobjdump`.
 
-CLI commands: `seppia serve`, `seppia bench`, `seppia validate`, and `seppia suffix-build`. Run `seppia <cmd> --help` for full quantization, KV parking, NVMe spill, and vision streaming flags.
+CLI subcommands: `seppia serve`, `seppia bench`, `seppia validate`, and `seppia suffix-build`. Run `seppia <cmd> --help` for quantization, KV parking, NVMe spill, and vision streaming flags.
 
-## Documentation
+Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [SealKV Benchmarks](docs/sealkv.md) · [Roofline Ceilings](docs/ceilings.md) · [Perf Engineering](docs/PERF_ENGINEERING.md) · [Coding Style](docs/CODING_STYLE.md)
 
-- [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [SealKV Benchmarks](docs/sealkv.md) · [Roofline Ceilings](docs/ceilings.md) · [Perf Engineering](docs/PERF_ENGINEERING.md) · [Coding Style](docs/CODING_STYLE.md)
+---
 
-## References
+## References & Credits
 
-- [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
-- [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [DFlash2](https://github.com/z-lab/dflash) · [DSpark](https://arxiv.org/abs/2607.05147) · [SuffixDecoding](https://arxiv.org/abs/2411.04975)
-- [SealKV](https://arxiv.org/abs/2612.02036) · [TurboQuant](https://arxiv.org/abs/2504.19874) · [FlashAttention-2](https://arxiv.org/abs/2307.08691) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [llm-serving-bench](https://huggingface.co/datasets/Francesco/llm-serving-bench) · [tela](https://github.com/sfumato-ai/tela)
+### Models & Checkpoints
+
+| Work | Link | Role in `seppia` |
+|---|---|---|
+| Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Target hybrid MoE + PLE + QSA architecture |
+| Unsloth GGUF | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | Quantized `UD-IQ4_XS` weights and host-mapped PLE shard |
+| RadixArk DFlash2 | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | Pretrained block-diffusion speculative drafter for Qwen4 |
+| Inkling-2-Mini | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Target looped MoE + multimodal ViT architecture |
+| tela | [sfumato-ai/tela](https://github.com/sfumato-ai/tela) | Sibling bare-metal C++20/CUDA engine for MiniMax-H3 |
+
+### Attention & KV Compression
+
+| Work | Link | Role in `seppia` |
+|---|---|---|
+| SealKV | [arXiv:2612.02036](https://arxiv.org/abs/2612.02036) | CPTC `L=10` trellis-coded 2–4 bit KV compression enabling 1M context |
+| TurboQuant | [arXiv:2504.19874](https://arxiv.org/abs/2504.19874) | Hadamard-rotated 3-bit and 4-bit KV cache formats |
+| FlashAttention-2 | [arXiv:2307.08691](https://arxiv.org/abs/2307.08691) | Online-softmax tiled attention for prefill and verification |
+| FlashDecoding | [Stanford CRFM](https://crfm.stanford.edu/2023/10/12/flashdecoding.html) | Split-K long-context decode parallelization across SMs |
+| Gated DeltaNet | [arXiv:2412.06464](https://arxiv.org/abs/2412.06464) | Linear-attention recurrence design in hybrid attention layers |
+| Hyper-Connections | [arXiv:2409.19606](https://arxiv.org/abs/2409.19606) | Multi-stream residual routing in modern transformer blocks |
+| Native Sparse Attention | [arXiv:2502.11089](https://arxiv.org/abs/2502.11089) | Hardware-aligned block-sparse long-context attention design |
+
+### Speculative Decoding
+
+| Work | Link | Role in `seppia` |
+|---|---|---|
+| DFlash & DFlash2 | [arXiv:2602.06036](https://arxiv.org/abs/2602.06036) · [z-lab/dflash](https://github.com/z-lab/dflash) | Parallel block-diffusion speculative drafter |
+| DSpark | [arXiv:2607.05147](https://arxiv.org/abs/2607.05147) | Native lightweight drafter for Inkling-2-Mini |
+| SuffixDecoding | [arXiv:2411.04975](https://arxiv.org/abs/2411.04975) | Model-free suffix-tree drafting and hybrid speculation |
+| Speculative Decoding | [arXiv:2211.17192](https://arxiv.org/abs/2211.17192) | Exact rejection-sampling verification (Leviathan et al.) |
+| EAGLE-3 | [arXiv:2503.01840](https://arxiv.org/abs/2503.01840) | Multi-layer feature fusion for speculative draft heads |
+| SpecForge | [sgl-project/SpecForge](https://github.com/sgl-project/SpecForge) | Open speculative drafter training ecosystem |
+
+### MoE, Quantization & GPU Systems
+
+| Work | Link | Role in `seppia` |
+|---|---|---|
+| SGLang | [sgl-project/sglang](https://github.com/sgl-project/sglang) · [arXiv:2312.07104](https://arxiv.org/abs/2312.07104) | Serving baseline and RadixAttention prefix-caching reference |
+| llama.cpp | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | GGUF v3 container spec, K/IQ quantization layouts, Jinja runtime |
+| ik_llama.cpp | [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) | Low-bit GGUF quantization formats and consumer-GPU MoE ideas |
+| Strata | [Niko1221/Strata](https://github.com/Niko1221/Strata) | Consumer-GPU MoE tiering and host-RAM streaming inspiration |
+| CUTLASS | [NVIDIA/cutlass](https://github.com/NVIDIA/cutlass) | Tensor Core MMA layouts, swizzling, and warp-specialized patterns |
+| FlashInfer | [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer) · [arXiv:2501.01005](https://arxiv.org/abs/2501.01005) | Split-K attention scheduling and writethrough merge patterns |
+| Marlin | [IST-DASLab/marlin](https://github.com/IST-DASLab/marlin) · [arXiv:2408.11743](https://arxiv.org/abs/2408.11743) | Register-level INT4/FP4 weight unpacking into Tensor Core fragments |
+| Stream-K | [arXiv:2301.03598](https://arxiv.org/abs/2301.03598) | Work-centric persistent GEMM scheduling across SMs |
+| OCP Microscaling (MX) | [OCP MX v1.0 Spec](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf) | Block-scaled MXFP8 and FP4 tensor formats |
+| vLLM | [vllm-project/vllm](https://github.com/vllm-project/vllm) · [arXiv:2309.06180](https://arxiv.org/abs/2309.06180) | Paged KV management and serving systems reference |
+
+### Benchmarks & Libraries
+
+| Work | Link | Role in `seppia` |
+|---|---|---|
+| llm-serving-bench | [Francesco/llm-serving-bench](https://huggingface.co/datasets/Francesco/llm-serving-bench) | Reproducible `v3.3` multi-domain throughput benchmark suite |
+| HumanEval | [arXiv:2107.03374](https://arxiv.org/abs/2107.03374) | Code generation prompts in the `code` suite |
+| MATH & MATH-500 | [arXiv:2103.03874](https://arxiv.org/abs/2103.03874) · [HuggingFaceH4/MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500) | Math reasoning benchmark suite |
+| MT-Bench | [arXiv:2306.05685](https://arxiv.org/abs/2306.05685) | Multi-turn chat prompts in the `mt_bench` suite |
+| Vendored C/C++ | [stb_image](https://github.com/nothings/stb) · [cpp-httplib](https://github.com/yhirose/cpp-httplib) · [nlohmann/json](https://github.com/nlohmann/json) · [spdlog](https://github.com/gabime/spdlog) · [utf8proc](https://github.com/JuliaStrings/utf8proc) · [libwebp](https://github.com/webmproject/libwebp) | Zero-external-dependency HTTP, JSON, logging, UTF-8, and image decoding |
 
 Built by Sfumato AI at [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia).
