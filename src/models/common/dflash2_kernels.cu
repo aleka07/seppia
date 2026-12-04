@@ -598,6 +598,170 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
     }
 }
 
+template <int M, int ChunksPerStep, seppia::kernels::l2::Evict Evict>
+__global__ void __launch_bounds__(ChunksPerStep * 128, (ChunksPerStep == 2) ? 4 : 8)
+q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
+                            int cols, int valid_vocab, int top_k, const int32_t* __restrict__ q8_qs,
+                            const float* __restrict__ q8_d, float* __restrict__ stage_vals,
+                            int32_t* __restrict__ stage_ids) {
+    static_assert(ChunksPerStep == 1 || ChunksPerStep == 2);
+    constexpr int k_warps = ChunksPerStep * 4;
+    constexpr int k_threads = k_warps * 32;
+    constexpr int k_tile_rows = 16;
+    constexpr int k_step_bytes =
+        ChunksPerStep * static_cast<int>(sizeof(seppia::kernels::BlockQ6_K));
+    constexpr int k_u4_row = (k_step_bytes + 14 + 15) / 16;
+    // Stride 15 (60 u32 = 28 mod 32) or 29 (116 u32 = 20 mod 32) avoids bank conflicts across rg=0..7.
+    constexpr int k_stride = k_u4_row + 1;
+
+    union TileSmem {
+        struct {
+            uint4 raw[2][k_tile_rows][k_stride];
+            uint8_t off[2][k_tile_rows];
+        } q;
+        float red[k_warps][M][17];
+    };
+    __shared__ TileSmem sm;
+    __shared__ float sm_vals[M][k_max_top_k];
+    __shared__ int32_t sm_ids[M][k_max_top_k];
+    __shared__ float sm_kth_val[M];
+    __shared__ int32_t sm_kth_id[M];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < M * top_k; i += k_threads) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        sm_vals[pm][pk] = -INFINITY;
+        sm_ids[pm][pk] = 0x7FFFFFFF;
+    }
+    if (tid < M) {
+        sm_kth_val[tid] = -INFINITY;
+        sm_kth_id[tid] = 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int cip = (ChunksPerStep == 2) ? (warp >> 2) : 0;
+    const int lw = warp & 3;
+    const int half = lw >> 1;
+    const int q = lw & 1;
+
+    const int nblocks = cols >> 5;
+    const int nchunks = cols >> 8;
+    const int nsteps = nchunks / ChunksPerStep;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(nchunks) * sizeof(seppia::kernels::BlockQ6_K);
+    const std::uintptr_t w_base = reinterpret_cast<std::uintptr_t>(w_data);
+    const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
+
+    const int r_a = tid / k_u4_row;
+    const int o_a = tid - r_a * k_u4_row;
+    const int idx_b = tid + k_threads;
+    const bool has_b = idx_b < k_tile_rows * k_u4_row;
+    const int r_b = has_b ? (idx_b / k_u4_row) : 0;
+    const int o_b = has_b ? (idx_b - r_b * k_u4_row) : 0;
+
+    auto load_xd = [&](int mi, int blk) { return __ldg(q8_d + mi * nblocks + blk); };
+
+    const int stride = static_cast<int>(gridDim.x) * k_tile_rows;
+    for (int r0 = static_cast<int>(blockIdx.x) * k_tile_rows; r0 < valid_vocab; r0 += stride) {
+        const int row_a = r0 + r_a;
+        const int phys_a =
+            (row_a < valid_vocab) ? ((row_map != nullptr) ? __ldg(row_map + row_a) : row_a) : 0;
+        const int row_b = r0 + r_b;
+        const int phys_b = (has_b && row_b < valid_vocab)
+                               ? ((row_map != nullptr) ? __ldg(row_map + row_b) : row_b)
+                               : 0;
+        const std::uintptr_t base_a = w_base + static_cast<std::size_t>(phys_a) * row_bytes;
+        const std::uintptr_t base_b = w_base + static_cast<std::size_t>(phys_b) * row_bytes;
+
+        auto issue_stage = [&](int step, int st) {
+            const std::size_t step_off = static_cast<std::size_t>(step) * k_step_bytes;
+            seppia::kernels::dense::detail::cp_async16_slice<Evict>(
+                &sm.q.raw[st][r_a][o_a], &sm.q.off[st][r_a], base_a + step_off, k_step_bytes, o_a,
+                wpol);
+            if (has_b) {
+                seppia::kernels::dense::detail::cp_async16_slice<Evict>(
+                    &sm.q.raw[st][r_b][o_b], &sm.q.off[st][r_b], base_b + step_off, k_step_bytes,
+                    o_b, wpol);
+            }
+            seppia::kernels::cp_async_commit();
+        };
+
+        if (nsteps > 0) issue_stage(0, 0);
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int step = 0; step < nsteps; ++step) {
+            const int st = step & 1;
+            if (step + 1 < nsteps) {
+                issue_stage(step + 1, st ^ 1);
+                seppia::kernels::cp_async_wait<1>();
+            } else {
+                seppia::kernels::cp_async_wait<0>();
+            }
+            __syncthreads();
+
+            const uint8_t* pa = reinterpret_cast<const uint8_t*>(sm.q.raw[st][rg]) +
+                                sm.q.off[st][rg] + cip * sizeof(seppia::kernels::BlockQ6_K);
+            const uint8_t* pb = reinterpret_cast<const uint8_t*>(sm.q.raw[st][rg + 8]) +
+                                sm.q.off[st][rg + 8] + cip * sizeof(seppia::kernels::BlockQ6_K);
+            const int blk_base = (step * ChunksPerStep + cip) << 3;
+            seppia::kernels::dense::mma_q6k_smem_block<M>(pa, pb, half, q, rg, t, nblocks, blk_base,
+                                                          q8_qs, load_xd, acc);
+            if (step + 2 < nsteps) __syncthreads();
+        }
+
+        const float sum = seppia::kernels::dense::mma_cpasync_reduce_row<M, k_warps>(
+            sm.red, acc, tid, warp, rg, t, r0, valid_vocab);
+        const int pm = tid >> 4;
+        const int pr = tid & 15;
+        float v = -INFINITY;
+        bool pass = false;
+        if (pm < M && (r0 + pr) < valid_vocab) {
+            v = __bfloat162float(__float2bfloat16_rn(sum));
+            pass = seppia::kernels::common::topk_better(v, r0 + pr, sm_kth_val[pm], sm_kth_id[pm]);
+        }
+        const uint32_t warp_mask = __ballot_sync(0xFFFFFFFFu, pass);
+        if (warp_mask != 0u) {
+            if (pm < M) sm.red[0][pm][pr] = v;
+            __syncwarp();
+            if (pr == 0 && pm < M) {
+                uint32_t mm = (lane == 0) ? (warp_mask & 0xFFFFu) : (warp_mask >> 16);
+                while (mm != 0u) {
+                    const int ri = __ffs(static_cast<int>(mm)) - 1;
+                    mm &= (mm - 1u);
+                    const float cv = sm.red[0][pm][ri];
+                    const int cid = r0 + ri;
+                    if (seppia::kernels::common::topk_better(cv, cid, sm_kth_val[pm],
+                                                             sm_kth_id[pm])) {
+                        seppia::kernels::common::insert_topk_smem(sm_vals[pm], sm_ids[pm], top_k,
+                                                                  cv, cid);
+                        sm_kth_val[pm] = sm_vals[pm][top_k - 1];
+                        sm_kth_id[pm] = sm_ids[pm][top_k - 1];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int n_blocks = static_cast<int>(gridDim.x);
+    const int blk = static_cast<int>(blockIdx.x);
+    for (int i = tid; i < M * top_k; i += k_threads) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        const std::size_t out_idx =
+            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_blocks) +
+             static_cast<std::size_t>(blk)) *
+                static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(pk);
+        stage_vals[out_idx] = sm_vals[pm][pk];
+        stage_ids[out_idx] = sm_ids[pm][pk];
+    }
+}
+
 __global__ void __launch_bounds__(256)
 grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
                              const __nv_bfloat16* __restrict__ delta,
@@ -2039,6 +2203,19 @@ bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexce
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u);
 }
 
+template <int MM, int Chunks>
+void launch_q6k_topk_cpasync(dim3 grid, cudaStream_t stream, const uint8_t* w_bytes,
+                             const int32_t* row_map, int k, int valid_vocab, int top_k,
+                             const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
+                             int32_t* stage_ids) {
+    auto fn = q6k_topk_mma_cpasync_kernel<MM, Chunks, seppia::kernels::l2::Evict::first>;
+    static const cudaError_t carve =
+        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    CUDA_CHECK(carve);
+    fn<<<grid, Chunks * 128, 0, stream>>>(w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                          q8_d_ws, stage_vals, stage_ids);
+}
+
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
                       float* stage_vals, int32_t* stage_ids, Stream stream) {
@@ -2057,12 +2234,22 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
     const int n_blocks = q6k_topk_blocks(valid_vocab);
     const dim3 grid(static_cast<unsigned>(n_blocks));
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w_bytes) & 15u) == 0u;
+    const int nchunks = k >> 8;
     auto launch = [&](auto mc) {
         constexpr int MM = std::decay_t<decltype(mc)>::value;
         if constexpr (MM >= 4) {
-            q6k_topk_mma_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 128, 0, stream>>>(
-                w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
-                stage_ids);
+            if (aligned16 && (nchunks & 1) == 0 && nchunks >= 2) {
+                launch_q6k_topk_cpasync<MM, 2>(grid, stream, w_bytes, w.row_map, k, valid_vocab,
+                                               top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
+            } else if (aligned16) {
+                launch_q6k_topk_cpasync<MM, 1>(grid, stream, w_bytes, w.row_map, k, valid_vocab,
+                                               top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
+            } else {
+                q6k_topk_mma_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 128, 0, stream>>>(
+                    w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
+                    stage_ids);
+            }
         } else {
             q6k_topk_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 256, 0, stream>>>(
                 w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
