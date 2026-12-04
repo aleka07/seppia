@@ -19,6 +19,14 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 > [!WARNING]
 > **Super early beta.** `seppia` is under active development. Expect rough edges and breaking CLI changes.
 
+<p align="center">
+  <b>Anthropic has banned us for developing this, so we are now using Gemini Neon.</b>
+</p>
+
+<p align="center">
+  <img alt="Anthropic account ban email" src="docs/assets/anthropic-ban.jpeg" width="320">
+</p>
+
 ## About
 
 **You should not need a $30,000 datacenter GPU or a Python stack to run frontier MoEs at hardware speed.**
