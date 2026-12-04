@@ -3,11 +3,11 @@
 #include "core/host/check.h"
 #include "core/host/checkpoint.h"
 #include "core/host/convert.h"
-#include "core/host/math.h"
 #include "kernels/dense/dense.h"
 #include "models/inkling2/weights.h"
 #include "core/host/log.h"
 #include "models/inkling2/name_map.h"
+#include "models/common/host_stage.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/qcache.h"
 
@@ -115,22 +115,22 @@ class Loader {
         return bundle_.read_f32(tensor_name(role, layer));
     }
 
+    ~Loader() noexcept {
+        if (quant_stage_) cuda::drain_teardown(stream_);
+    }
+
+    void release_scratch() noexcept {
+        quant_stage_.reset();
+        nvfp4_raw_.clear();
+        nvfp4_raw_.shrink_to_fit();
+    }
+
     const float* upload_f32(std::span<const float> vals) {
-        void* d = heap_.alloc(vals.size() * sizeof(float), 256);
-        CUDA_CHECK(cudaMemcpyAsync(d, vals.data(), vals.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream_));
-        cuda::sync_setup(stream_);
-        return static_cast<const float*>(d);
+        return host_stage_.upload_f32(vals, heap_, uploader_, stream_);
     }
 
     const uint16_t* upload_bf16_from_f32(std::span<const float> vals) {
-        std::vector<uint16_t> bf(vals.size());
-        for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
-        void* d = heap_.alloc(bf.size() * sizeof(uint16_t), 256);
-        CUDA_CHECK(cudaMemcpyAsync(d, bf.data(), bf.size() * sizeof(uint16_t),
-                                   cudaMemcpyHostToDevice, stream_));
-        cuda::sync_setup(stream_);
-        return static_cast<const uint16_t*>(d);
+        return host_stage_.upload_bf16_from_f32<uint16_t>(vals, heap_, uploader_, stream_);
     }
 
     const float* f32(TensorRole role, int layer = -1, std::size_t expect_numel = 0) {
@@ -145,13 +145,13 @@ class Loader {
         const std::size_t n = byte_len == 0 ? t.bytes - byte_offset : byte_len;
         SEPPIA_CHECK(byte_offset <= t.bytes && n <= t.bytes - byte_offset,
                      "weights: upload slice out of bounds");
-        cuda::UploadSlice s{};
-        s.path = t.file_path;
-        s.file_offset_bytes = t.file_offset + byte_offset;
-        s.size_bytes = n;
-        s.dst_dev = dst;
-        s.mapped_src = t.data ? (t.data + byte_offset) : nullptr;
-        pending_.push_back(std::move(s));
+        pending_.push_back(cuda::UploadSlice{
+            t.mapped,
+            t.file_offset + byte_offset,
+            n,
+            dst,
+            t.mapped ? nullptr : (t.data ? (t.data + byte_offset) : nullptr),
+        });
     }
 
     void* raw_upload(const checkpoint::TensorInfo& t) {
@@ -160,11 +160,14 @@ class Loader {
         return d;
     }
 
-    void flush() {
-        if (!pending_.empty()) {
-            uploader_.upload(pending_, stream_);
-            pending_.clear();
+    void flush() { host_stage_.flush_to(pending_, uploader_, stream_); }
+
+    void* ensure_quant_stage(std::size_t bytes) {
+        if (quant_stage_.bytes() < bytes) {
+            if (quant_stage_) cuda::sync_setup(stream_);
+            quant_stage_ = cuda::DeviceBuffer(bytes);
         }
+        return quant_stage_.data();
     }
 
     weights::Dense alloc_row_quant(weights::DenseFormat fmt, int rows, int cols) {
@@ -184,21 +187,21 @@ class Loader {
             return std::nullopt;
         }
         weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
-        cuda::UploadSlice qs{};
-        qs.path = qcache_->path();
-        qs.file_offset_bytes = entry->data_offset_bytes;
-        qs.size_bytes = entry->data_bytes;
-        qs.dst_dev = const_cast<void*>(d.data);
-        qs.mapped_src = entry->data;
-        pending_.push_back(std::move(qs));
-
-        cuda::UploadSlice ss{};
-        ss.path = qcache_->path();
-        ss.file_offset_bytes = entry->scales_offset_bytes;
-        ss.size_bytes = entry->scales_bytes;
-        ss.dst_dev = const_cast<void*>(d.scales);
-        ss.mapped_src = entry->scales;
-        pending_.push_back(std::move(ss));
+        const os::MappedFile* qf = qcache_->mapped_file();
+        pending_.push_back(cuda::UploadSlice{
+            qf,
+            entry->data_offset_bytes,
+            entry->data_bytes,
+            const_cast<void*>(d.data),
+            qf ? nullptr : entry->data,
+        });
+        pending_.push_back(cuda::UploadSlice{
+            qf,
+            entry->scales_offset_bytes,
+            entry->scales_bytes,
+            const_cast<void*>(d.scales),
+            qf ? nullptr : entry->scales,
+        });
         return d;
     }
 
@@ -225,11 +228,8 @@ class Loader {
         const std::size_t start = static_cast<std::size_t>(first_row) * cols;
         const std::size_t count = static_cast<std::size_t>(rows) * cols;
         SEPPIA_CHECK(start + count <= all.size(), "weights: bf16 row slice out of range");
-        std::vector<uint16_t> bf(count);
-        for (std::size_t i = 0; i < count; ++i) bf[i] = f32_to_bf16(all[start + i]);
-        CUDA_CHECK(cudaMemcpyAsync(dst_dev, bf.data(), count * sizeof(uint16_t),
-                                   cudaMemcpyHostToDevice, stream_));
-        cuda::sync_setup(stream_);
+        host_stage_.upload_bf16_to(dst_dev, std::span<const float>(all).subspan(start, count),
+                                   uploader_, stream_);
     }
 
     std::optional<weights::Dense> try_load_gptq(TensorRole role, int layer, int rows, int cols) {
@@ -299,15 +299,18 @@ class Loader {
 
         void* d_qw = heap_.alloc(out_qw.size() * sizeof(uint32_t), 256);
         void* d_sc = heap_.alloc(out_sc.size() * sizeof(uint16_t), 256);
-        CUDA_CHECK(cudaMemcpyAsync(d_qw, out_qw.data(), out_qw.size() * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(d_sc, out_sc.data(), out_sc.size() * sizeof(uint16_t),
-                                   cudaMemcpyHostToDevice, stream_));
+        std::vector<cuda::UploadSlice> gptq_slices;
+        gptq_slices.reserve(3);
+        gptq_slices.push_back(cuda::UploadSlice{nullptr, 0, out_qw.size() * sizeof(uint32_t), d_qw,
+                                                reinterpret_cast<const std::byte*>(out_qw.data())});
+        gptq_slices.push_back(cuda::UploadSlice{nullptr, 0, out_sc.size() * sizeof(uint16_t), d_sc,
+                                                reinterpret_cast<const std::byte*>(out_sc.data())});
 
         void* d_zr = nullptr;
+        std::vector<uint8_t> out_zr;
         if (zr) {
             const std::size_t zstride = static_cast<std::size_t>((groups + 1) / 2);
-            std::vector<uint8_t> out_zr(static_cast<std::size_t>(rows) * zstride, 0u);
+            out_zr.assign(static_cast<std::size_t>(rows) * zstride, 0u);
             const weights::Storage zr_st = zr->require_storage();
             if (zr_st == weights::Storage::u8 && zr->shape.size() == 2 &&
                 zr->shape[0] == src_rows &&
@@ -332,10 +335,10 @@ class Loader {
                 }
             }
             d_zr = heap_.alloc(out_zr.size(), 256);
-            CUDA_CHECK(cudaMemcpyAsync(d_zr, out_zr.data(), out_zr.size(), cudaMemcpyHostToDevice,
-                                       stream_));
+            gptq_slices.push_back(cuda::UploadSlice{nullptr, 0, out_zr.size(), d_zr,
+                                                    reinterpret_cast<const std::byte*>(out_zr.data())});
         }
-        cuda::sync_setup(stream_);
+        uploader_.upload(gptq_slices, stream_);
         return weights::Dense{d_qw, d_sc, d_zr, nullptr, rows, cols, 128,
                               weights::DenseFormat::int4};
     }
@@ -384,27 +387,28 @@ class Loader {
                 CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.scales), 0,
                                            static_cast<std::size_t>(rows) * sizeof(float), stream_));
             }
-            cuda::DeviceBuffer stage(static_cast<std::size_t>(k_unembed_slice_rows) * cols *
-                                     sizeof(uint16_t));
+            const std::size_t slice_bytes =
+                static_cast<std::size_t>(k_unembed_slice_rows) * cols * sizeof(uint16_t);
+            void* stage_ptr = ensure_quant_stage(slice_bytes);
             for (int r = 0; r < copy_rows; r += k_unembed_slice_rows) {
                 const int n = std::min(k_unembed_slice_rows, copy_rows - r);
-                upload_as_bf16_rows(t, stage.data(), n, cols, r);
+                upload_as_bf16_rows(t, stage_ptr, n, cols, r);
                 flush();
-                quantize_rows(d, r, stage.data(), n);
-                cuda::sync_setup(stream_);
+                quantize_rows(d, r, stage_ptr, n);
             }
             quantized_.push_back(QuantizedRecord{role, layer, d});
             return d;
         }
 
         if (quant) {
-            cuda::DeviceBuffer stage(static_cast<std::size_t>(rows) * cols * sizeof(uint16_t));
-            if (copy_rows < rows) stage.zero_async(stream_);
-            upload_as_bf16_rows(t, stage.data(), copy_rows, cols, 0);
+            const std::size_t stage_bytes =
+                static_cast<std::size_t>(rows) * cols * sizeof(uint16_t);
+            void* stage_ptr = ensure_quant_stage(stage_bytes);
+            if (copy_rows < rows) CUDA_CHECK(cudaMemsetAsync(stage_ptr, 0, stage_bytes, stream_));
+            upload_as_bf16_rows(t, stage_ptr, copy_rows, cols, 0);
             flush();
             weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
-            quantize_rows(d, 0, stage.data(), rows);
-            cuda::sync_setup(stream_);
+            quantize_rows(d, 0, stage_ptr, rows);
             quantized_.push_back(QuantizedRecord{role, layer, d});
             return d;
         }
@@ -464,13 +468,9 @@ class Loader {
                 return *hit;
             }
         }
-        cuda::DeviceBuffer stage;
-        void* bf16_dst =
-            quant ? (stage = cuda::DeviceBuffer(static_cast<std::size_t>(r_rows) * k_hidden *
-                                                sizeof(uint16_t)))
-                        .data()
-                  : heap_.alloc(static_cast<std::size_t>(r_rows) * k_hidden * sizeof(uint16_t),
-                                256);
+        const std::size_t bf16_bytes =
+            static_cast<std::size_t>(r_rows) * k_hidden * sizeof(uint16_t);
+        void* bf16_dst = quant ? ensure_quant_stage(bf16_bytes) : heap_.alloc(bf16_bytes, 256);
 
         for (int s = 0; s < nseg; ++s) {
             const auto su = static_cast<std::size_t>(s);
@@ -492,10 +492,8 @@ class Loader {
                             f32_to_bf16(tmp_f32[static_cast<std::size_t>(c)]);
                     }
                 }
-                CUDA_CHECK(cudaMemcpyAsync(row_dst, tmp_bf16.data(),
-                                           tmp_bf16.size() * sizeof(uint16_t),
-                                           cudaMemcpyHostToDevice, stream_));
-                cuda::sync_setup(stream_);
+                host_stage_.stage_bytes(row_dst, tmp_bf16.data(),
+                                        tmp_bf16.size() * sizeof(uint16_t), uploader_, stream_);
             }
         }
 
@@ -503,7 +501,6 @@ class Loader {
             flush();
             weights::Dense d = alloc_row_quant(req_fmt, r_rows, k_hidden);
             quantize_rows(d, 0, bf16_dst, r_rows);
-            cuda::sync_setup(stream_);
             quantized_.push_back(QuantizedRecord{TensorRole::attn_wproj, layer, d});
             return d;
         }
@@ -562,22 +559,17 @@ class Loader {
                                     auto&& reorder_fn, const void*& out_w, const void*& out_sc,
                                     const float*& out_fac, weights::ExpertFormat& out_fmt) {
             if (t.storage == weights::Storage::nvfp4_ggml) {
+                const void* raw_ptr = model::read_cold_tensor(t, nvfp4_raw_, uploader_);
                 std::vector<uint8_t> codes(static_cast<std::size_t>(k_experts) * rows * (cols / 2));
                 std::vector<uint8_t> scales(static_cast<std::size_t>(k_experts) * rows * (cols / 16));
-                reorder_fn(t.data, codes.data(), scales.data());
-                void* d_codes = heap_.alloc(codes.size(), 256);
-                void* d_scales = heap_.alloc(scales.size(), 256);
-                CUDA_CHECK(cudaMemcpyAsync(d_codes, codes.data(), codes.size(),
-                                           cudaMemcpyHostToDevice, stream_));
-                CUDA_CHECK(cudaMemcpyAsync(d_scales, scales.data(), scales.size(),
-                                           cudaMemcpyHostToDevice, stream_));
+                reorder_fn(raw_ptr, codes.data(), scales.data());
+                model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
+                                   uploader_, stream_, out_w, out_sc);
                 std::vector<float> gguf_sc;
                 const std::string sc_name = gguf_scale_name(t.name);
                 if (bundle_.contains(sc_name)) gguf_sc = bundle_.read_f32(sc_name);
                 std::vector<float> factors(k_experts);
                 resolve_nvfp4_factors(gguf_sc, k_experts, factors);
-                out_w = d_codes;
-                out_sc = d_scales;
                 out_fac = upload_f32(factors);
                 out_fmt = weights::ExpertFormat::nvfp4;
                 return;
@@ -620,6 +612,9 @@ class Loader {
     const qcache::Archive* qcache_ = nullptr;
     bool is_gguf_ = false;
     std::vector<cuda::UploadSlice> pending_;
+    model::HostStage host_stage_;
+    cuda::DeviceBuffer quant_stage_;
+    std::vector<std::byte> nvfp4_raw_;
     std::vector<QuantizedRecord> quantized_;
 };
 
@@ -851,7 +846,8 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
         if (!mapped) throw std::runtime_error("weights: insufficient host RAM for --embed-host");
         w->embed_host = std::move(*mapped);
         if (direct_copy) {
-            std::memcpy(w->embed_host.data(), emb.data, map_bytes);
+            uploader.read_host(w->embed_host.data(), emb.mapped, emb.file_offset, map_bytes,
+                               emb.data);
         } else {
             const std::vector<float> fvals = bundle.read_f32(emb.name);
             auto* dst = static_cast<uint16_t*>(w->embed_host.data());
@@ -873,7 +869,9 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
     w->resolved_policy.head = w->unembed.format;
 
     ld.flush();
+    uploader.drain();
     cuda::sync_setup(stream);
+    ld.release_scratch();
 
     if (qc.enabled && !qc.dir.empty() && !cached.has_value() && !ld.quantized().empty()) {
         save_qcache(qc_path, qc_key, ld.quantized(), stream);
