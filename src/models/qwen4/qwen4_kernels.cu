@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::models::qwen4::kernels_q4 {
 namespace {
@@ -259,6 +260,43 @@ hc_silu_div_and_inject_kernel(const __nv_bfloat16* __restrict__ src,
             const float v = __bfloat162float(inj_src[j]) * inv_hc;
             inject_out[static_cast<std::size_t>(t) * hc_count + j] = 2.0f * sigmoid_f32(v);
         }
+    }
+}
+
+__global__ void __launch_bounds__(64)
+hc_pre_mix_wide_kernel(const __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __restrict__ gate,
+                       __nv_bfloat16* __restrict__ mixed, int hidden, int hc_count,
+                       __nv_bfloat16* __restrict__ taps, int num_taps, int tap_slot,
+                       int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    const int t = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
+    const std::size_t idx = static_cast<std::size_t>(t) * static_cast<std::size_t>(hidden) +
+                            static_cast<std::size_t>(d);
+    const std::size_t base =
+        static_cast<std::size_t>(t) * static_cast<std::size_t>(hc_count) *
+            static_cast<std::size_t>(hidden) +
+        static_cast<std::size_t>(d);
+    float acc = 0.0f;
+    for (int c = 0; c < hc_count; ++c) {
+        const std::size_t off = base + static_cast<std::size_t>(c) * static_cast<std::size_t>(hidden);
+        const float x = __bfloat162float(xn[off]);
+        const float g = sigmoid_f32(__bfloat162float(gate[off]));
+        acc = fmaf(x, g, acc);
+    }
+    const __nv_bfloat16 out = __float2bfloat16_rn(acc / static_cast<float>(hc_count));
+    mixed[idx] = out;
+    if (taps != nullptr) {
+        const std::size_t tap_off =
+            (static_cast<std::size_t>(t) * static_cast<std::size_t>(num_taps) +
+             static_cast<std::size_t>(tap_slot)) *
+                static_cast<std::size_t>(hidden) +
+            static_cast<std::size_t>(d);
+        taps[tap_off] = out;
+    }
+    if (q8_qs != nullptr) {
+        const std::size_t blk = idx >> 5;
+        emit_q8_1_warp32(__bfloat162float(out), q8_qs + blk * 8, q8_ds + blk,
+                         static_cast<int>(threadIdx.x) & 31);
     }
 }
 
@@ -806,6 +844,540 @@ copy_f32_device_kernel(const float* __restrict__ src, float* __restrict__ dst, s
     dst[idx] = src[idx];
 }
 
+template <int k_n_threads>
+__device__ __forceinline__ float block_reduce_sum_n(float v, float* smem) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float acc = (lane < (k_n_threads >> 5)) ? smem[lane] : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, offset);
+        }
+        if (lane == 0) smem[0] = acc;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__device__ __forceinline__ float softplus_f32(float x) {
+    return x > 20.0f ? x : log1pf(expf(x));
+}
+
+__device__ __forceinline__ float4 load_bf16x4_f32(const __nv_bfloat16* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    return make_float4(seppia::kernels::bf16_lo_to_f32(u.x), seppia::kernels::bf16_hi_to_f32(u.x),
+                       seppia::kernels::bf16_lo_to_f32(u.y), seppia::kernels::bf16_hi_to_f32(u.y));
+}
+
+__device__ __forceinline__ void store_bf16x4_f32(__nv_bfloat16* p, float4 v) {
+    const uint2 u =
+        make_uint2(seppia::kernels::pack_bf16x2(v.x, v.y), seppia::kernels::pack_bf16x2(v.z, v.w));
+    *reinterpret_cast<uint2*>(p) = u;
+}
+
+__device__ __forceinline__ float dot4_f32(float4 a, float4 b) {
+    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+}
+
+__device__ __forceinline__ void rope_sincos_cody_waite(int pair, int64_t pos,
+                                                       float neg_2_log_theta_over_d, float& s,
+                                                       float& c) {
+    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
+    constexpr float k_inv_two_pi = 0.15915494309189533577f;
+    constexpr float k_two_pi_hi = 6.28318500518798828125f;
+    constexpr float k_two_pi_lo = 3.019915982909033e-7f;
+    const float inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
+    const float angle = static_cast<float>(pos) * inv_freq;
+    const float turns = rintf(angle * k_inv_two_pi);
+    const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
+    __sincosf(rem, &s, &c);
+}
+
+template <int k_n_threads>
+__device__ __forceinline__ void rmsnorm_neox_rope_head(
+    const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
+    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
+    const float inv_rms =
+        rsqrtf(block_reduce_sum_n<k_n_threads>(v * v, smem) / static_cast<float>(head_dim) + eps);
+    const float w = (tid < head_dim && norm_w != nullptr) ? norm_w[tid] : 1.0f;
+    const __nv_bfloat16 normed =
+        (tid < head_dim) ? __float2bfloat16_rn(v * inv_rms * w) : __nv_bfloat16{};
+
+    if (!apply_rope || rotary_dim <= 0) {
+        if (tid < head_dim) dst[tid] = normed;
+        return;
+    }
+
+    if (tid < rotary_dim) s_rot[tid] = __bfloat162float(normed);
+    __syncthreads();
+
+    const int half_dim = rotary_dim >> 1;
+    if (tid < half_dim) {
+        float s = 0.0f;
+        float c = 0.0f;
+        rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
+        const float x0 = s_rot[tid];
+        const float x1 = s_rot[tid + half_dim];
+        dst[tid] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
+        dst[tid + half_dim] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+    } else if (tid >= rotary_dim && tid < head_dim) {
+        dst[tid] = normed;
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride,
+                         const __nv_bfloat16* k_src, int k_row_stride,
+                         const __nv_bfloat16* __restrict__ v_src, int v_row_stride,
+                         const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
+                         __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out,
+                         __nv_bfloat16* __restrict__ v_out, int q_heads, int kv_heads,
+                         int total_slots, int head_dim, int rotary_dim, float eps,
+                         float neg_2_log_theta_over_d, int64_t pos0,
+                         const int64_t* __restrict__ pos_dev, bool apply_rope) {
+    __shared__ float smem[k_threads >> 5];
+    __shared__ float s_rot[k_threads];
+
+    const int blk = static_cast<int>(blockIdx.x);
+    const int token = blk / total_slots;
+    const int slot = blk - token * total_slots;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (slot >= q_heads + kv_heads) {
+        const int vh = slot - q_heads - kv_heads;
+        if (tid < head_dim) {
+            const std::size_t src_off = static_cast<std::size_t>(token) * v_row_stride +
+                                        static_cast<std::size_t>(vh) * head_dim + tid;
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(token) * kv_heads + vh) * head_dim + tid;
+            v_out[dst_off] = v_src[src_off];
+        }
+        return;
+    }
+
+    const __nv_bfloat16* src = nullptr;
+    __nv_bfloat16* dst = nullptr;
+    const float* norm_w = nullptr;
+    if (slot < q_heads) {
+        src = qg + static_cast<std::size_t>(token) * qg_row_stride +
+              static_cast<std::size_t>(slot) * (2 * head_dim);
+        dst = q_out + (static_cast<std::size_t>(token) * q_heads + slot) * head_dim;
+        norm_w = q_norm_w;
+    } else {
+        const int kh = slot - q_heads;
+        src = k_src + static_cast<std::size_t>(token) * k_row_stride +
+              static_cast<std::size_t>(kh) * head_dim;
+        dst = k_out + (static_cast<std::size_t>(token) * kv_heads + kh) * head_dim;
+        norm_w = k_norm_w;
+    }
+
+    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
+                                      neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
+}
+
+constexpr int k_idx_threads = 128;
+
+__global__ void __launch_bounds__(k_idx_threads)
+qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
+                         const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
+                         __nv_bfloat16* __restrict__ k_out, int idx_q_heads, int idx_kv_heads,
+                         int q_slots, int total_slots, int head_dim, int rotary_dim, float eps,
+                         float neg_2_log_theta_over_d, int64_t pos0,
+                         const int64_t* __restrict__ pos_dev) {
+    __shared__ float smem[k_idx_threads >> 5];
+    __shared__ float s_rot[k_idx_threads];
+
+    const int blk = static_cast<int>(blockIdx.x);
+    const int token = blk / total_slots;
+    const int slot = blk - token * total_slots;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (slot >= q_slots) {
+        const int kh = slot - q_slots;
+        if (tid < head_dim) {
+            const std::size_t src_off = static_cast<std::size_t>(token) * src_row_stride +
+                                        static_cast<std::size_t>(idx_q_heads + kh) * head_dim + tid;
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(token) * idx_kv_heads + kh) * head_dim + tid;
+            k_out[dst_off] = qk_src[src_off];
+        }
+        return;
+    }
+
+    const __nv_bfloat16* src = qk_src + static_cast<std::size_t>(token) * src_row_stride +
+                               static_cast<std::size_t>(slot) * head_dim;
+    __nv_bfloat16* dst = q_out + (static_cast<std::size_t>(token) * idx_q_heads + slot) * head_dim;
+
+    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
+                                          neg_2_log_theta_over_d, pos, true, smem, s_rot);
+}
+
+constexpr int k_gdn_prefill_tile_t = 32;
+constexpr int k_gdn_decode_max_tokens = 16;
+
+template <int k_conv>
+__device__ __forceinline__ void load_conv_w(const float* __restrict__ weight, int c,
+                                            float (&w)[k_conv]) {
+    if constexpr (k_conv == 4) {
+        const float4 v = *reinterpret_cast<const float4*>(weight + static_cast<std::size_t>(c) * 4);
+        w[0] = v.x;
+        w[1] = v.y;
+        w[2] = v.z;
+        w[3] = v.w;
+    } else {
+        const std::size_t base = static_cast<std::size_t>(c) * k_conv;
+#pragma unroll
+        for (int j = 0; j < k_conv; ++j) w[j] = weight[base + j];
+    }
+}
+
+template <int k_conv>
+__global__ void __launch_bounds__(k_threads)
+gdn_conv1d_decode_strided_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
+                                 const float* __restrict__ weight, const float* state_in,
+                                 float* state_out, __nv_bfloat16* __restrict__ out,
+                                 float* __restrict__ state_snapshots, int tokens, int channels,
+                                 int eff_commit) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    float w[k_conv];
+    load_conv_w<k_conv>(weight, c, w);
+
+    float hist[k_conv - 1];
+    float commit_hist[k_conv - 1];
+#pragma unroll
+    for (int j = 0; j < k_conv - 1; ++j) {
+        const float v = state_in ? state_in[static_cast<std::size_t>(j) * channels + c] : 0.0f;
+        hist[j] = v;
+        commit_hist[j] = v;
+    }
+
+    for (int t = 0; t < tokens; ++t) {
+        const float xt = __bfloat162float(x[static_cast<std::size_t>(t) * x_row_stride + c]);
+        float acc = w[0] * hist[0];
+#pragma unroll
+        for (int j = 1; j < k_conv - 1; ++j) {
+            acc = fmaf(w[j], hist[j], acc);
+        }
+        acc = fmaf(w[k_conv - 1], xt, acc);
+        if (out) {
+            out[static_cast<std::size_t>(t) * channels + c] = __float2bfloat16_rn(silu_f32(acc));
+        }
+
+#pragma unroll
+        for (int j = 0; j < k_conv - 2; ++j) hist[j] = hist[j + 1];
+        hist[k_conv - 2] = xt;
+
+        if (state_snapshots) {
+            const std::size_t snap_base =
+                static_cast<std::size_t>(t) * (k_conv - 1) * channels + c;
+#pragma unroll
+            for (int j = 0; j < k_conv - 1; ++j) {
+                state_snapshots[snap_base + static_cast<std::size_t>(j) * channels] = hist[j];
+            }
+        }
+        if (t + 1 == eff_commit) {
+#pragma unroll
+            for (int j = 0; j < k_conv - 1; ++j) commit_hist[j] = hist[j];
+        }
+    }
+
+    if (state_out) {
+#pragma unroll
+        for (int j = 0; j < k_conv - 1; ++j) {
+            state_out[static_cast<std::size_t>(j) * channels + c] = commit_hist[j];
+        }
+    }
+}
+
+template <int k_conv>
+__global__ void __launch_bounds__(k_threads)
+gdn_conv1d_prefill_strided_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
+                                  const float* __restrict__ weight,
+                                  const float* __restrict__ state_in,
+                                  __nv_bfloat16* __restrict__ out, int tokens, int channels) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    const int t_base = static_cast<int>(blockIdx.y) * k_gdn_prefill_tile_t;
+    const int t_end = t_base + k_gdn_prefill_tile_t < tokens ? t_base + k_gdn_prefill_tile_t : tokens;
+
+    float w[k_conv];
+    load_conv_w<k_conv>(weight, c, w);
+
+    float hist[k_conv - 1];
+#pragma unroll
+    for (int j = 0; j < k_conv - 1; ++j) {
+        const int src_t = t_base - (k_conv - 1) + j;
+        if (src_t < 0) {
+            const int s_row = src_t + (k_conv - 1);
+            hist[j] = state_in ? state_in[static_cast<std::size_t>(s_row) * channels + c] : 0.0f;
+        } else {
+            hist[j] = __bfloat162float(x[static_cast<std::size_t>(src_t) * x_row_stride + c]);
+        }
+    }
+
+    for (int t = t_base; t < t_end; ++t) {
+        const float xt = __bfloat162float(x[static_cast<std::size_t>(t) * x_row_stride + c]);
+        float acc = w[0] * hist[0];
+#pragma unroll
+        for (int j = 1; j < k_conv - 1; ++j) {
+            acc = fmaf(w[j], hist[j], acc);
+        }
+        acc = fmaf(w[k_conv - 1], xt, acc);
+        out[static_cast<std::size_t>(t) * channels + c] = __float2bfloat16_rn(silu_f32(acc));
+
+#pragma unroll
+        for (int j = 0; j < k_conv - 2; ++j) hist[j] = hist[j + 1];
+        hist[k_conv - 2] = xt;
+    }
+}
+
+template <int k_conv>
+__global__ void __launch_bounds__(k_threads)
+gdn_conv1d_epilogue_strided_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
+                                   const float* state_in, float* state_out, int channels,
+                                   int eff_commit) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    float next_s[k_conv - 1];
+#pragma unroll
+    for (int j = 0; j < k_conv - 1; ++j) {
+        const int src_t = eff_commit - (k_conv - 1) + j;
+        if (src_t < 0) {
+            const int s_row = src_t + (k_conv - 1);
+            next_s[j] = state_in ? state_in[static_cast<std::size_t>(s_row) * channels + c] : 0.0f;
+        } else {
+            next_s[j] = __bfloat162float(x[static_cast<std::size_t>(src_t) * x_row_stride + c]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < k_conv - 1; ++j) {
+        state_out[static_cast<std::size_t>(j) * channels + c] = next_s[j];
+    }
+}
+
+template <int k_conv>
+void launch_gdn_conv1d_strided_k(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                                 const float* state_in, float* state_out, __nv_bfloat16* out,
+                                 int tokens, int channels, cudaStream_t stream,
+                                 float* state_snapshots, int eff_commit) {
+    const int grid_c = math::ceil_div(channels, k_threads);
+    if (tokens <= k_gdn_decode_max_tokens || state_snapshots != nullptr || out == nullptr) {
+        gdn_conv1d_decode_strided_kernel<k_conv><<<grid_c, k_threads, 0, stream>>>(
+            x, x_row_stride, weight, state_in, state_out, out, state_snapshots, tokens, channels,
+            eff_commit);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const dim3 grid(static_cast<unsigned>(grid_c),
+                    static_cast<unsigned>(math::ceil_div(tokens, k_gdn_prefill_tile_t)));
+    gdn_conv1d_prefill_strided_kernel<k_conv>
+        <<<grid, k_threads, 0, stream>>>(x, x_row_stride, weight, state_in, out, tokens, channels);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (state_out) {
+        gdn_conv1d_epilogue_strided_kernel<k_conv>
+            <<<grid_c, k_threads, 0, stream>>>(x, x_row_stride, state_in, state_out, channels,
+                                               eff_commit);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+gdn_compute_gates_strided_kernel(const __nv_bfloat16* __restrict__ ba, int ba_row_stride,
+                                 const float* __restrict__ a_log,
+                                 const float* __restrict__ dt_bias, int total, int v_heads,
+                                 bool a_is_neg_exp, float* __restrict__ g_out,
+                                 float* __restrict__ beta_out) {
+    const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (idx >= total) return;
+    const int t = idx / v_heads;
+    const int h = idx - t * v_heads;
+    const std::size_t row = static_cast<std::size_t>(t) * ba_row_stride;
+    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+    const float a_val = __bfloat162float(ba[row + v_heads + h]) + dt_bias[h];
+    g_out[idx] = neg_a * softplus_f32(a_val);
+    beta_out[idx] = sigmoid_f32(__bfloat162float(ba[row + h]));
+}
+
+constexpr int k_gdn_norm_warps = 8;
+
+template <bool EmitQ8>
+__global__ void __launch_bounds__(k_threads)
+gdn_rms_norm_gated_sigmoid_128_strided_kernel(const __nv_bfloat16* x,
+                                              const __nv_bfloat16* __restrict__ z, int z_row_stride,
+                                              const float* __restrict__ weight, int rows,
+                                              int v_heads, float eps, __nv_bfloat16* out,
+                                              int32_t* __restrict__ q8_qs,
+                                              float2* __restrict__ q8_ds) {
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * k_gdn_norm_warps + wid;
+    if (row >= rows) return;
+
+    const int t = row / v_heads;
+    const int h = row - t * v_heads;
+    const std::size_t x_off = static_cast<std::size_t>(row) * 128 + static_cast<std::size_t>(lane) * 4;
+    const std::size_t z_off = static_cast<std::size_t>(t) * z_row_stride +
+                              static_cast<std::size_t>(h) * 128 + static_cast<std::size_t>(lane) * 4;
+
+    const float4 xv = load_bf16x4_f32(x + x_off);
+    const float ss = seppia::kernels::warp_reduce_sum(dot4_f32(xv, xv));
+    const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+    const float4 zv = load_bf16x4_f32(z + z_off);
+    const float4 wv = *reinterpret_cast<const float4*>(weight + static_cast<std::size_t>(lane) * 4);
+
+    const float4 yv = make_float4(xv.x * inv * wv.x * sigmoid_f32(zv.x),
+                                  xv.y * inv * wv.y * sigmoid_f32(zv.y),
+                                  xv.z * inv * wv.z * sigmoid_f32(zv.z),
+                                  xv.w * inv * wv.w * sigmoid_f32(zv.w));
+    if constexpr (!EmitQ8) {
+        (void)q8_qs;
+        (void)q8_ds;
+        store_bf16x4_f32(out + x_off, yv);
+    } else {
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(yv.x, yv.y);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(yv.z, yv.w);
+        auto* dst2 = reinterpret_cast<__nv_bfloat162*>(out + x_off);
+        dst2[0] = p0;
+        dst2[1] = p1;
+        const float f0 = __low2float(p0), f1 = __high2float(p0);
+        const float f2 = __low2float(p1), f3 = __high2float(p1);
+        float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        auto qv = [&](float f) { return max(-127, min(127, __float2int_rn(f * inv_d))); };
+        const int32_t q0 = qv(f0), q1 = qv(f1), q2 = qv(f2), q3 = qv(f3);
+        const int32_t packed = pack_q8x4(q0, q1, q2, q3);
+        const std::size_t blk =
+            static_cast<std::size_t>(row) * 4 + static_cast<std::size_t>(lane >> 3);
+        const int sub8 = lane & 7;
+        q8_qs[blk * 8 + sub8] = packed;
+        int32_t qsum = q0 + q1 + q2 + q3;
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 4);
+        if (sub8 == 0) q8_ds[blk] = make_float2(d, d * static_cast<float>(qsum));
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+gdn_rms_norm_gated_sigmoid_generic_strided_kernel(const __nv_bfloat16* x,
+                                                  const __nv_bfloat16* __restrict__ z,
+                                                  int z_row_stride,
+                                                  const float* __restrict__ weight, int rows,
+                                                  int v_heads, int head_dim, float eps,
+                                                  __nv_bfloat16* out) {
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * k_gdn_norm_warps + wid;
+    if (row >= rows) return;
+
+    const int t = row / v_heads;
+    const int h = row - t * v_heads;
+    const std::size_t x_base = static_cast<std::size_t>(row) * head_dim;
+    const std::size_t z_base =
+        static_cast<std::size_t>(t) * z_row_stride + static_cast<std::size_t>(h) * head_dim;
+
+    float ss = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) {
+        const float v = __bfloat162float(x[x_base + d]);
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(seppia::kernels::warp_reduce_sum(ss) / static_cast<float>(head_dim) + eps);
+    for (int d = lane; d < head_dim; d += 32) {
+        const float v = __bfloat162float(x[x_base + d]) * inv * weight[d] *
+                        sigmoid_f32(__bfloat162float(z[z_base + d]));
+        out[x_base + d] = __float2bfloat16_rn(v);
+    }
+}
+
+template <class SrcT>
+__global__ void __launch_bounds__(k_threads)
+scale_unpad_vec4_kernel(const SrcT* __restrict__ src, int src_ld, __nv_bfloat16* __restrict__ dst,
+                        int dst_ld, const float* __restrict__ row_scales,
+                        const float* __restrict__ col_scales, int rows, int cols4) {
+    const int r = static_cast<int>(blockIdx.y);
+    const int c4 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (r >= rows || c4 >= cols4) return;
+    const int c = c4 << 2;
+    const float rs = row_scales[r];
+    const float4 cs = *reinterpret_cast<const float4*>(col_scales + c);
+    float4 v{};
+    if constexpr (std::is_same_v<SrcT, __nv_bfloat16>) {
+        v = load_bf16x4_f32(src + static_cast<std::size_t>(r) * src_ld + c);
+    } else {
+        const int4 iv =
+            *reinterpret_cast<const int4*>(src + static_cast<std::size_t>(r) * src_ld + c);
+        v = make_float4(static_cast<float>(iv.x), static_cast<float>(iv.y),
+                        static_cast<float>(iv.z), static_cast<float>(iv.w));
+    }
+    store_bf16x4_f32(dst + static_cast<std::size_t>(r) * dst_ld + c,
+                     make_float4(v.x * rs * cs.x, v.y * rs * cs.y, v.z * rs * cs.z,
+                                 v.w * rs * cs.w));
+}
+
+template <class SrcT>
+__global__ void __launch_bounds__(k_threads)
+scale_unpad_kernel(const SrcT* __restrict__ src, int src_ld, __nv_bfloat16* __restrict__ dst,
+                   int dst_ld, const float* __restrict__ row_scales,
+                   const float* __restrict__ col_scales, int rows, int cols) {
+    const int r = static_cast<int>(blockIdx.y);
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (r >= rows || c >= cols) return;
+    const SrcT raw = src[static_cast<std::size_t>(r) * src_ld + c];
+    const float v =
+        std::is_same_v<SrcT, __nv_bfloat16> ? __bfloat162float(raw) : static_cast<float>(raw);
+    dst[static_cast<std::size_t>(r) * dst_ld + c] =
+        __float2bfloat16_rn(v * row_scales[r] * col_scales[c]);
+}
+
+template <class SrcT>
+void launch_scale_unpad(const SrcT* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
+                        const float* row_scales, const float* col_scales, int rows, int cols,
+                        const char* err, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(src != nullptr && dst != nullptr && row_scales != nullptr &&
+                     col_scales != nullptr && src_ld >= cols && dst_ld >= cols,
+                 err);
+    constexpr std::uintptr_t k_src_mask = std::is_same_v<SrcT, int32_t> ? 15u : 7u;
+    if ((cols & 3) == 0 && (src_ld & 3) == 0 && (dst_ld & 3) == 0 &&
+        ((reinterpret_cast<std::uintptr_t>(src) & k_src_mask) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(dst) & 7u) == 0u) && is_aligned_16(col_scales)) {
+        const int cols4 = cols >> 2;
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(cols4, k_threads)),
+                        static_cast<unsigned>(rows));
+        scale_unpad_vec4_kernel<SrcT><<<grid, k_threads, 0, stream>>>(
+            src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols4);
+    } else {
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(cols, k_threads)),
+                        static_cast<unsigned>(rows));
+        scale_unpad_kernel<SrcT><<<grid, k_threads, 0, stream>>>(src, src_ld, dst, dst_ld,
+                                                                 row_scales, col_scales, rows, cols);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
@@ -864,6 +1436,16 @@ bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat1
     const bool write_tap = (taps != nullptr) && (num_taps > 0) && (tap_slot >= 0) &&
                            (tap_slot < num_taps);
     const bool tap_aligned = !write_tap || is_aligned_16(taps);
+    if (tokens <= 16 && (hidden & 63) == 0) {
+        const bool emit_q8 = (q8_qs != nullptr) && (q8_ds != nullptr) && ((hidden & 255) == 0);
+        const dim3 grid(static_cast<unsigned>(hidden >> 6), static_cast<unsigned>(tokens));
+        hc_pre_mix_wide_kernel<<<grid, 64, 0, stream>>>(
+            xn, gate, mixed, hidden, hc_count,
+            write_tap ? reinterpret_cast<__nv_bfloat16*>(taps) : nullptr, num_taps, tap_slot,
+            emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        return emit_q8;
+    }
     if ((hidden & 7) == 0 && is_aligned_16(xn) && is_aligned_16(gate) && is_aligned_16(mixed) &&
         tap_aligned) {
         const int n_vec = hidden >> 3;
@@ -1074,17 +1656,9 @@ imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict
     const int pair = idx - head * half_dim;
     const int32_t pos = mrope_thw[static_cast<std::size_t>(token) * 3 + (pair % 3)];
 
-    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
-    constexpr float k_inv_two_pi = 0.15915494309189533577f;
-    constexpr float k_two_pi_hi = 6.28318500518798828125f;
-    constexpr float k_two_pi_lo = 3.019915982909033e-7f;
-    const float inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-    const float angle = static_cast<float>(pos) * inv_freq;
-    const float turns = rintf(angle * k_inv_two_pi);
-    const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
     float s = 0.0f;
     float c = 0.0f;
-    __sincosf(rem, &s, &c);
+    rope_sincos_cody_waite(pair, pos, neg_2_log_theta_over_d, s, c);
 
     __nv_bfloat16* vec =
         (head < q_heads)
@@ -1214,6 +1788,169 @@ void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_
     mtp_add_broadcast_kernel<<<grid, k_threads, 0, stream>>>(h_proj, e_proj, out, total_rows,
                                                              hidden, hc_count);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bfloat16* k_src,
+                       int k_row_stride, const __nv_bfloat16* v_src, int v_row_stride,
+                       const float* q_norm_w, const float* k_norm_w, __nv_bfloat16* q_out,
+                       __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
+                       int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
+                       int64_t pos0, const int64_t* pos_dev, bool apply_rope,
+                       cudaStream_t stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr && k_out != nullptr,
+                 "qwen4::qsa_qkv_prep_bf16: null pointer");
+    SEPPIA_CHECK(head_dim > 0 && head_dim <= k_threads && rotary_dim >= 0 &&
+                     rotary_dim <= head_dim && (rotary_dim % 2) == 0,
+                 "qwen4::qsa_qkv_prep_bf16: invalid head_dim or rotary_dim");
+    SEPPIA_CHECK(!apply_rope || rotary_dim == 0 || rope_theta > 1.0f,
+                 "qwen4::qsa_qkv_prep_bf16: invalid rope_theta");
+    const bool copy_v = (v_out != nullptr && v_src != nullptr && v_out != v_src);
+    const int total_slots = q_heads + kv_heads + (copy_v ? kv_heads : 0);
+    const float neg_2_log_theta_over_d =
+        (apply_rope && rotary_dim > 0)
+            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                 static_cast<double>(rotary_dim))
+            : 0.0f;
+    const unsigned grid = static_cast<unsigned>(tokens * total_slots);
+    qsa_qkv_prep_bf16_kernel<<<grid, k_threads, 0, stream>>>(
+        qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
+        k_out, v_out, q_heads, kv_heads, total_slots, head_dim, rotary_dim, eps,
+        neg_2_log_theta_over_d, pos0, pos_dev, apply_rope);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const float* q_norm_w,
+                       __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
+                       int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
+                       int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
+                       cudaStream_t stream) {
+    if (tokens <= 0) return;
+    const int q_slots = prepare_q ? idx_q_heads : 0;
+    const int k_slots = copy_k ? idx_kv_heads : 0;
+    const int total_slots = q_slots + k_slots;
+    if (total_slots <= 0) return;
+    SEPPIA_CHECK(qk_src != nullptr && (!prepare_q || q_out != nullptr) &&
+                     (!copy_k || k_out != nullptr),
+                 "qwen4::qsa_idx_prep_bf16: null pointer");
+    SEPPIA_CHECK(head_dim > 0 && head_dim <= k_idx_threads && rotary_dim >= 0 &&
+                     rotary_dim <= head_dim && (rotary_dim % 2) == 0,
+                 "qwen4::qsa_idx_prep_bf16: invalid head_dim or rotary_dim");
+    SEPPIA_CHECK(!prepare_q || rotary_dim == 0 || rope_theta > 1.0f,
+                 "qwen4::qsa_idx_prep_bf16: invalid rope_theta");
+    const float neg_2_log_theta_over_d =
+        (prepare_q && rotary_dim > 0)
+            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                 static_cast<double>(rotary_dim))
+            : 0.0f;
+    const unsigned grid = static_cast<unsigned>(tokens * total_slots);
+    qsa_idx_prep_bf16_kernel<<<grid, k_idx_threads, 0, stream>>>(
+        qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
+        total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gdn_conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                             const float* state_in, float* state_out, __nv_bfloat16* out,
+                             int tokens, int channels, int conv_k, cudaStream_t stream,
+                             float* state_snapshots, int commit_tokens) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(x != nullptr && weight != nullptr && channels > 0 && x_row_stride >= channels &&
+                     conv_k >= 2 && conv_k <= 4 && commit_tokens <= tokens,
+                 "qwen4::gdn_conv1d_silu_strided: invalid arguments");
+    const int eff_commit = commit_tokens < 0 ? tokens : commit_tokens;
+    switch (conv_k) {
+        case 2:
+            launch_gdn_conv1d_strided_k<2>(x, x_row_stride, weight, state_in, state_out, out,
+                                           tokens, channels, stream, state_snapshots, eff_commit);
+            break;
+        case 3:
+            launch_gdn_conv1d_strided_k<3>(x, x_row_stride, weight, state_in, state_out, out,
+                                           tokens, channels, stream, state_snapshots, eff_commit);
+            break;
+        case 4:
+            launch_gdn_conv1d_strided_k<4>(x, x_row_stride, weight, state_in, state_out, out,
+                                           tokens, channels, stream, state_snapshots, eff_commit);
+            break;
+    }
+}
+
+void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
+                               const float* dt_bias, int tokens, int v_heads, float* g_out,
+                               float* beta_out, cudaStream_t stream, bool a_is_neg_exp) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(ba != nullptr && a_log != nullptr && dt_bias != nullptr && g_out != nullptr &&
+                     beta_out != nullptr && v_heads > 0 && ba_row_stride >= 2 * v_heads,
+                 "qwen4::gdn_compute_gates_strided: invalid arguments");
+    const int total = tokens * v_heads;
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(total, k_threads));
+    gdn_compute_gates_strided_kernel<<<grid, k_threads, 0, stream>>>(
+        ba, ba_row_stride, a_log, dt_bias, total, v_heads, a_is_neg_exp, g_out, beta_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gdn_rms_norm_gated_sigmoid_strided(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                        int z_row_stride, const float* weight, int tokens,
+                                        int v_heads, int head_dim, float eps, __nv_bfloat16* out,
+                                        cudaStream_t stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(x != nullptr && z != nullptr && weight != nullptr && out != nullptr &&
+                     v_heads > 0 && head_dim > 0 && z_row_stride >= v_heads * head_dim,
+                 "qwen4::gdn_rms_norm_gated_sigmoid_strided: invalid arguments");
+    const int rows = tokens * v_heads;
+    const int blocks = math::ceil_div(rows, k_gdn_norm_warps);
+    const bool aligned_8 = ((reinterpret_cast<std::uintptr_t>(x) & 7u) == 0u) &&
+                           ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
+                           ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
+                           ((z_row_stride & 3) == 0) && is_aligned_16(weight);
+    if (head_dim == 128 && aligned_8) {
+        gdn_rms_norm_gated_sigmoid_128_strided_kernel<false><<<blocks, k_threads, 0, stream>>>(
+            x, z, z_row_stride, weight, rows, v_heads, eps, out, nullptr, nullptr);
+    } else {
+        gdn_rms_norm_gated_sigmoid_generic_strided_kernel<<<blocks, k_threads, 0, stream>>>(
+            x, z, z_row_stride, weight, rows, v_heads, head_dim, eps, out);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool gdn_rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                           int z_row_stride, const float* weight, int tokens,
+                                           int v_heads, int head_dim, float eps, __nv_bfloat16* out,
+                                           int32_t* q8_qs, float* q8_ds, cudaStream_t stream) {
+    if (tokens <= 0) return false;
+    SEPPIA_CHECK(x != nullptr && z != nullptr && weight != nullptr && out != nullptr &&
+                     v_heads > 0 && head_dim > 0 && z_row_stride >= v_heads * head_dim,
+                 "qwen4::gdn_rms_norm_gated_sigmoid_strided_q8: invalid arguments");
+    const int rows = tokens * v_heads;
+    const bool aligned_8 = ((reinterpret_cast<std::uintptr_t>(x) & 7u) == 0u) &&
+                           ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
+                           ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
+                           ((z_row_stride & 3) == 0) && is_aligned_16(weight);
+    if (head_dim == 128 && aligned_8 && q8_qs != nullptr && q8_ds != nullptr) {
+        const int blocks = math::ceil_div(rows, k_gdn_norm_warps);
+        gdn_rms_norm_gated_sigmoid_128_strided_kernel<true><<<blocks, k_threads, 0, stream>>>(
+            x, z, z_row_stride, weight, rows, v_heads, eps, out, q8_qs,
+            reinterpret_cast<float2*>(q8_ds));
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    gdn_rms_norm_gated_sigmoid_strided(x, z, z_row_stride, weight, tokens, v_heads, head_dim, eps,
+                                       out, stream);
+    return false;
+}
+
+void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
+                      const float* row_scales, const float* col_scales, int rows, int cols,
+                      cudaStream_t stream) {
+    launch_scale_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols,
+                       "qwen4::scale_bf16_unpad: invalid arguments", stream);
+}
+
+void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
+                             const float* row_scales, const float* col_scales, int rows, int cols,
+                             cudaStream_t stream) {
+    launch_scale_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols,
+                       "qwen4::scale_i32_to_bf16_unpad: invalid arguments", stream);
 }
 
 }  // namespace seppia::models::qwen4::kernels_q4
