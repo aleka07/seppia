@@ -2,13 +2,18 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "core/host/log.h"
+#include "core/host/perf.h"
 #include "models/qwen4/qwen4_kernels.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -386,11 +391,306 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         const int rem_ctx = state_->max_ctx - pos;
         const int rem_gen = max_new_tokens - stats.generated_tokens;
-        const int max_k = std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+        int max_k = std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+        if (max_draft_override_ >= 0) max_k = std::min(max_k, max_draft_override_);
         const bool can_1sync =
             gpu_ple_1sync_ && !weights_->embed_on_host &&
             (!state_->has_ple || state_->ple_gpu_enabled) && prop.host_count >= 0;
+        const int round_pos = pos;
         int k_draft = 0;
+
+#if CUDART_VERSION >= 12080
+        const bool want_pruned =
+            (can_use_pruned_head() && sampler.params.temperature <= 0.0f) ||
+            (can_use_pruned_topk() && sampler.params.temperature > 0.0f &&
+             sampler.params.top_k >= 1 && sampler.params.top_k <= 32 &&
+             sampler.params.top_k < model_.vocab_size && prop.mode == draft::Mode::greedy_only);
+        const bool use_switch =
+            adaptive_width_mode_ > 0 && graphs_enabled_ && cfg_.facts.has_graph_conditionals &&
+            !switch_capture_failed_ && can_1sync && !want_pruned && max_draft_override_ < 0 &&
+            max_k >= 0 && prop.tokens_dev != nullptr && prop.confidences_dev != nullptr &&
+            state_->dev_switch_params != nullptr && state_->host_selected_k_pinned != nullptr;
+
+        if (use_switch) {
+            const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
+            const int idx_ratio =
+                model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+            // Neon-B2 boundary guard: select sparse switch whenever any possible branch width
+            // 1..max_k+1 crosses idx_budget=2048.
+            const bool sparse_qsa =
+                (round_pos + max_k + 1) > idx_budget && (idx_budget / idx_ratio) > 0;
+            const int sidx = sparse_qsa ? 1 : 0;
+
+            if (switch_prop_tokens_dev_ != prop.tokens_dev ||
+                switch_prop_conf_dev_ != prop.confidences_dev ||
+                switch_prop_count_dev_ != prop.count_dev) {
+                clear_switch_graphs();
+                switch_prop_tokens_dev_ = prop.tokens_dev;
+                switch_prop_conf_dev_ = prop.confidences_dev;
+                switch_prop_count_dev_ = prop.count_dev;
+            }
+
+            const kernels_q4::AdaptiveWidthPolicy pol = make_adaptive_policy(sparse_qsa);
+            const bool is_greedy = (sampler.params.temperature <= 0.0f);
+            AcceptSwitchKey akey{};
+            akey.is_greedy = is_greedy;
+            if (!is_greedy) {
+                akey.temp_bits = std::bit_cast<uint32_t>(sampler.params.temperature);
+                akey.top_k = sampler.params.top_k;
+                akey.top_p_bits = std::bit_cast<uint32_t>(sampler.params.top_p);
+                akey.softcap_bits = std::bit_cast<uint32_t>(sampler.params.softcap);
+            }
+
+            cuda::Graph* accept_graph = nullptr;
+            for (auto& e : accept_switch_cache_) {
+                if (e.key == akey) {
+                    e.last_use = ++accept_switch_clock_;
+                    accept_graph = &e.graph;
+                    break;
+                }
+            }
+
+            bool switch_ok = true;
+            try {
+                if (!verify_switch_graphs_[static_cast<std::size_t>(sidx)].is_ready()) {
+                    std::size_t free_before = 0, total_mem = 0;
+                    (void)cudaMemGetInfo(&free_before, &total_mem);
+                    int32_t* const gdn_ctrl_i32 =
+                        (deferred_gdn_ && state_->dev_gdn_ctrl != nullptr)
+                            ? reinterpret_cast<int32_t*>(state_->dev_gdn_ctrl)
+                            : nullptr;
+                    verify_switch_graphs_[static_cast<std::size_t>(sidx)] =
+                        cuda::Graph::capture_switch(
+                            stream_.get(), stream_.get(), pol.num_branches,
+                            [&](Stream s, cuda::Graph::ConditionalHandle h) {
+                                kernels_q4::select_adaptive_width_and_prepare(
+                                    state_->dev_switch_params, prop.confidences_dev,
+                                    prop.tokens_dev, prop.count_dev, pol, state_->dev_tokens,
+                                    state_->dev_pos, gdn_ctrl_i32,
+                                    (state_->has_ple && state_->ple_gpu_enabled)
+                                        ? state_->dev_ple_prev_tokens
+                                        : nullptr,
+                                    static_cast<uint64_t>(h), s);
+                            },
+                            [&](Stream s, int br) {
+                                const int bm = pol.branch_widths[br];
+                                nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                                          state_->decode_scratch.capacity_bytes(),
+                                                          s);
+                                emit_decode_full(c, bm, /*record_snapshots=*/true, sparse_qsa,
+                                                 HeadMode::full, 0);
+                            });
+                    std::size_t free_after = 0;
+                    (void)cudaMemGetInfo(&free_after, &total_mem);
+                    const double delta_mib =
+                        static_cast<double>(static_cast<std::ptrdiff_t>(free_before) -
+                                            static_cast<std::ptrdiff_t>(free_after)) /
+                        (1024.0 * 1024.0);
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg),
+                                  "qwen4: captured adaptive Switch(%d) %s graph (gamma=%.2f, "
+                                  "vram_delta=%.1f MiB, free=%.1f MiB)",
+                                  pol.num_branches, sparse_qsa ? "sparse" : "dense", pol.gamma,
+                                  delta_mib, static_cast<double>(free_after) / (1024.0 * 1024.0));
+                    log::info(msg);
+                }
+
+                if (accept_graph == nullptr) {
+                    const kernels::head::DeviceRng drng{
+                        &state_->dev_switch_params->rng_seed,
+                        &state_->dev_switch_params->rng_u_counter,
+                        &state_->dev_switch_params->rng_g_counter,
+                    };
+                    cuda::Graph g = cuda::Graph::capture_switch(
+                        stream_.get(), stream_.get(), pol.num_branches,
+                        [&](Stream s, cuda::Graph::ConditionalHandle h) {
+                            kernels_q4::set_switch_conditional_from_branch(
+                                state_->dev_switch_params, static_cast<uint64_t>(h), s);
+                        },
+                        [&](Stream s, int br) {
+                            const int bm = pol.branch_widths[br];
+                            draft::Proposal bp = prop;
+                            bp.max_tokens = bm - 1;
+                            bp.host_count = bm - 1;
+                            bp.count_dev = nullptr;
+                            kernels::head::verify_accept_dev_rng(
+                                state_->dev_logits, bm, model_.vocab_size, model_.vocab_size, bp,
+                                sampler.params, drng, vsc, state_->dev_accept, hws, s);
+                        });
+                    constexpr std::size_t k_max_accept_graphs = 4;
+                    if (accept_switch_cache_.size() >= k_max_accept_graphs) {
+                        auto victim = std::min_element(
+                            accept_switch_cache_.begin(), accept_switch_cache_.end(),
+                            [](const AcceptSwitchEntry& a, const AcceptSwitchEntry& b) {
+                                return a.last_use < b.last_use;
+                            });
+                        accept_switch_cache_.erase(victim);
+                    }
+                    accept_switch_cache_.push_back(
+                        AcceptSwitchEntry{akey, std::move(g), ++accept_switch_clock_});
+                    accept_graph = &accept_switch_cache_.back().graph;
+                }
+            } catch (const std::exception& e) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                              "qwen4: Switch(%d) capture failed (%s), falling back to fixed width",
+                              pol.num_branches, e.what());
+                log::warn(msg);
+                clear_switch_graphs();
+                switch_capture_failed_ = true;
+                switch_ok = false;
+            }
+
+            if (switch_ok && accept_graph != nullptr) {
+                int32_t prev_p[4] = {-1, -1, -1, -1};
+                int n_prev = 0;
+                if (state_->has_ple && state_->ple_gpu_enabled &&
+                    state_->dev_ple_prev_tokens != nullptr) {
+                    n_prev = std::clamp(weights_->ple_table.params().ngram_size - 1, 0,
+                                        k_max_ple_ngram);
+                    const int hist_len = static_cast<int>(state_->token_history.size());
+                    const int take = std::min(n_prev, hist_len);
+                    for (int i = 0; i < take; ++i) {
+                        prev_p[n_prev - take + i] =
+                            state_->token_history[static_cast<std::size_t>(hist_len - take + i)];
+                    }
+                }
+                const int32_t gdn_pending =
+                    state_->gdn_pending_commit ? state_->gdn_pending_count : 0;
+                const int32_t force_k =
+                    force_width_seq_.empty()
+                        ? -1
+                        : (force_width_seq_[static_cast<std::size_t>(stats.rounds) %
+                                            force_width_seq_.size()] -
+                           1);
+                const uint64_t u_ctr = is_greedy ? 0ULL : (rng.counter++);
+                const uint64_t g_ctr = is_greedy ? 0ULL : (rng.counter++);
+
+                kernels_q4::set_verify_switch_params(
+                    state_->dev_switch_params, anchor, max_k, static_cast<int64_t>(round_pos),
+                    static_cast<int64_t>(round_pos) + state_->rope_pos_delta, gdn_pending,
+                    state_->gdn_log_slot, prev_p[0], prev_p[1], prev_p[2], prev_p[3], n_prev,
+                    force_k, rng.seed, u_ctr, g_ctr, stream_.get());
+
+                verify_switch_graphs_[static_cast<std::size_t>(sidx)].launch(stream_.get());
+                accept_graph->launch(stream_.get());
+                perf::state().spec_graph.hit(true, nullptr);
+
+                if (state_->has_ple) {
+                    state_->ple_consumed_event.record(stream_.get());
+                    state_->ple_dev_in_use = true;
+                }
+
+                if (max_k > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        state_->host_draft_tokens_pinned, prop.tokens_dev,
+                        static_cast<std::size_t>(max_k) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                        stream_.get()));
+                }
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                           sizeof(kernels::head::AcceptResult),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_selected_k_pinned,
+                                           &state_->dev_switch_params->selected_k, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
+                cuda::sync_download(stream_.get());
+
+                k_draft = std::clamp(*state_->host_selected_k_pinned, 0, max_k);
+                state_->last_set_m = k_draft + 1;
+                state_->cur_pos = round_pos;
+
+                batch_tokens[0] = anchor;
+                for (int i = 0; i < k_draft; ++i) {
+                    batch_tokens[static_cast<std::size_t>(i + 1)] =
+                        state_->host_draft_tokens_pinned[i];
+                }
+
+                const int accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
+                const int32_t next_tok = state_->host_accept_pinned->next;
+
+                for (int i = 0; i < accepted; ++i) {
+                    committed[static_cast<std::size_t>(i)] = state_->host_draft_tokens_pinned[i];
+                }
+                committed[static_cast<std::size_t>(accepted)] = next_tok;
+
+                const int round_len = accepted + 1;
+                bool hit_stop = false;
+                int emit_n = 0;
+                for (int i = 0; i < round_len; ++i) {
+                    if (stats.generated_tokens + emit_n >= max_new_tokens) break;
+                    ++emit_n;
+                    if (is_stop_token(committed[static_cast<std::size_t>(i)], stop_ids)) {
+                        hit_stop = true;
+                        break;
+                    }
+                }
+                stats.rounds += 1;
+                stats.accepted_tokens += accepted;
+                stats.generated_tokens += emit_n;
+
+                const std::span<const int32_t> emit_span(committed.data(),
+                                                         static_cast<std::size_t>(emit_n));
+                const bool pre_cancel = cancel.is_requested();
+                const bool hit_len = stats.generated_tokens >= max_new_tokens;
+                const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
+                const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
+
+                if (!pre_terminal) {
+                    commit_accepted(round_pos, accepted, k_draft, /*terminal=*/false);
+                    for (int i = 0; i <= accepted; ++i) {
+                        state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
+                    }
+                    pos = round_pos + accepted + 1;
+                    state_->cur_pos = pos;
+                    anchor = next_tok;
+                    prop = drafter.advance(
+                        std::span<const int32_t>(committed.data(),
+                                                 static_cast<std::size_t>(round_len)),
+                        nullptr, taps_dev, round_pos + 1, sampler.params.temperature,
+                        next_draft_seed(), stream_.get());
+                    if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+                        flush_deferred_gdn_if_pending();
+                        stats.finish = FinishReason::cancelled;
+                        break;
+                    }
+                    continue;
+                }
+
+                bool hit_cancel = pre_cancel;
+                if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+                    hit_cancel = true;
+                }
+                const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
+                const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
+
+                commit_accepted(round_pos, keep_acc, k_draft, terminal);
+                for (int i = 0; i <= keep_acc; ++i) {
+                    state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
+                }
+                pos = round_pos + keep_acc + 1;
+                state_->cur_pos = pos;
+
+                if (terminal) {
+                    drafter.finish_round(
+                        std::span<const int32_t>(committed.data(),
+                                                 static_cast<std::size_t>(keep_acc)),
+                        nullptr, taps_dev, round_pos + 1, stream_.get());
+                    if (hit_cancel) stats.finish = FinishReason::cancelled;
+                    else if (hit_stop) stats.finish = FinishReason::stop;
+                    else if (hit_len) stats.finish = FinishReason::length;
+                    else stats.finish = FinishReason::ctx_limit;
+                    break;
+                }
+
+                anchor = next_tok;
+                prop = drafter.advance(
+                    std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
+                    nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(),
+                    stream_.get());
+                continue;
+            }
+        }
+#endif
         if (max_k > 0 && prop.tokens_dev != nullptr) {
             if (prop.host_count >= 0) {
                 k_draft = std::min(prop.host_count, max_k);
@@ -417,8 +717,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 k_draft = std::clamp(dev_k, 0, max_k);
             }
         }
-
-        const int round_pos = pos;
 
         if (k_draft == 0) {
             flush_deferred_gdn_if_pending();

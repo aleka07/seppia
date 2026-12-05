@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/cuda/arena.h"
+#include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
 #include "core/cuda/stream.h"
@@ -265,6 +266,7 @@ struct State {
     cuda::Event ple_fork_event;
     cuda::Event ple_join_event;
     int32_t* dev_ple_prev_tokens = nullptr;
+    kernels_q4::VerifySwitchParams* dev_switch_params = nullptr;
     kernels_q4::PleGpuDesc ple_gpu_desc{};
     bool ple_gpu_enabled = false;
     std::array<cuda::Event, 2> ple_host_done;
@@ -308,6 +310,7 @@ struct State {
     int32_t* host_draft_tokens_pinned = nullptr;
     kernels::gdn::DeferredCtrl* host_gdn_ctrl_pinned = nullptr;
     int32_t* host_tie_fallback_pinned = nullptr;
+    int32_t* host_selected_k_pinned = nullptr;
 
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
@@ -473,6 +476,22 @@ class Qwen4Runtime final : public ModelRuntime {
     void flush_deferred_gdn_if_pending();
     void commit_accepted(int round_pos, int keep_acc, int k_draft, bool terminal);
     void seal_step_all_layers(int m) const;
+    void clear_switch_graphs() noexcept;
+    kernels_q4::AdaptiveWidthPolicy make_adaptive_policy(bool sparse_qsa) const noexcept;
+
+    struct AcceptSwitchKey {
+        bool is_greedy = true;
+        uint32_t temp_bits = 0;
+        int top_k = 0;
+        uint32_t top_p_bits = 0;
+        uint32_t softcap_bits = 0;
+        bool operator==(const AcceptSwitchKey&) const noexcept = default;
+    };
+    struct AcceptSwitchEntry {
+        AcceptSwitchKey key{};
+        cuda::Graph graph;
+        uint64_t last_use = 0;
+    };
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
@@ -492,6 +511,17 @@ class Qwen4Runtime final : public ModelRuntime {
     bool deferred_gdn_ = true;
     bool gpu_ple_1sync_ = true;
     int pruned_head_mode_ = 0;
+    int adaptive_width_mode_ = 1;
+    float adaptive_gamma_ = 1.25f;
+    int max_draft_override_ = -1;
+    std::vector<int> force_width_seq_;
+    std::array<cuda::Graph, 2> verify_switch_graphs_;
+    std::vector<AcceptSwitchEntry> accept_switch_cache_;
+    uint64_t accept_switch_clock_ = 0;
+    const int32_t* switch_prop_tokens_dev_ = nullptr;
+    const float* switch_prop_conf_dev_ = nullptr;
+    const int32_t* switch_prop_count_dev_ = nullptr;
+    bool switch_capture_failed_ = false;
 };
 
 }  // namespace seppia::models::qwen4

@@ -2117,7 +2117,9 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             }
             if (draft_confidences_out != nullptr) {
                 const float inv_t =
-                    (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
+                    (conf_threshold > 0.0f && temperature > 0.0f)
+                        ? (1.0f / fmaxf(temperature, 1e-6f))
+                        : 1.0f;
                 const float p = (lane < top_k) ? expf((val - best_val) * inv_t) : 0.0f;
                 const float sum_p = warp_sum(p);
                 if (lane == 0) {

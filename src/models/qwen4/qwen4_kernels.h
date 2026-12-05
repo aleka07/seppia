@@ -156,6 +156,47 @@ void prepare_verify_inputs(int32_t* dev_tokens, int32_t anchor, const int32_t* d
                            int32_t* dev_ple_prev, int32_t prev0, int32_t prev1, int32_t prev2,
                            int32_t prev3, int n_prev, cudaStream_t stream);
 
+struct alignas(16) VerifySwitchParams {
+    int32_t anchor;
+    int32_t max_k;
+    int32_t gdn_pending;
+    int32_t gdn_read_slot;
+    int64_t pos0;
+    int64_t rope_pos0;
+    int32_t ple_prev[4];
+    int32_t n_prev;
+    int32_t selected_k;
+    int32_t selected_branch;
+    int32_t force_k;
+    uint64_t rng_seed;
+    uint64_t rng_u_counter;
+    uint64_t rng_g_counter;
+};
+
+struct AdaptiveWidthPolicy {
+    int num_branches;
+    int branch_widths[8];
+    float cost_ms[8];
+    float gamma;
+};
+
+void set_verify_switch_params(VerifySwitchParams* dst, int32_t anchor, int32_t max_k,
+                              int64_t pos0, int64_t rope_pos0, int32_t gdn_pending,
+                              int32_t gdn_read_slot, int32_t prev0, int32_t prev1, int32_t prev2,
+                              int32_t prev3, int32_t n_prev, int32_t force_k, uint64_t rng_seed,
+                              uint64_t rng_u_counter, uint64_t rng_g_counter, cudaStream_t stream);
+
+void select_adaptive_width_and_prepare(VerifySwitchParams* swp, const float* conf_dev,
+                                       const int32_t* draft_tokens_dev,
+                                       const int32_t* draft_count_dev,
+                                       const AdaptiveWidthPolicy& policy, int32_t* dev_tokens,
+                                       int64_t* dev_pos, int32_t* dev_gdn_ctrl_i32,
+                                       int32_t* dev_ple_prev, uint64_t cond_handle,
+                                       cudaStream_t stream);
+
+void set_switch_conditional_from_branch(const VerifySwitchParams* swp, uint64_t cond_handle,
+                                        cudaStream_t stream);
+
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
                             float rope_theta, cudaStream_t stream);

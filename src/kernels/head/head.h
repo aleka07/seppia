@@ -33,6 +33,12 @@ struct SamplerRng {
     uint64_t counter = 0;
 };
 
+struct DeviceRng {
+    const uint64_t* seed_dev = nullptr;
+    const uint64_t* u_counter_dev = nullptr;
+    const uint64_t* g_counter_dev = nullptr;
+};
+
 struct SamplingParams {
     float temperature = 1.0f;
     int top_k = 0;
@@ -135,6 +141,12 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
                    const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
                    Stream stream);
+
+void verify_accept_dev_rng(const float* target_logits, int m, int vocab,
+                           int64_t target_stride_elems, const draft::Proposal& proposal,
+                           const SamplingParams& params, const DeviceRng& rng_dev,
+                           const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
+                           Stream stream);
 
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);

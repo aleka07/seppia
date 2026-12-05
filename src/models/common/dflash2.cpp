@@ -1017,7 +1017,7 @@ draft::Proposal DFlash2::proposal_buffers() const noexcept {
     draft::Proposal p{};
     p.mode = draft::Mode::greedy_only;
     p.tokens_dev = params_dev_->draft_tokens;
-    p.confidences_dev = (min_confidence_ > 0.0f) ? params_dev_->draft_confidences : nullptr;
+    p.confidences_dev = params_dev_->draft_confidences;
     p.count_dev = &params_dev_->draft_count;
     p.max_tokens = max_tokens_;
     p.host_count = max_tokens_;

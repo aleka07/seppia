@@ -86,7 +86,8 @@ template <SelectScore k_score>
 __global__ void __launch_bounds__(k_fast)
 select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
                      float softcap, float inv_softcap, float inv_t, unsigned long long seed,
-                     unsigned long long counter, SelectPartials* __restrict__ part,
+                     unsigned long long counter, const uint64_t* __restrict__ seed_dev,
+                     const uint64_t* __restrict__ counter_dev, SelectPartials* __restrict__ part,
                      uint32_t* __restrict__ done, int32_t* __restrict__ out,
                      const uint32_t* __restrict__ thr) {
     __shared__ FastReduce red;
@@ -95,6 +96,10 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     const float* row = in + static_cast<int64_t>(r) * stride;
     const bool has_thr = (thr != nullptr);
     const uint32_t thr_r = has_thr ? thr[r] : 0u;
+    const unsigned long long eff_seed =
+        seed_dev != nullptr ? static_cast<unsigned long long>(*seed_dev) : seed;
+    const unsigned long long eff_counter =
+        counter_dev != nullptr ? static_cast<unsigned long long>(*counter_dev) : counter;
     float bv = -CUDART_INF_F;
     int bi = INT_MAX;
 
@@ -103,11 +108,12 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
         if constexpr (k_score == SelectScore::gumbel_logit) {
             const float z = transform_logit(x, softcap, inv_softcap, inv_t);
             if (has_thr && float_order_key(z) < thr_r) return;
-            s = __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
+            s = __fadd_rn(z, gumbel(eff_seed, eff_counter, static_cast<uint32_t>(r),
+                                    static_cast<uint32_t>(v)));
         } else {
             if (!(x > 0.0f)) return;
-            s = __fadd_rn(logf(x),
-                          gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
+            s = __fadd_rn(logf(x), gumbel(eff_seed, eff_counter, static_cast<uint32_t>(r),
+                                          static_cast<uint32_t>(v)));
         }
         update_best(s, v, bv, bi);
     });
@@ -115,10 +121,17 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
 }
 
 __global__ void uniform_kernel(int n, unsigned long long seed, unsigned long long counter,
+                               const uint64_t* __restrict__ seed_dev,
+                               const uint64_t* __restrict__ counter_dev,
                                float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        out[i] = static_cast<float>(random_bits(seed, counter, 0xFFFFFFFFu, static_cast<uint32_t>(i))) *
+        const unsigned long long eff_seed =
+            seed_dev != nullptr ? static_cast<unsigned long long>(*seed_dev) : seed;
+        const unsigned long long eff_counter =
+            counter_dev != nullptr ? static_cast<unsigned long long>(*counter_dev) : counter;
+        out[i] = static_cast<float>(
+                     random_bits(eff_seed, eff_counter, 0xFFFFFFFFu, static_cast<uint32_t>(i))) *
                  (1.0f / 16777216.0f);
     }
 }
@@ -467,7 +480,7 @@ void launch_select_gumbel_logit(const float* logits, int rows, int vocab, int64_
     select_gumbel_kernel<SelectScore::gumbel_logit>
         <<<dim3(static_cast<unsigned>(k_fast_parts), static_cast<unsigned>(rows)), k_fast, 0,
            stream>>>(logits, vocab, stride, k_fast_parts, softcap, inv_softcap, inv_t, seed, counter,
-                     ws.select, ws.select_done, out, thr);
+                     nullptr, nullptr, ws.select, ws.select_done, out, thr);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -500,7 +513,7 @@ void uniform(int n, SamplerRng& rng, float* out, Stream stream) {
     SEPPIA_CHECK(n >= 0 && (n == 0 || out != nullptr), "head::uniform: invalid arguments");
     if (n == 0) return;
     uniform_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
-        n, rng.seed, rng.counter++, out);
+        n, rng.seed, rng.counter++, nullptr, nullptr, out);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -593,7 +606,94 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
     select_gumbel_kernel<SelectScore::gumbel_prob>
         <<<dim3(static_cast<unsigned>(k_fast_parts), 1u), k_fast, 0, stream>>>(
             scratch.resid_f32, vocab, vocab, k_fast_parts, 0.0f, 0.0f, 1.0f, rng.seed,
-            rng.counter++, wv.select, wv.select_done, &out->next, nullptr);
+            rng.counter++, nullptr, nullptr, wv.select, wv.select_done, &out->next, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void verify_accept_dev_rng(const float* target_logits, int m, int vocab,
+                           int64_t target_stride_elems, const draft::Proposal& proposal,
+                           const SamplingParams& params, const DeviceRng& rng_dev,
+                           const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
+                           Stream stream) {
+    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows, "head::verify_accept_dev_rng: m must be in 1..8");
+    SEPPIA_CHECK(vocab > 0 && target_stride_elems >= vocab,
+                 "head::verify_accept_dev_rng: invalid vocab");
+    SEPPIA_CHECK(target_logits != nullptr && out != nullptr,
+                 "head::verify_accept_dev_rng: null pointer");
+    SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(target_logits) & 15u) == 0,
+                 "head::verify_accept_dev_rng: target_logits must be 16-byte aligned");
+    SEPPIA_CHECK((target_stride_elems % 4) == 0,
+                 "head::verify_accept_dev_rng: target_stride_elems must be a multiple of 4");
+
+    const WorkspaceView wv = bind_workspace(ws, m);
+    const int n_cap =
+        proposal.max_tokens > 0 ? std::min(m - 1, proposal.max_tokens) : (m - 1);
+    if (n_cap > 0) {
+        SEPPIA_CHECK(proposal.tokens_dev != nullptr,
+                     "head::verify_accept_dev_rng: proposal.tokens_dev required when m > 1");
+    }
+
+    if (params.temperature <= 0.0f || scratch.forced_target_dev != nullptr) {
+        argmax(target_logits, m, vocab, target_stride_elems, wv.verify->target_argmax, ws, stream);
+        const int32_t* tgt = scratch.forced_target_dev != nullptr ? scratch.forced_target_dev
+                                                                  : wv.verify->target_argmax;
+        greedy_accept_kernel<<<1, 1, 0, stream>>>(tgt, proposal.tokens_dev, proposal.count_dev,
+                                                  n_cap, out);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    SEPPIA_CHECK(scratch.probs_f32 != nullptr && scratch.resid_f32 != nullptr,
+                 "head::verify_accept_dev_rng: sampled mode requires probs_f32 and resid_f32");
+    SEPPIA_CHECK(rng_dev.seed_dev != nullptr && rng_dev.u_counter_dev != nullptr &&
+                     rng_dev.g_counter_dev != nullptr,
+                 "head::verify_accept_dev_rng: null device rng pointers");
+    SEPPIA_CHECK(residual_blocks(vocab) <= k_max_residual_blocks,
+                 "head::verify_accept_dev_rng: vocab exceeds residual workspace capacity");
+
+    sampling_probs(target_logits, m, vocab, target_stride_elems, params, scratch.probs_f32, ws,
+                   stream);
+    if (n_cap > 0) {
+        uniform_kernel<<<static_cast<unsigned>((n_cap + 255) / 256), 256, 0, stream>>>(
+            n_cap, 0ULL, 0ULL, rng_dev.seed_dev, rng_dev.u_counter_dev, wv.verify->uniforms);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    const unsigned blocks = static_cast<unsigned>(residual_blocks(vocab));
+    if (proposal.mode == draft::Mode::distribution) {
+        if (n_cap > 0) {
+            SEPPIA_CHECK(proposal.logits_dev != nullptr,
+                         "head::verify_accept_dev_rng: distribution mode requires logits_dev");
+            SEPPIA_CHECK(proposal.logits_stride_elems >= vocab &&
+                             (proposal.logits_stride_elems % 4) == 0,
+                         "head::verify_accept_dev_rng: invalid logits_stride_elems");
+        }
+        const float* qstats = scratch.draft_qstats_f32;
+        if (qstats == nullptr && n_cap > 0) {
+            launch_qstats(proposal.logits_dev, n_cap, vocab, proposal.logits_stride_elems,
+                          params.temperature, wv, wv.verify->qstats, stream);
+            qstats = wv.verify->qstats;
+        }
+        residual_kernel<true><<<blocks, k_res_threads, 0, stream>>>(
+            scratch.probs_f32, proposal.logits_dev, vocab, proposal.logits_stride_elems,
+            proposal.tokens_dev, proposal.count_dev, n_cap, params.temperature, qstats,
+            wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
+    } else {
+        residual_kernel<false><<<blocks, k_res_threads, 0, stream>>>(
+            scratch.probs_f32, nullptr, vocab, 0, proposal.tokens_dev, proposal.count_dev, n_cap,
+            0.0f, nullptr, wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    residual_fallback_kernel<<<blocks, k_res_threads, 0, stream>>>(
+        scratch.probs_f32, vocab, wv.verify->residual_ws, scratch.resid_f32, out);
+    CUDA_CHECK(cudaGetLastError());
+
+    select_gumbel_kernel<SelectScore::gumbel_prob>
+        <<<dim3(static_cast<unsigned>(k_fast_parts), 1u), k_fast, 0, stream>>>(
+            scratch.resid_f32, vocab, vocab, k_fast_parts, 0.0f, 0.0f, 1.0f, 0ULL, 0ULL,
+            rng_dev.seed_dev, rng_dev.g_counter_dev, wv.select, wv.select_done, &out->next,
+            nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 

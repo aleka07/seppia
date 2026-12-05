@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <utility>
 
 namespace seppia::models::qwen4 {
@@ -81,7 +83,27 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       // SEPPIA_PRUNED_HEAD=1 enables exact pruned argmax (T=0 / top_k=1); =2 also enables top_k<=32.
       pruned_head_mode_(cfg.use_pruned_unembed
                             ? std::max(0, env::integer_or("SEPPIA_PRUNED_HEAD", 0))
-                            : 0) {
+                            : 0),
+      adaptive_width_mode_(std::max(0, env::integer_or("SEPPIA_ADAPTIVE_WIDTH", 1))),
+      max_draft_override_(env::integer_or("SEPPIA_MAX_DRAFT_TOKENS", -1)) {
+    if (const char* gs = std::getenv("SEPPIA_ADAPTIVE_GAMMA"); gs != nullptr && gs[0] != '\0') {
+        const float g = std::strtof(gs, nullptr);
+        if (g >= 0.25f && g <= 4.0f) adaptive_gamma_ = g;
+    }
+    if (const char* fs = std::getenv("SEPPIA_FORCE_WIDTH_SEQ"); fs != nullptr && fs[0] != '\0') {
+        const char* p = fs;
+        while (*p != '\0') {
+            char* end = nullptr;
+            const long v = std::strtol(p, &end, 10);
+            if (end == p) {
+                ++p;
+                continue;
+            }
+            if (v >= 1 && v <= k_max_decode_m) force_width_seq_.push_back(static_cast<int>(v));
+            p = end;
+            while (*p == ',' || *p == ' ' || *p == ';') ++p;
+        }
+    }
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -117,7 +139,49 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a, "bf16 dequant MMA", false);
 }
 
+void Qwen4Runtime::clear_switch_graphs() noexcept {
+    verify_switch_graphs_[0].reset();
+    verify_switch_graphs_[1].reset();
+    accept_switch_cache_.clear();
+    switch_prop_tokens_dev_ = nullptr;
+    switch_prop_conf_dev_ = nullptr;
+    switch_prop_count_dev_ = nullptr;
+    switch_capture_failed_ = false;
+}
+
+kernels_q4::AdaptiveWidthPolicy Qwen4Runtime::make_adaptive_policy(bool sparse_qsa) const noexcept {
+    kernels_q4::AdaptiveWidthPolicy pol{};
+    // Empirically calibrated w2c-final P0 T(m) in ms (Step 1A: w3_tm_calib.json).
+    static constexpr float k_dense_ms[8] = {4.945f, 5.468f, 5.981f, 6.154f,
+                                            6.466f, 6.791f, 7.025f, 7.280f};
+    static constexpr float k_sparse_ms[8] = {5.342f, 5.908f, 6.424f, 6.669f,
+                                             7.103f, 7.415f, 7.728f, 7.943f};
+    for (int i = 0; i < 8; ++i) {
+        pol.cost_ms[i] = sparse_qsa ? k_sparse_ms[i] : k_dense_ms[i];
+    }
+    pol.gamma = adaptive_gamma_;
+    if (adaptive_width_mode_ == 4) {
+        pol.num_branches = 4;
+        pol.branch_widths[0] = 1;
+        pol.branch_widths[1] = 2;
+        pol.branch_widths[2] = 4;
+        pol.branch_widths[3] = 8;
+    } else if (adaptive_width_mode_ == 5) {
+        pol.num_branches = 5;
+        pol.branch_widths[0] = 1;
+        pol.branch_widths[1] = 2;
+        pol.branch_widths[2] = 4;
+        pol.branch_widths[3] = 6;
+        pol.branch_widths[4] = 8;
+    } else {
+        pol.num_branches = 8;
+        for (int i = 0; i < 8; ++i) pol.branch_widths[i] = i + 1;
+    }
+    return pol;
+}
+
 Qwen4Runtime::~Qwen4Runtime() noexcept {
+    clear_switch_graphs();
     graphs_.clear();
     vision_.reset();
     if (state_ && state_->ple_copy_stream) {
@@ -154,6 +218,7 @@ std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(
 
 void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
+    clear_switch_graphs();
     graphs_.clear();
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
     num_taps_ = 0;
@@ -502,6 +567,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t o_qtp = qsa_tptrs_b > 0 ? b.add("qsa_tptrs", qsa_tptrs_b, k_align) : 0;
         const std::size_t o_plep =
             b.add("ple_prev", static_cast<std::size_t>(k_max_ple_ngram) * sizeof(int32_t), k_align);
+        const std::size_t o_swp =
+            b.add("sw_params", sizeof(kernels_q4::VerifySwitchParams), k_align);
 
         const std::size_t pl = b.finish();
         state_->fixed_io_arena.resize(pl);
@@ -550,6 +617,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             qsa_tptrs_b > 0 ? reinterpret_cast<float**>(state_->fixed_io_arena.at(o_qtp)) : nullptr;
         state_->dev_ple_prev_tokens =
             reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_plep));
+        state_->dev_switch_params =
+            reinterpret_cast<kernels_q4::VerifySwitchParams*>(state_->fixed_io_arena.at(o_swp));
         if (state_->dev_qsa_k_tail_ptrs != nullptr && state_->num_full > 0) {
             CUDA_CHECK(cudaMemcpyAsync(state_->dev_qsa_k_tail_ptrs, state_->qsa_k_tail,
                                        static_cast<std::size_t>(state_->num_full) * sizeof(float*),
@@ -570,6 +639,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
         state_->host_gdn_ctrl_pinned = reinterpret_cast<kernels::gdn::DeferredCtrl*>(p + 512);
         state_->host_tie_fallback_pinned = reinterpret_cast<int32_t*>(p + 576);
+        state_->host_selected_k_pinned = reinterpret_cast<int32_t*>(p + 640);
     }
 
     if (state_->has_ple) {
@@ -671,6 +741,7 @@ void Qwen4Runtime::allocate_scratch() {
 }
 
 void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
+    clear_switch_graphs();
     graphs_.clear();
     state_->pruned_ready = false;
     state_->pruned_index = {};

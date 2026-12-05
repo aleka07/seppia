@@ -1908,6 +1908,185 @@ void prepare_verify_inputs(int32_t* dev_tokens, int32_t anchor, const int32_t* d
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(32)
+set_verify_switch_params_kernel(VerifySwitchParams* __restrict__ dst, int32_t anchor, int32_t max_k,
+                                int64_t pos0, int64_t rope_pos0, int32_t gdn_pending,
+                                int32_t gdn_read_slot, int32_t prev0, int32_t prev1, int32_t prev2,
+                                int32_t prev3, int32_t n_prev, int32_t force_k, uint64_t rng_seed,
+                                uint64_t rng_u_counter, uint64_t rng_g_counter) {
+    if (threadIdx.x == 0) {
+        dst->anchor = anchor;
+        dst->max_k = max_k;
+        dst->gdn_pending = gdn_pending;
+        dst->gdn_read_slot = gdn_read_slot;
+        dst->pos0 = pos0;
+        dst->rope_pos0 = rope_pos0;
+        dst->ple_prev[0] = prev0;
+        dst->ple_prev[1] = prev1;
+        dst->ple_prev[2] = prev2;
+        dst->ple_prev[3] = prev3;
+        dst->n_prev = n_prev;
+        dst->selected_k = 0;
+        dst->selected_branch = 0;
+        dst->force_k = force_k;
+        dst->rng_seed = rng_seed;
+        dst->rng_u_counter = rng_u_counter;
+        dst->rng_g_counter = rng_g_counter;
+    }
+}
+
+void set_verify_switch_params(VerifySwitchParams* dst, int32_t anchor, int32_t max_k,
+                              int64_t pos0, int64_t rope_pos0, int32_t gdn_pending,
+                              int32_t gdn_read_slot, int32_t prev0, int32_t prev1, int32_t prev2,
+                              int32_t prev3, int32_t n_prev, int32_t force_k, uint64_t rng_seed,
+                              uint64_t rng_u_counter, uint64_t rng_g_counter, cudaStream_t stream) {
+    set_verify_switch_params_kernel<<<1, 32, 0, stream>>>(
+        dst, anchor, max_k, pos0, rope_pos0, gdn_pending, gdn_read_slot, prev0, prev1, prev2, prev3,
+        n_prev, force_k, rng_seed, rng_u_counter, rng_g_counter);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+select_adaptive_width_and_prepare_kernel(VerifySwitchParams* __restrict__ swp,
+                                         const float* __restrict__ conf_dev,
+                                         const int32_t* __restrict__ draft_tokens_dev,
+                                         const int32_t* __restrict__ draft_count_dev,
+                                         uint32_t branch_mask, float gamma, float c0, float c1,
+                                         float c2, float c3, float c4, float c5, float c6, float c7,
+                                         int32_t* __restrict__ dev_tokens,
+                                         int64_t* __restrict__ dev_pos,
+                                         int32_t* __restrict__ dev_gdn_ctrl_i32,
+                                         int32_t* __restrict__ dev_ple_prev,
+                                         uint64_t cond_handle) {
+    const int tid = static_cast<int>(threadIdx.x);
+    int avail = swp->max_k;
+    if (draft_count_dev != nullptr) {
+        const int dc = *draft_count_dev;
+        if (dc < avail) avail = dc;
+    }
+    if (avail < 0) avail = 0;
+    if (avail > 7) avail = 7;
+
+    if (tid == 0) {
+        int best_b = 0;
+        int best_k = 0;
+        const int fk = swp->force_k;
+        float surv = 1.0f;
+        float etok = 1.0f;
+        float best_rate = -1.0f;
+        int b_idx = 0;
+
+        auto eval_k = [&](int k, float cost) {
+            if (k > avail) return;
+            if (k > 0 && fk < 0 && conf_dev != nullptr) {
+                float ci = conf_dev[k - 1];
+                if (!(ci > 0.0f)) ci = 0.0f;
+                else if (ci > 1.0f) ci = 1.0f;
+                const float pi = (gamma == 1.0f) ? ci : powf(ci, gamma);
+                surv *= pi;
+                etok += surv;
+            }
+            if ((branch_mask & (1u << k)) != 0u) {
+                if (fk >= 0) {
+                    if (k <= fk) {
+                        best_b = b_idx;
+                        best_k = k;
+                    }
+                } else if (conf_dev != nullptr) {
+                    const float rate = etok / cost;
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_b = b_idx;
+                        best_k = k;
+                    }
+                } else {
+                    best_b = b_idx;
+                    best_k = k;
+                }
+                ++b_idx;
+            }
+        };
+
+        eval_k(0, c0);
+        eval_k(1, c1);
+        eval_k(2, c2);
+        eval_k(3, c3);
+        eval_k(4, c4);
+        eval_k(5, c5);
+        eval_k(6, c6);
+        eval_k(7, c7);
+
+        swp->selected_k = best_k;
+        swp->selected_branch = best_b;
+
+        dev_tokens[0] = swp->anchor;
+        dev_pos[0] = swp->pos0;
+        dev_pos[1] = swp->rope_pos0;
+        if (dev_gdn_ctrl_i32 != nullptr) {
+            dev_gdn_ctrl_i32[0] = swp->gdn_pending;
+            dev_gdn_ctrl_i32[1] = swp->gdn_read_slot;
+        }
+#if CUDART_VERSION >= 12080
+        if (cond_handle != 0) {
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(cond_handle),
+                                    static_cast<unsigned int>(best_b));
+        }
+#else
+        (void)cond_handle;
+#endif
+    }
+
+    if (tid >= 1 && tid <= avail && draft_tokens_dev != nullptr) {
+        dev_tokens[tid] = draft_tokens_dev[tid - 1];
+    }
+    if (dev_ple_prev != nullptr && tid < swp->n_prev && tid < 4) {
+        dev_ple_prev[tid] = swp->ple_prev[tid];
+    }
+}
+
+void select_adaptive_width_and_prepare(VerifySwitchParams* swp, const float* conf_dev,
+                                       const int32_t* draft_tokens_dev,
+                                       const int32_t* draft_count_dev,
+                                       const AdaptiveWidthPolicy& policy, int32_t* dev_tokens,
+                                       int64_t* dev_pos, int32_t* dev_gdn_ctrl_i32,
+                                       int32_t* dev_ple_prev, uint64_t cond_handle,
+                                       cudaStream_t stream) {
+    uint32_t bmask = 0u;
+    for (int b = 0; b < policy.num_branches && b < 8; ++b) {
+        const int bk = policy.branch_widths[b] - 1;
+        if (bk >= 0 && bk < 8) bmask |= (1u << bk);
+    }
+    if (bmask == 0u) bmask = 1u;
+    select_adaptive_width_and_prepare_kernel<<<1, 32, 0, stream>>>(
+        swp, conf_dev, draft_tokens_dev, draft_count_dev, bmask, policy.gamma, policy.cost_ms[0],
+        policy.cost_ms[1], policy.cost_ms[2], policy.cost_ms[3], policy.cost_ms[4],
+        policy.cost_ms[5], policy.cost_ms[6], policy.cost_ms[7], dev_tokens, dev_pos,
+        dev_gdn_ctrl_i32, dev_ple_prev, cond_handle);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+set_switch_conditional_from_branch_kernel(const VerifySwitchParams* __restrict__ swp,
+                                          uint64_t cond_handle) {
+    if (threadIdx.x == 0) {
+#if CUDART_VERSION >= 12080
+        if (cond_handle != 0) {
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(cond_handle),
+                                    static_cast<unsigned int>(swp->selected_branch));
+        }
+#else
+        (void)swp;
+        (void)cond_handle;
+#endif
+    }
+}
+
+void set_switch_conditional_from_branch(const VerifySwitchParams* swp, uint64_t cond_handle,
+                                        cudaStream_t stream) {
+    set_switch_conditional_from_branch_kernel<<<1, 32, 0, stream>>>(swp, cond_handle);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 __global__ void __launch_bounds__(k_threads)
 imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
                         const int32_t* __restrict__ mrope_thw, int q_heads, int total_heads,
