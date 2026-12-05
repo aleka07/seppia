@@ -181,16 +181,18 @@ Every run starts from an empty KV cache (`reuse=none`). Lossless `bf16` and `fp8
 
 #### 12 GiB & 16 GiB Low-VRAM Support (`--vram-budget`)
 
-`seppia` runs `Qwen4-35B-A3B UD-IQ4_XS` on 12 GiB and 16 GiB GPUs via zero-copy pinned-host MoE layer residency (`--vram-budget auto|16gb|12gb` or `SEPPIA_VRAM_BUDGET`), keeping CUDA graphs enabled with zero overhead on 24 GiB cards and bit-identical logits (`18/18` top-1, `KL = 4.54e-4`). Verified on RTX 4090 under real hardware VRAM caps via [`tools/vram_balloon.cu`](tools/vram_balloon.cu):
+`seppia` runs `Qwen4-35B-A3B UD-IQ4_XS` with **128K context** on 12 GiB and 16 GiB GPUs via an **on-device per-expert GPU LRU slot cache** (`src/kernels/moe/cache.cu`). All 256 experts per layer live in 2 MiB hugepage-backed pinned RAM (`5.4 s` load), while hot experts stay resident in a per-layer VRAM slot pool. LRU admission, eviction, slot remapping, and miss fills run 100% on the GPU inside the captured CUDA graph with zero CPU syncs, zero overhead on 24 GiB cards, and bit-exact logits (`18/18` top-1, `KL = 0.000e+00`, `cos = 1.000000`). Verified on RTX 3090 under real hardware VRAM caps via [`tools/vram_balloon.cu`](tools/vram_balloon.cu) (`ctx=131,072`, `kv=seal2`, `code`):
 
-| Simulated VRAM (`vram_balloon`) | Offloaded MoE Layers | Active VRAM | Plain Decode | Native MTP | `DFlash2` Decode |
-|---|---:|---:|---:|---:|---:|
-| **16 GiB** (`--leave-mib 16384`) | 12–14 / 40 (`4.9–5.7 GiB`) | 14.3 GiB | 61.9 tok/s | — | **120.6 tok/s** |
-| **12 GiB** (`--leave-mib 12288`) | 22–24 / 40 (`8.9–9.8 GiB`) | 10.2 GiB | 38.5 tok/s | **67.9 tok/s** | **75.8–79.3 tok/s** |
+| Simulated VRAM (`vram_balloon`, RTX 3090) | Cached Slots / Layer | Cache Hit Rate | Peak VRAM | Plain Decode | Native MTP | `DFlash2` Decode |
+|---|---:|---:|---:|---:|---:|---:|
+| **16 GiB** (`--leave-mib 16384`) | 183–192 / 256 | 95.3%–97.6% | 15.2 GiB | 149.0 tok/s | — | **470.9 tok/s** |
+| **12 GiB** (`--leave-mib 12288`) | 120–129 / 256 | 83.4%–90.5% | 11.2 GiB | 125.3 tok/s | **162.1 tok/s** | **280.9 tok/s** |
+
+At 12 GiB with a 32K-token prompt (`ctx=131,072`), RTX 3090 sustains **3,355 tok/s** cold prefill and **224.2 tok/s** `DFlash2` decode in `11.3 GiB` VRAM.
 
 ```bash
-# Auto-fits 12 GiB or 16 GiB GPUs (or pass an explicit cap like --vram-budget 12gb)
-./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf   --vram-budget auto --ctx 8192 --port 8003
+# Auto-fits 12 GiB or 16 GiB GPUs with 128K context (or pass an explicit cap like --vram-budget 12gb)
+./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2   --quant kv=seal2 --embed-host --vram-budget auto --ctx 131072 --port 8003
 ```
 
 #### Agent CLI: `warmup`, `suffix-build`, and `doctor`
