@@ -126,11 +126,28 @@ struct QsaIndexAppend {
     const int64_t* pos_dev = nullptr;
     float* k_raw_tail = nullptr;
     uint8_t* k_pool_fp8 = nullptr;
+    float* prev_tail_snap = nullptr;
+    uint16_t* k_raw_snap = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppend>);
 
 void qsa_index_append(const QsaIndexAppend& args, Stream stream);
+
+struct QsaCommitTailBatched {
+    float* const* k_raw_tail_ptrs = nullptr;
+    const float* prev_tail_snap = nullptr;
+    const uint16_t* k_raw_snap = nullptr;
+    int num_layers = 0;
+    int compress_ratio = k_qsa_compress_ratio;
+    int max_tokens = k_gqa_max_m;
+    int64_t pos0 = 0;
+    int committed_tokens = 0;
+};
+static_assert(std::is_trivially_copyable_v<QsaCommitTailBatched>);
+static_assert(!std::is_polymorphic_v<QsaCommitTailBatched>);
+
+void qsa_commit_tail_batched(const QsaCommitTailBatched& args, Stream stream);
 
 struct QsaIndexSelect {
     const void* q_idx = nullptr;

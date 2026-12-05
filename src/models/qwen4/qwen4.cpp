@@ -5,6 +5,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "core/host/perf.h"
 #include "models/common/registry.h"
 #include "models/qwen4/qwen4_kernels.h"
@@ -71,7 +72,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       edit_plan_(std::move(edit_plan)),
       stream_(cuda::OwnedStream::create(true)),
       state_(std::make_unique<State>()),
-      graphs_enabled_(cfg.use_cuda_graphs) {
+      graphs_enabled_(cfg.use_cuda_graphs),
+      m2_qsa_fix_(env::integer_or("SEPPIA_M2_QSA_FIX", 1) != 0) {
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -410,6 +412,22 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             rwb.scratch_bytes > 0 ? b.add("rtr_ws", rwb.scratch_bytes, k_align) : 0;
         const std::size_t o_rct =
             rwb.counter_bytes > 0 ? b.add("rtr_cnt", rwb.counter_bytes, k_align) : 0;
+        const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+        const std::size_t qsa_tsnap_b =
+            spec_enabled ? static_cast<std::size_t>(state_->num_full) *
+                               static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) *
+                               sizeof(float)
+                         : 0;
+        const std::size_t qsa_ksnap_b =
+            spec_enabled ? static_cast<std::size_t>(state_->num_full) *
+                               static_cast<std::size_t>(k_max_decode_m) *
+                               static_cast<std::size_t>(idx_hd) * sizeof(uint16_t)
+                         : 0;
+        const std::size_t qsa_tptrs_b =
+            spec_enabled ? static_cast<std::size_t>(state_->num_full) * sizeof(float*) : 0;
+        const std::size_t o_qts = qsa_tsnap_b > 0 ? b.add("qsa_tsnap", qsa_tsnap_b, k_align) : 0;
+        const std::size_t o_qks = qsa_ksnap_b > 0 ? b.add("qsa_ksnap", qsa_ksnap_b, k_align) : 0;
+        const std::size_t o_qtp = qsa_tptrs_b > 0 ? b.add("qsa_tptrs", qsa_tptrs_b, k_align) : 0;
 
         const std::size_t pl = b.finish();
         state_->fixed_io_arena.resize(pl);
@@ -445,6 +463,19 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             rwb.counter_bytes > 0 ? reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_rct))
                                   : nullptr;
         state_->router_counter_bytes = rwb.counter_bytes;
+        state_->qsa_tail_snap =
+            qsa_tsnap_b > 0 ? reinterpret_cast<float*>(state_->fixed_io_arena.at(o_qts)) : nullptr;
+        state_->qsa_k_raw_snap =
+            qsa_ksnap_b > 0 ? reinterpret_cast<uint16_t*>(state_->fixed_io_arena.at(o_qks))
+                            : nullptr;
+        state_->dev_qsa_k_tail_ptrs =
+            qsa_tptrs_b > 0 ? reinterpret_cast<float**>(state_->fixed_io_arena.at(o_qtp)) : nullptr;
+        if (state_->dev_qsa_k_tail_ptrs != nullptr && state_->num_full > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->dev_qsa_k_tail_ptrs, state_->qsa_k_tail,
+                                       static_cast<std::size_t>(state_->num_full) * sizeof(float*),
+                                       cudaMemcpyHostToDevice, stream_.get()));
+            cuda::sync_setup(stream_.get());
+        }
     }
 
     {

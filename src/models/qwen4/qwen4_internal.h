@@ -214,6 +214,9 @@ struct State {
     std::size_t router_scratch_bytes = 0;
     uint32_t* router_counters = nullptr;
     std::size_t router_counter_bytes = 0;
+    float* qsa_tail_snap = nullptr;
+    uint16_t* qsa_k_raw_snap = nullptr;
+    float** dev_qsa_k_tail_ptrs = nullptr;
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
@@ -399,7 +402,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
-                                            bool sparse_qsa) const;
+                                            bool sparse_qsa, bool record_snapshots) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -415,6 +418,7 @@ class Qwen4Runtime final : public ModelRuntime {
                           bool sparse_qsa = true) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void rollback_recurrent_to(int accepted_idx);
+    void commit_accepted(int round_pos, int keep_acc, int k_draft);
     void seal_step_all_layers(int m) const;
 
     RuntimeConfig cfg_{};
@@ -431,6 +435,7 @@ class Qwen4Runtime final : public ModelRuntime {
     model::GraphCache<GraphKey, std::monostate, 32> graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
+    bool m2_qsa_fix_ = true;
 };
 
 }  // namespace seppia::models::qwen4

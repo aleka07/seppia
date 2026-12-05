@@ -88,6 +88,27 @@ void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
                                            state_->rollback_total_ctas, accepted_idx, stream_.get());
 }
 
+void Qwen4Runtime::commit_accepted(int round_pos, int keep_acc, int k_draft) {
+    if (keep_acc < k_draft) {
+        rollback_recurrent_to(keep_acc);
+        if (m2_qsa_fix_ && state_->dev_qsa_k_tail_ptrs != nullptr &&
+            state_->qsa_tail_snap != nullptr && state_->qsa_k_raw_snap != nullptr) {
+            const int idx_ratio =
+                model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+            kernels::attn::QsaCommitTailBatched cb{};
+            cb.k_raw_tail_ptrs = state_->dev_qsa_k_tail_ptrs;
+            cb.prev_tail_snap = state_->qsa_tail_snap;
+            cb.k_raw_snap = state_->qsa_k_raw_snap;
+            cb.num_layers = state_->num_full;
+            cb.compress_ratio = idx_ratio;
+            cb.max_tokens = k_max_decode_m;
+            cb.pos0 = static_cast<int64_t>(round_pos);
+            cb.committed_tokens = keep_acc + 1;
+            kernels::attn::qsa_commit_tail_batched(cb, stream_.get());
+        }
+    }
+}
+
 SpecStats Qwen4Runtime::run_plain_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
@@ -361,9 +382,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
         const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
 
-        if (keep_acc < k_draft) {
-            rollback_recurrent_to(keep_acc);
-        }
+        commit_accepted(round_pos, keep_acc, k_draft);
         for (int i = 0; i <= keep_acc; ++i) {
             state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
         }

@@ -139,9 +139,26 @@ qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
 __global__ void __launch_bounds__(32)
 qsa_save_tail_kernel(const uint16_t* __restrict__ k_raw, int compress_ratio, int tokens,
                      int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                     float* __restrict__ k_raw_tail) {
+                     float* __restrict__ k_raw_tail, float* __restrict__ prev_tail_snap,
+                     uint16_t* __restrict__ k_raw_snap) {
     const int lane = static_cast<int>(threadIdx.x);
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    if (prev_tail_snap != nullptr) {
+        for (int s = 0; s < compress_ratio; ++s) {
+            const float4 old_v = *reinterpret_cast<const float4*>(
+                k_raw_tail + static_cast<std::size_t>(s) * k_qsa_head_dim + 4 * lane);
+            *reinterpret_cast<float4*>(
+                prev_tail_snap + static_cast<std::size_t>(s) * k_qsa_head_dim + 4 * lane) = old_v;
+        }
+    }
+    if (k_raw_snap != nullptr) {
+        for (int r = 0; r < tokens; ++r) {
+            const uint2 raw_v = *reinterpret_cast<const uint2*>(
+                k_raw + static_cast<std::size_t>(r) * k_qsa_head_dim + 4 * lane);
+            *reinterpret_cast<uint2*>(
+                k_raw_snap + static_cast<std::size_t>(r) * k_qsa_head_dim + 4 * lane) = raw_v;
+        }
+    }
     const int64_t n_end = p0 + tokens;
     const int64_t tail_start = (n_end / compress_ratio) * compress_ratio;
     const int64_t write_lo = p0 > tail_start ? p0 : tail_start;
@@ -152,6 +169,45 @@ qsa_save_tail_kernel(const uint16_t* __restrict__ k_raw, int compress_ratio, int
         *reinterpret_cast<float4*>(
             k_raw_tail + static_cast<std::size_t>(slot) * k_qsa_head_dim + 4 * lane) =
             make_float4(v[0], v[1], v[2], v[3]);
+    }
+}
+
+__global__ void __launch_bounds__(32)
+qsa_commit_tail_batched_kernel(float* const* __restrict__ k_raw_tail_ptrs,
+                               const float* __restrict__ prev_tail_snap,
+                               const uint16_t* __restrict__ k_raw_snap, int compress_ratio,
+                               int max_tokens, int64_t pos0, int committed_tokens) {
+    const int f = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    float* const k_raw_tail = k_raw_tail_ptrs[f];
+    const float* const prev_tail =
+        prev_tail_snap +
+        static_cast<std::size_t>(f) * static_cast<std::size_t>(compress_ratio) * k_qsa_head_dim;
+    const uint16_t* const k_raw =
+        k_raw_snap +
+        static_cast<std::size_t>(f) * static_cast<std::size_t>(max_tokens) * k_qsa_head_dim;
+
+    const int64_t e_pos = pos0 + committed_tokens;
+    const int64_t tail_start = (e_pos / compress_ratio) * compress_ratio;
+    const int live_slots = static_cast<int>(e_pos - tail_start);
+
+    for (int j = 0; j < compress_ratio; ++j) {
+        float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (j < live_slots) {
+            const int64_t t = tail_start + j;
+            if (t < pos0) {
+                const int old_slot = static_cast<int>(t % compress_ratio);
+                out = *reinterpret_cast<const float4*>(
+                    prev_tail + static_cast<std::size_t>(old_slot) * k_qsa_head_dim + 4 * lane);
+            } else {
+                float v[4];
+                load_bf16x4(
+                    k_raw + static_cast<std::size_t>(t - pos0) * k_qsa_head_dim + 4 * lane, v);
+                out = make_float4(v[0], v[1], v[2], v[3]);
+            }
+        }
+        *reinterpret_cast<float4*>(
+            k_raw_tail + static_cast<std::size_t>(j) * k_qsa_head_dim + 4 * lane) = out;
     }
 }
 
@@ -1187,7 +1243,23 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
 
     qsa_save_tail_kernel<<<1, 32, 0, s>>>(static_cast<const uint16_t*>(args.k_raw),
                                           args.compress_ratio, args.tokens, args.pos0, args.pos_dev,
-                                          args.k_raw_tail);
+                                          args.k_raw_tail, args.prev_tail_snap, args.k_raw_snap);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_commit_tail_batched(const QsaCommitTailBatched& args, Stream stream) {
+    if (args.num_layers <= 0 || args.committed_tokens <= 0) return;
+    SEPPIA_CHECK(args.compress_ratio >= 1 && args.compress_ratio <= 16,
+                 "qsa_commit_tail_batched: invalid compress_ratio");
+    SEPPIA_CHECK(args.committed_tokens <= args.max_tokens,
+                 "qsa_commit_tail_batched: committed_tokens > max_tokens");
+    SEPPIA_CHECK(args.k_raw_tail_ptrs != nullptr && args.prev_tail_snap != nullptr &&
+                     args.k_raw_snap != nullptr,
+                 "qsa_commit_tail_batched: null pointer");
+    auto s = static_cast<cudaStream_t>(stream);
+    qsa_commit_tail_batched_kernel<<<static_cast<unsigned>(args.num_layers), 32, 0, s>>>(
+        args.k_raw_tail_ptrs, args.prev_tail_snap, args.k_raw_snap, args.compress_ratio,
+        args.max_tokens, args.pos0, args.committed_tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 
