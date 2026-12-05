@@ -181,6 +181,10 @@ Every run starts from an empty KV cache (`reuse=none`). Lossless `bf16` and `fp8
 
 #### 12 GiB & 16 GiB Low-VRAM Support (`--vram-budget`)
 
+<p align="center">
+  <img src="docs/assets/fig_vram_lru_scaling.png" alt="seppia GPU Per-Expert LRU Cache scaling across 12 GiB, 16 GiB, and 24 GiB VRAM" width="100%">
+</p>
+
 `seppia` runs `Qwen4-35B-A3B UD-IQ4_XS` with **128K context** on 12 GiB and 16 GiB GPUs via an **on-device per-expert GPU LRU slot cache** (`src/kernels/moe/cache.cu`). All 256 experts per layer live in 2 MiB hugepage-backed pinned RAM (`5.4 s` load), while hot experts stay resident in a per-layer VRAM slot pool. LRU admission, eviction, slot remapping, and miss fills run 100% on the GPU inside the captured CUDA graph with zero CPU syncs, zero overhead on 24 GiB cards, and bit-exact logits (`18/18` top-1, `KL = 0.000e+00`, `cos = 1.000000`). Verified on RTX 3090 under real hardware VRAM caps via [`tools/vram_balloon.cu`](tools/vram_balloon.cu) (`ctx=131,072`, `kv=seal2`, `code`):
 
 | Simulated VRAM (`vram_balloon`, RTX 3090) | Cached Slots / Layer | Cache Hit Rate | Peak VRAM | Plain Decode | Native MTP | `DFlash2` Decode |
@@ -188,7 +192,7 @@ Every run starts from an empty KV cache (`reuse=none`). Lossless `bf16` and `fp8
 | **16 GiB** (`--leave-mib 16384`) | 183–192 / 256 | 95.3%–97.6% | 15.2 GiB | 149.0 tok/s | — | **470.9 tok/s** |
 | **12 GiB** (`--leave-mib 12288`) | 120–129 / 256 | 83.4%–90.5% | 11.2 GiB | 125.3 tok/s | **162.1 tok/s** | **280.9 tok/s** |
 
-At 12 GiB with a 32K-token prompt (`ctx=131,072`), RTX 3090 sustains **3,355 tok/s** cold prefill and **224.2 tok/s** `DFlash2` decode in `11.3 GiB` VRAM.
+At 12 GiB with a 32K-token prompt (`ctx=131,072`), RTX 3090 sustains **3,355 tok/s** cold prefill and **224.2 tok/s** `DFlash2` decode in `11.3 GiB` VRAM. Because `seal2` uses only ~1.95 GiB for 1M tokens on Qwen4-35B-A3B, `--ctx` scales above 128K up to 512K–1M on 12–16 GiB GPUs (trading ~15 cached MoE slots/layer per extra GiB of KV).
 
 ```bash
 # Auto-fits 12 GiB or 16 GiB GPUs with 128K context (or pass an explicit cap like --vram-budget 12gb)
