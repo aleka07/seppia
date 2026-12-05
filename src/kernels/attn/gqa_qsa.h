@@ -12,10 +12,15 @@ namespace seppia::kernels::attn {
 inline constexpr int k_gqa_max_m = 8;
 inline constexpr int k_gqa_head_dim = 256;
 inline constexpr int k_gqa_seal_halves = 2;
-inline constexpr int k_gqa_max_splits = 32;
+inline constexpr int k_gqa_max_splits = 64;
 inline constexpr int k_qsa_head_dim = 128;
 inline constexpr int k_qsa_compress_ratio = 4;
 inline constexpr int k_qsa_max_top_blocks = 512;
+inline constexpr int k_gqa_union_cap = 4112;
+
+bool qsa_union_enabled() noexcept;
+int qsa_union_mode() noexcept;                   // 0: stock, 1: fused select + union decode, 2: fused select only
+void set_qsa_union_override(int mode) noexcept;  // -1: env SEPPIA_QSA_UNION (default 1), 0: off, 1: on, 2: select-only
 
 struct GqaShape {
     int q_heads = 16;
