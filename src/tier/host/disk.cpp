@@ -19,15 +19,17 @@ namespace seppia::tier::disk {
 namespace {
 
 constexpr std::array<char, 4> k_magic = {'S', 'P', 'K', 'V'};
-constexpr uint32_t k_version = 1;
-constexpr std::size_t k_header_bytes = 80;
+constexpr uint32_t k_version = 2;
+constexpr std::size_t k_header_bytes = 88;
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
 constexpr uint64_t k_max_drafter_context = uint64_t{1} << 20;
+constexpr uint64_t k_max_runtime_metadata = uint64_t{1} << 20;
 
 struct FileHeader {
     Fingerprint fingerprint{};
     uint64_t token_count = 0;
     uint64_t drafter_context_count = 0;
+    uint64_t runtime_metadata_count = 0;
     uint64_t payload_bytes = 0;
     uint64_t last_used_tick = 0;
 };
@@ -60,8 +62,9 @@ std::array<std::byte, k_header_bytes> encode_header(const FileHeader& h) noexcep
     write_le<uint32_t>(buf.data() + 44, h.fingerprint.layout_version);
     write_le<uint64_t>(buf.data() + 48, h.token_count);
     write_le<uint64_t>(buf.data() + 56, h.drafter_context_count);
-    write_le<uint64_t>(buf.data() + 64, h.payload_bytes);
-    write_le<uint64_t>(buf.data() + 72, h.last_used_tick);
+    write_le<uint64_t>(buf.data() + 64, h.runtime_metadata_count);
+    write_le<uint64_t>(buf.data() + 72, h.payload_bytes);
+    write_le<uint64_t>(buf.data() + 80, h.last_used_tick);
     return buf;
 }
 
@@ -78,8 +81,9 @@ std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_byte
     h.fingerprint.layout_version = read_le<uint32_t>(buf.data() + 44);
     h.token_count = read_le<uint64_t>(buf.data() + 48);
     h.drafter_context_count = read_le<uint64_t>(buf.data() + 56);
-    h.payload_bytes = read_le<uint64_t>(buf.data() + 64);
-    h.last_used_tick = read_le<uint64_t>(buf.data() + 72);
+    h.runtime_metadata_count = read_le<uint64_t>(buf.data() + 64);
+    h.payload_bytes = read_le<uint64_t>(buf.data() + 72);
+    h.last_used_tick = read_le<uint64_t>(buf.data() + 80);
     return h;
 }
 
@@ -109,6 +113,10 @@ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
     if (!entry.drafter_context.empty()) {
         out.write(reinterpret_cast<const char*>(entry.drafter_context.data()),
                   static_cast<std::streamsize>(entry.drafter_context.size() * sizeof(int32_t)));
+    }
+    if (!entry.runtime_metadata.empty()) {
+        out.write(reinterpret_cast<const char*>(entry.runtime_metadata.data()),
+                  static_cast<std::streamsize>(entry.runtime_metadata.size() * sizeof(int32_t)));
     }
     if (!blob.empty()) {
         out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
@@ -151,10 +159,14 @@ class DiskStore final : public Store {
                                            int min_tokens) const override {
         std::lock_guard lock(mu_);
         const std::size_t min_len = min_tokens > 0 ? static_cast<std::size_t>(min_tokens) : 0;
+        const bool allow_equal = env::integer_or("SEPPIA_M1_PARKED_FIX", 1) != 0;
         const Slot* best = nullptr;
         for (const Slot& s : slots_) {
             const auto& toks = s.meta->entry.tokens;
-            if (toks.size() < min_len || toks.size() >= prompt.size()) continue;
+            if (toks.size() < min_len ||
+                (allow_equal ? toks.size() > prompt.size() : toks.size() >= prompt.size())) {
+                continue;
+            }
             if (best && toks.size() <= best->meta->entry.tokens.size()) continue;
             if (std::equal(toks.begin(), toks.end(), prompt.begin())) {
                 best = &s;
@@ -211,6 +223,7 @@ class DiskStore final : public Store {
         hdr.fingerprint = fingerprint_;
         hdr.token_count = static_cast<uint64_t>(entry.tokens.size());
         hdr.drafter_context_count = static_cast<uint64_t>(entry.drafter_context.size());
+        hdr.runtime_metadata_count = static_cast<uint64_t>(entry.runtime_metadata.size());
         hdr.payload_bytes = static_cast<uint64_t>(blob.size());
         hdr.last_used_tick = tick;
 
@@ -218,7 +231,8 @@ class DiskStore final : public Store {
 
         const uint64_t payload_offset =
             k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
-            entry.drafter_context.size() * sizeof(int32_t);
+            entry.drafter_context.size() * sizeof(int32_t) +
+            entry.runtime_metadata.size() * sizeof(int32_t);
         const uint64_t id = next_id_++;
         auto m = std::make_shared<const Meta>(Meta{
             id,
@@ -348,13 +362,15 @@ class DiskStore final : public Store {
 
         const auto hdr = decode_header(raw_hdr);
         if (!hdr.has_value() || hdr->fingerprint != fingerprint_) return std::nullopt;
-        if (hdr->token_count > k_max_tokens || hdr->drafter_context_count > k_max_drafter_context) {
+        if (hdr->token_count > k_max_tokens || hdr->drafter_context_count > k_max_drafter_context ||
+            hdr->runtime_metadata_count > k_max_runtime_metadata) {
             return std::nullopt;
         }
 
         const uint64_t tok_bytes = hdr->token_count * sizeof(int32_t);
         const uint64_t draft_bytes = hdr->drafter_context_count * sizeof(int32_t);
-        const uint64_t payload_offset = k_header_bytes + tok_bytes + draft_bytes;
+        const uint64_t rt_bytes = hdr->runtime_metadata_count * sizeof(int32_t);
+        const uint64_t payload_offset = k_header_bytes + tok_bytes + draft_bytes + rt_bytes;
         if (payload_offset > file_bytes || hdr->payload_bytes != file_bytes - payload_offset) {
             return std::nullopt;
         }
@@ -369,6 +385,12 @@ class DiskStore final : public Store {
         if (draft_bytes > 0) {
             in.read(reinterpret_cast<char*>(entry.drafter_context.data()),
                     static_cast<std::streamsize>(draft_bytes));
+            if (!in.good()) return std::nullopt;
+        }
+        entry.runtime_metadata.resize(static_cast<std::size_t>(hdr->runtime_metadata_count));
+        if (rt_bytes > 0) {
+            in.read(reinterpret_cast<char*>(entry.runtime_metadata.data()),
+                    static_cast<std::streamsize>(rt_bytes));
             if (!in.good()) return std::nullopt;
         }
 

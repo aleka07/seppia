@@ -1235,12 +1235,13 @@ std::vector<DeviceSpan> Dspark::checkpoint_write_spans() {
 
 std::span<const int32_t> Dspark::context_tokens() const noexcept { return checkpoint_extra_; }
 
-void Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
+bool Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
     last_stream_ = stream;
     has_checkpoint_ = true;
     checkpoint_length_ = ctx_;
     checkpoint_clobbered_ = true;
     checkpoint_extra_.assign(ctx_tokens.begin(), ctx_tokens.end());
+    return true;
 }
 
 float Dspark::effective_min_confidence() const noexcept {
@@ -1349,11 +1350,12 @@ class SuffixDrafter final : public Drafter {
     std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
     std::span<const int32_t> context_tokens() const noexcept override { return {}; }
 
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
         (void)ctx_tokens;
         last_stream_ = stream;
         suffix_.reset();
         suffix_.save_checkpoint();
+        return true;
     }
 
   private:
@@ -1500,11 +1502,12 @@ class HybridDrafter final : public DeviceDrafter {
         return dspark_.context_tokens();
     }
 
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
-        dspark_.adopt_checkpoint(ctx_tokens, stream);
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
+        if (!dspark_.adopt_checkpoint(ctx_tokens, stream)) return false;
         suffix_.reset();
         suffix_.save_checkpoint();
         last_grafted_ = false;
+        return true;
     }
 
     const kd::TreeProposal* tree_proposal_dev() const noexcept override {

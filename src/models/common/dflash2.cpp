@@ -664,10 +664,11 @@ class HybridDFlash2 final : public draft::Drafter {
         return dflash2_.context_tokens();
     }
 
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
-        dflash2_.adopt_checkpoint(ctx_tokens, stream);
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
+        if (!dflash2_.adopt_checkpoint(ctx_tokens, stream)) return false;
         suffix_.reset();
         suffix_.save_checkpoint();
+        return true;
     }
 
   private:
@@ -1289,10 +1290,28 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
 void DFlash2::reset(Stream stream) {
     last_stream_ = stream;
     length_ = 0;
+    has_checkpoint_ = false;
     obs_count_ = 0;
     win_pos_ = 0;
     miss_mask_.fill(0u);
     active_tier_ = 0;
+    if (num_tiers_ > 1) {
+        const int pruned_tiers = num_tiers_ - 1;
+        std::fill(hot_mask_.begin(), hot_mask_.end(), uint8_t{0});
+        for (int t = 0; t < pruned_tiers; ++t) {
+            const ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
+            const uint8_t bit = static_cast<uint8_t>(1u << t);
+            for (int s = 0; s < k_shortlist_hot_slots; ++s) {
+                const int32_t tok = st.hot_offset + s;
+                hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = tok;
+                if (tok >= 0 && tok < valid_vocab_) {
+                    hot_mask_[static_cast<std::size_t>(tok)] |= bit;
+                }
+            }
+            hot_cursor_[static_cast<std::size_t>(t)] = 0;
+            ++hot_gen_[static_cast<std::size_t>(t)];
+        }
+    }
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
 }
 
@@ -1405,6 +1424,32 @@ void DFlash2::save_checkpoint(Stream stream) {
     CUDA_CHECK(
         cudaMemcpyAsync(checkpoint_buf_, kv_ring_base_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
     checkpoint_length_ = length_;
+    ckpt_active_tier_ = active_tier_;
+    ckpt_obs_count_ = obs_count_;
+    ckpt_win_pos_ = win_pos_;
+    ckpt_miss_mask_ = miss_mask_;
+    ckpt_hot_cursor_ = hot_cursor_;
+    ckpt_hot_ring_ = hot_ring_;
+
+    constexpr int32_t k_df2_meta_magic = 0x44463231;  // "DF21"
+    constexpr int32_t k_df2_meta_ver = 1;
+    const int pruned_tiers = num_tiers_ > 1 ? (num_tiers_ - 1) : 0;
+    ckpt_ctx_meta_.clear();
+    ckpt_ctx_meta_.reserve(
+        static_cast<std::size_t>(7 + pruned_tiers * (2 + k_shortlist_hot_slots)));
+    ckpt_ctx_meta_.push_back(k_df2_meta_magic);
+    ckpt_ctx_meta_.push_back(k_df2_meta_ver);
+    ckpt_ctx_meta_.push_back(checkpoint_length_);
+    ckpt_ctx_meta_.push_back(pruned_tiers);
+    ckpt_ctx_meta_.push_back(ckpt_active_tier_);
+    ckpt_ctx_meta_.push_back(ckpt_obs_count_);
+    ckpt_ctx_meta_.push_back(ckpt_win_pos_);
+    for (int t = 0; t < pruned_tiers; ++t) {
+        ckpt_ctx_meta_.push_back(static_cast<int32_t>(ckpt_miss_mask_[static_cast<std::size_t>(t)]));
+        ckpt_ctx_meta_.push_back(ckpt_hot_cursor_[static_cast<std::size_t>(t)]);
+        const auto& ring = ckpt_hot_ring_[static_cast<std::size_t>(t)];
+        ckpt_ctx_meta_.insert(ckpt_ctx_meta_.end(), ring.begin(), ring.end());
+    }
     has_checkpoint_ = true;
 }
 
@@ -1414,6 +1459,26 @@ void DFlash2::restore_checkpoint(Stream stream) {
     CUDA_CHECK(
         cudaMemcpyAsync(kv_ring_base_, checkpoint_buf_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
     length_ = checkpoint_length_;
+    active_tier_ = ckpt_active_tier_;
+    obs_count_ = ckpt_obs_count_;
+    win_pos_ = ckpt_win_pos_;
+    miss_mask_ = ckpt_miss_mask_;
+    hot_cursor_ = ckpt_hot_cursor_;
+    hot_ring_ = ckpt_hot_ring_;
+    if (num_tiers_ > 1) {
+        const int pruned_tiers = num_tiers_ - 1;
+        std::fill(hot_mask_.begin(), hot_mask_.end(), uint8_t{0});
+        for (int t = 0; t < pruned_tiers; ++t) {
+            const uint8_t bit = static_cast<uint8_t>(1u << t);
+            const auto& ring = hot_ring_[static_cast<std::size_t>(t)];
+            for (int32_t tok : ring) {
+                if (tok >= 0 && tok < valid_vocab_) {
+                    hot_mask_[static_cast<std::size_t>(tok)] |= bit;
+                }
+            }
+            ++hot_gen_[static_cast<std::size_t>(t)];
+        }
+    }
 }
 
 std::vector<ConstDeviceSpan> DFlash2::checkpoint_read_spans() const {
@@ -1424,12 +1489,52 @@ std::vector<DeviceSpan> DFlash2::checkpoint_write_spans() {
     return {DeviceSpan{checkpoint_buf_, kv_ring_bytes_, 0, 1}};
 }
 
-std::span<const int32_t> DFlash2::context_tokens() const noexcept { return {}; }
+std::span<const int32_t> DFlash2::context_tokens() const noexcept { return ckpt_ctx_meta_; }
 
-void DFlash2::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
-    (void)ctx_tokens;
+bool DFlash2::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
     last_stream_ = stream;
+    constexpr int32_t k_df2_meta_magic = 0x44463231;  // "DF21"
+    constexpr int32_t k_df2_meta_ver = 1;
+    const int expected_pruned = num_tiers_ > 1 ? (num_tiers_ - 1) : 0;
+    const std::size_t expected_size =
+        static_cast<std::size_t>(7 + expected_pruned * (2 + k_shortlist_hot_slots));
+    if (ctx_tokens.size() != expected_size) return false;
+    if (ctx_tokens[0] != k_df2_meta_magic || ctx_tokens[1] != k_df2_meta_ver) return false;
+    const int ckpt_len = ctx_tokens[2];
+    const int pruned = ctx_tokens[3];
+    const int tier = ctx_tokens[4];
+    const int obs = ctx_tokens[5];
+    const int win = ctx_tokens[6];
+    if (ckpt_len < 0 || pruned != expected_pruned) return false;
+    if (tier < 0 || tier >= std::max(1, num_tiers_)) return false;
+    if (obs < 0 || obs > 32 || win < 0 || win >= 32) return false;
+
+    std::array<uint32_t, k_max_shortlist_tiers - 1> new_miss{};
+    std::array<int, k_max_shortlist_tiers - 1> new_cursor{};
+    std::array<std::array<int32_t, k_shortlist_hot_slots>, k_max_shortlist_tiers - 1> new_ring{};
+    std::size_t off = 7;
+    for (int t = 0; t < pruned; ++t) {
+        new_miss[static_cast<std::size_t>(t)] = static_cast<uint32_t>(ctx_tokens[off++]);
+        const int cur = ctx_tokens[off++];
+        if (cur < 0 || cur >= k_shortlist_hot_slots) return false;
+        new_cursor[static_cast<std::size_t>(t)] = cur;
+        for (int s = 0; s < k_shortlist_hot_slots; ++s) {
+            const int32_t tok = ctx_tokens[off++];
+            if (tok < -1 || tok >= valid_vocab_) return false;
+            new_ring[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = tok;
+        }
+    }
+
+    checkpoint_length_ = ckpt_len;
+    ckpt_active_tier_ = tier;
+    ckpt_obs_count_ = obs;
+    ckpt_win_pos_ = win;
+    ckpt_miss_mask_ = new_miss;
+    ckpt_hot_cursor_ = new_cursor;
+    ckpt_hot_ring_ = new_ring;
+    ckpt_ctx_meta_.assign(ctx_tokens.begin(), ctx_tokens.end());
     has_checkpoint_ = true;
+    return true;
 }
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

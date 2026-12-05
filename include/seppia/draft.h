@@ -104,7 +104,7 @@ class Drafter {
     virtual std::vector<ConstDeviceSpan> checkpoint_read_spans() const = 0;
     virtual std::vector<DeviceSpan> checkpoint_write_spans() = 0;
     virtual std::span<const int32_t> context_tokens() const noexcept = 0;
-    virtual void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) = 0;
+    virtual bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) = 0;
 };
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }

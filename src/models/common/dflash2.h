@@ -269,7 +269,7 @@ class DFlash2 final : public draft::Drafter {
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override;
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const Config& config() const noexcept { return cfg_; }
     std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
@@ -346,6 +346,14 @@ class DFlash2 final : public draft::Drafter {
     int obs_count_ = 0;
     int win_pos_ = 0;
     std::array<uint32_t, k_max_shortlist_tiers - 1> miss_mask_{};
+
+    int ckpt_active_tier_ = 0;
+    int ckpt_obs_count_ = 0;
+    int ckpt_win_pos_ = 0;
+    std::array<uint32_t, k_max_shortlist_tiers - 1> ckpt_miss_mask_{};
+    std::array<int, k_max_shortlist_tiers - 1> ckpt_hot_cursor_{};
+    std::array<std::array<int32_t, k_shortlist_hot_slots>, k_max_shortlist_tiers - 1> ckpt_hot_ring_{};
+    std::vector<int32_t> ckpt_ctx_meta_;
 
     std::array<cuda::Graph, k_max_shortlist_tiers> draft_graphs_{};
     std::array<cuda::Graph, k_max_block_size> commit_graphs_{};

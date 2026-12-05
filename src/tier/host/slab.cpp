@@ -1,6 +1,7 @@
 #include "tier/host/slab.h"
 
 #include "core/host/math.h"
+#include "core/host/os.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -131,10 +132,14 @@ std::vector<SlabEvicted> Slab::clear() {
 std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt,
                                              int min_tokens) const {
     const std::size_t min_len = min_tokens > 0 ? static_cast<std::size_t>(min_tokens) : 0;
+    const bool allow_equal = env::integer_or("SEPPIA_M1_PARKED_FIX", 1) != 0;
     const Slot* best = nullptr;
     for (const Slot& s : slots_) {
         const auto& toks = s.meta->entry.tokens;
-        if (toks.size() < min_len || toks.size() >= prompt.size()) continue;
+        if (toks.size() < min_len ||
+            (allow_equal ? toks.size() > prompt.size() : toks.size() >= prompt.size())) {
+            continue;
+        }
         if (best && toks.size() <= best->meta->entry.tokens.size()) continue;
         if (std::equal(toks.begin(), toks.end(), prompt.begin())) {
             best = &s;

@@ -1259,10 +1259,12 @@ std::vector<DeviceSpan> MtpDrafter::checkpoint_write_spans() {
 
 std::span<const int32_t> MtpDrafter::context_tokens() const noexcept { return ckpt_ctx_meta_; }
 
-void MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
-    ckpt_hc_pos_ = ctx_tokens.empty() ? -1 : ctx_tokens[0];
+bool MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
+    if (ctx_tokens.empty()) return false;
+    ckpt_hc_pos_ = ctx_tokens[0];
     ckpt_ctx_meta_.assign(ctx_tokens.begin(), ctx_tokens.end());
     has_checkpoint_ = true;
+    return true;
 }
 
 HybridMtpDrafter::HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings,
@@ -1380,10 +1382,11 @@ std::span<const int32_t> HybridMtpDrafter::context_tokens() const noexcept {
     return mtp_.context_tokens();
 }
 
-void HybridMtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
-    mtp_.adopt_checkpoint(ctx_tokens, stream);
+bool HybridMtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
+    if (!mtp_.adopt_checkpoint(ctx_tokens, stream)) return false;
     suffix_.reset();
     suffix_.save_checkpoint();
+    return true;
 }
 
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,

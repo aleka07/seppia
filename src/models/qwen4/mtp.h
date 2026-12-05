@@ -107,7 +107,7 @@ class MtpDrafter final : public draft::Drafter {
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override;
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     int max_ctx() const noexcept { return max_ctx_; }
     bool has_pending_hc(int cell) const noexcept { return cell >= 0 && pending_hc_pos_ == cell; }
@@ -248,7 +248,7 @@ class HybridMtpDrafter final : public draft::Drafter {
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override;
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     void resize_ctx(int fitted_ctx_tokens) { mtp_.resize_ctx(fitted_ctx_tokens); }
 

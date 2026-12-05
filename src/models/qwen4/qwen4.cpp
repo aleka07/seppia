@@ -357,6 +357,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->ckpt_qsa_tail = state_->checkpoint_arena.at(o_qsa);
         state_->ckpt_logits = reinterpret_cast<float*>(state_->checkpoint_arena.at(o_log));
         state_->ckpt_bytes = pl;
+        SEPPIA_CHECK(o_log + logits_b <= state_->ckpt_bytes,
+                     "qwen4::allocate_state: ckpt_bytes does not cover ckpt_logits");
     }
 
     {
@@ -633,6 +635,60 @@ void Qwen4Runtime::restore_device_checkpoint() {
     state_->token_history = state_->ckpt_token_history;
     state_->cur_pos = state_->ckpt_pos;
     state_->rope_pos_delta = state_->ckpt_rope_pos_delta;
+}
+
+std::vector<int32_t> Qwen4Runtime::checkpoint_metadata() const {
+    constexpr int32_t k_q4_ckpt_magic = 0x5134434B;  // "Q4CK"
+    constexpr int32_t k_q4_ckpt_ver = 1;
+    const int hist_len = static_cast<int>(state_->ckpt_token_history.size());
+    const int tail_n = std::min(hist_len, 64);
+    const uint64_t rope_u = static_cast<uint64_t>(state_->ckpt_rope_pos_delta);
+    std::vector<int32_t> meta;
+    meta.reserve(static_cast<std::size_t>(7 + tail_n));
+    meta.push_back(k_q4_ckpt_magic);
+    meta.push_back(k_q4_ckpt_ver);
+    meta.push_back(state_->ckpt_pos);
+    meta.push_back(static_cast<int32_t>(rope_u & 0xFFFFFFFFull));
+    meta.push_back(static_cast<int32_t>((rope_u >> 32) & 0xFFFFFFFFull));
+    meta.push_back(hist_len);
+    meta.push_back(tail_n);
+    for (int i = hist_len - tail_n; i < hist_len; ++i) {
+        meta.push_back(state_->ckpt_token_history[static_cast<std::size_t>(i)]);
+    }
+    return meta;
+}
+
+bool Qwen4Runtime::adopt_device_checkpoint(std::span<const int32_t> metadata,
+                                           std::span<const int32_t> tokens) {
+    constexpr int32_t k_q4_ckpt_magic = 0x5134434B;  // "Q4CK"
+    constexpr int32_t k_q4_ckpt_ver = 1;
+    if (metadata.size() < 7 || tokens.empty()) return false;
+    if (metadata[0] != k_q4_ckpt_magic || metadata[1] != k_q4_ckpt_ver) return false;
+    const int pos = metadata[2];
+    const uint64_t rope_lo = static_cast<uint32_t>(metadata[3]);
+    const uint64_t rope_hi = static_cast<uint32_t>(metadata[4]);
+    const int64_t rope_delta = static_cast<int64_t>((rope_hi << 32) | rope_lo);
+    const int hist_len = metadata[5];
+    const int tail_n = metadata[6];
+    if (pos <= 0 || pos > state_->max_ctx) return false;
+    if (static_cast<std::size_t>(pos) != tokens.size()) return false;
+    if (hist_len != pos || tail_n < 0 || tail_n > hist_len) return false;
+    if (metadata.size() != static_cast<std::size_t>(7 + tail_n)) return false;
+    if (state_->ckpt_logits == nullptr ||
+        state_->ckpt_bytes < static_cast<std::size_t>(model_.vocab_size) * sizeof(float)) {
+        return false;
+    }
+    const std::size_t tail_off = static_cast<std::size_t>(hist_len - tail_n);
+    for (int i = 0; i < tail_n; ++i) {
+        if (tokens[tail_off + static_cast<std::size_t>(i)] !=
+            metadata[static_cast<std::size_t>(7 + i)]) {
+            return false;
+        }
+    }
+    state_->ckpt_token_history.assign(tokens.begin(), tokens.end());
+    state_->ckpt_pos = pos;
+    state_->ckpt_rope_pos_delta = rope_delta;
+    return true;
 }
 
 std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
