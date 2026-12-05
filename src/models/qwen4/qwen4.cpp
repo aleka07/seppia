@@ -73,7 +73,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       stream_(cuda::OwnedStream::create(true)),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs),
-      m2_qsa_fix_(env::integer_or("SEPPIA_M2_QSA_FIX", 1) != 0) {
+      m2_qsa_fix_(env::integer_or("SEPPIA_M2_QSA_FIX", 1) != 0),
+      deferred_gdn_(env::integer_or("SEPPIA_DEFERRED_GDN", 1) != 0) {
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -276,13 +277,40 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             static_cast<std::size_t>(k_max_decode_m) * conv_elems * sizeof(float);
         const std::size_t rec_b =
             static_cast<std::size_t>(k_rec_snap_slots) * rec_elems * sizeof(__half);
-        const int num_regions = 2 * state_->num_gdn + (state_->has_ple ? 1 : 0);
+        const bool use_deferred_gdn = deferred_gdn_ && state_->num_gdn > 0;
+        const int num_regions =
+            (use_deferred_gdn ? state_->num_gdn : 2 * state_->num_gdn) +
+            (state_->has_ple ? 1 : 0);
+        const kernels::gdn::Shape gdn_shape{
+            .k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads,
+            .v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads,
+            .head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim,
+            .conv_k = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k,
+            .rms_eps = model_.rms_norm_eps,
+        };
+        const std::size_t replay_layer_b =
+            kernels::gdn::deferred_log_layer_bytes(gdn_shape, k_max_decode_m);
+        const std::size_t replay_slot_b =
+            static_cast<std::size_t>(state_->num_gdn) * replay_layer_b;
+
         ArenaPack b;
         std::vector<std::size_t> cs_off(static_cast<std::size_t>(state_->num_gdn));
         std::vector<std::size_t> rs_off(static_cast<std::size_t>(state_->num_gdn));
         for (int g = 0; g < state_->num_gdn; ++g) {
             cs_off[static_cast<std::size_t>(g)] = b.add("gdn_conv_snap", conv_b, k_align);
-            rs_off[static_cast<std::size_t>(g)] = b.add("gdn_rec_snap", rec_b, k_align);
+            if (!use_deferred_gdn) {
+                rs_off[static_cast<std::size_t>(g)] = b.add("gdn_rec_snap", rec_b, k_align);
+            }
+        }
+        std::size_t rlog_off = 0;
+        std::size_t rptrs_off = 0;
+        std::size_t rctrl_off = 0;
+        if (use_deferred_gdn) {
+            rlog_off = b.add("gdn_replay_log", 2u * replay_slot_b, k_align);
+            rptrs_off =
+                b.add("gdn_rec_ptrs", static_cast<std::size_t>(state_->num_gdn) * sizeof(float*),
+                      k_align);
+            rctrl_off = b.add("gdn_ctrl", sizeof(kernels::gdn::DeferredCtrl), k_align);
         }
         std::size_t ps_off = 0;
         if (state_->has_ple) {
@@ -296,12 +324,34 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t pl = b.finish();
         state_->snap_arena.resize(pl);
         state_->gdn_conv_snap.resize(static_cast<std::size_t>(state_->num_gdn));
-        state_->gdn_rec_snap.resize(static_cast<std::size_t>(state_->num_gdn));
+        state_->gdn_rec_snap.assign(static_cast<std::size_t>(state_->num_gdn), nullptr);
         for (int g = 0; g < state_->num_gdn; ++g) {
             state_->gdn_conv_snap[static_cast<std::size_t>(g)] =
                 reinterpret_cast<float*>(state_->snap_arena.at(cs_off[static_cast<std::size_t>(g)]));
-            state_->gdn_rec_snap[static_cast<std::size_t>(g)] =
-                reinterpret_cast<__half*>(state_->snap_arena.at(rs_off[static_cast<std::size_t>(g)]));
+            if (!use_deferred_gdn) {
+                state_->gdn_rec_snap[static_cast<std::size_t>(g)] = reinterpret_cast<__half*>(
+                    state_->snap_arena.at(rs_off[static_cast<std::size_t>(g)]));
+            }
+        }
+        if (use_deferred_gdn) {
+            state_->gdn_replay_log = state_->snap_arena.at(rlog_off);
+            state_->gdn_replay_layer_bytes = replay_layer_b;
+            state_->gdn_replay_slot_bytes = replay_slot_b;
+            state_->dev_gdn_rec_ptrs = reinterpret_cast<float**>(state_->snap_arena.at(rptrs_off));
+            state_->dev_gdn_ctrl =
+                reinterpret_cast<kernels::gdn::DeferredCtrl*>(state_->snap_arena.at(rctrl_off));
+            CUDA_CHECK(cudaMemcpyAsync(
+                state_->dev_gdn_rec_ptrs, state_->gdn_rec.data(),
+                static_cast<std::size_t>(state_->num_gdn) * sizeof(float*),
+                cudaMemcpyHostToDevice, stream_.get()));
+            CUDA_CHECK(cudaMemsetAsync(state_->dev_gdn_ctrl, 0, sizeof(kernels::gdn::DeferredCtrl),
+                                       stream_.get()));
+        } else {
+            state_->gdn_replay_log = nullptr;
+            state_->gdn_replay_layer_bytes = 0;
+            state_->gdn_replay_slot_bytes = 0;
+            state_->dev_gdn_rec_ptrs = nullptr;
+            state_->dev_gdn_ctrl = nullptr;
         }
         if (state_->has_ple) {
             state_->ple_conv_snap = reinterpret_cast<float*>(state_->snap_arena.at(ps_off));
@@ -320,7 +370,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         for (int g = 0; g < state_->num_gdn; ++g) {
             const auto gi = static_cast<std::size_t>(g);
             push_region(state_->gdn_conv_snap[gi], state_->gdn_conv[gi], conv_elems, false);
-            push_region(state_->gdn_rec_snap[gi], state_->gdn_rec[gi], rec_elems, true);
+            if (!use_deferred_gdn) {
+                push_region(state_->gdn_rec_snap[gi], state_->gdn_rec[gi], rec_elems, true);
+            }
         }
         if (state_->has_ple && state_->ple_conv_snap != nullptr) {
             push_region(state_->ple_conv_snap, state_->ple_conv, ple_conv_state_elems(model_),
@@ -488,6 +540,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
+        state_->host_gdn_ctrl_pinned = reinterpret_cast<kernels::gdn::DeferredCtrl*>(p + 512);
     }
 
     if (state_->has_ple) {
@@ -595,6 +648,13 @@ void Qwen4Runtime::reset_state() {
         CUDA_CHECK(cudaMemsetAsync(state_->router_counters, 0, state_->router_counter_bytes,
                                    stream_.get()));
     }
+    if (state_->dev_gdn_ctrl != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(state_->dev_gdn_ctrl, 0, sizeof(kernels::gdn::DeferredCtrl),
+                                   stream_.get()));
+    }
+    state_->gdn_pending_commit = false;
+    state_->gdn_pending_count = 0;
+    state_->gdn_log_slot = 0;
     state_->token_history.clear();
     state_->cur_pos = 0;
     state_->rope_pos_delta = 0;
@@ -612,6 +672,7 @@ std::size_t Qwen4Runtime::full_rows_bytes(int tokens) const noexcept {
 }
 
 void Qwen4Runtime::save_device_checkpoint() {
+    flush_deferred_gdn_if_pending();
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_gdn, state_->gdn_arena.data(),
                                    state_->gdn_arena.capacity_bytes(), cudaMemcpyDeviceToDevice,
@@ -642,6 +703,13 @@ void Qwen4Runtime::save_device_checkpoint() {
 }
 
 void Qwen4Runtime::restore_device_checkpoint() {
+    if (state_->dev_gdn_ctrl != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(state_->dev_gdn_ctrl, 0, sizeof(kernels::gdn::DeferredCtrl),
+                                   stream_.get()));
+    }
+    state_->gdn_pending_commit = false;
+    state_->gdn_pending_count = 0;
+    state_->gdn_log_slot = 0;
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemcpyAsync(state_->gdn_arena.data(), state_->ckpt_gdn,
                                    state_->gdn_arena.capacity_bytes(), cudaMemcpyDeviceToDevice,

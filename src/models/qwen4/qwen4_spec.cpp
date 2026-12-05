@@ -69,6 +69,7 @@ void Qwen4Runtime::run_greedy_step1() {
 }
 
 const float* Qwen4Runtime::decode_logits(int32_t token, int position) {
+    flush_deferred_gdn_if_pending();
     if (position < static_cast<int>(state_->token_history.size())) {
         state_->token_history.resize(static_cast<std::size_t>(position));
     }
@@ -88,7 +89,51 @@ void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
                                            state_->rollback_total_ctas, accepted_idx, stream_.get());
 }
 
-void Qwen4Runtime::commit_accepted(int round_pos, int keep_acc, int k_draft) {
+void Qwen4Runtime::flush_deferred_gdn(int slot, int commit_count) {
+    if (!deferred_gdn_ || state_->gdn_replay_log == nullptr || state_->dev_gdn_rec_ptrs == nullptr ||
+        state_->num_gdn <= 0 || commit_count <= 0) {
+        state_->gdn_pending_commit = false;
+        state_->gdn_pending_count = 0;
+        return;
+    }
+    kernels::gdn::HeadMap hm = kernels::gdn::HeadMap::grouped;
+    for (const LayerWeights& lw : weights_->layers) {
+        if (!lw.full_attn) {
+            hm = lw.gdn.head_map;
+            break;
+        }
+    }
+    const kernels::gdn::Shape shape{
+        .k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads,
+        .v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads,
+        .head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim,
+        .conv_k = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k,
+        .rms_eps = model_.rms_norm_eps,
+        .head_map = hm,
+    };
+    kernels::gdn::flush_deferred_batched(
+        shape, state_->dev_gdn_rec_ptrs, state_->num_gdn, state_->gdn_replay_log,
+        state_->gdn_replay_layer_bytes, state_->gdn_replay_slot_bytes, k_max_decode_m, slot,
+        commit_count, state_->dev_gdn_ctrl, stream_.get());
+    state_->gdn_pending_commit = false;
+    state_->gdn_pending_count = 0;
+    state_->gdn_log_slot = 0;
+}
+
+void Qwen4Runtime::flush_deferred_gdn_if_pending() {
+    if (state_->gdn_pending_commit && state_->gdn_pending_count > 0) {
+        flush_deferred_gdn(state_->gdn_log_slot, state_->gdn_pending_count);
+    } else if (state_->gdn_pending_commit) {
+        state_->gdn_pending_commit = false;
+        state_->gdn_pending_count = 0;
+        if (state_->dev_gdn_ctrl != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(state_->dev_gdn_ctrl, 0, sizeof(kernels::gdn::DeferredCtrl),
+                                       stream_.get()));
+        }
+    }
+}
+
+void Qwen4Runtime::commit_accepted(int round_pos, int keep_acc, int k_draft, bool terminal) {
     if (keep_acc < k_draft) {
         rollback_recurrent_to(keep_acc);
         if (m2_qsa_fix_ && state_->dev_qsa_k_tail_ptrs != nullptr &&
@@ -105,6 +150,17 @@ void Qwen4Runtime::commit_accepted(int round_pos, int keep_acc, int k_draft) {
             cb.pos0 = static_cast<int64_t>(round_pos);
             cb.committed_tokens = keep_acc + 1;
             kernels::attn::qsa_commit_tail_batched(cb, stream_.get());
+        }
+    }
+    if (deferred_gdn_ && state_->gdn_replay_log != nullptr) {
+        const int new_slot = state_->gdn_log_slot ^ 1;
+        const int commit_count = keep_acc + 1;
+        if (terminal) {
+            flush_deferred_gdn(new_slot, commit_count);
+        } else {
+            state_->gdn_log_slot = new_slot;
+            state_->gdn_pending_commit = true;
+            state_->gdn_pending_count = commit_count;
         }
     }
 }
@@ -257,10 +313,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     while (stats.generated_tokens < max_new_tokens) {
         if (cancel.is_requested()) {
+            flush_deferred_gdn_if_pending();
             stats.finish = FinishReason::cancelled;
             break;
         }
         if (pos >= state_->max_ctx) {
+            flush_deferred_gdn_if_pending();
             stats.finish = FinishReason::ctx_limit;
             break;
         }
@@ -299,6 +357,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int round_pos = pos;
 
         if (k_draft == 0) {
+            flush_deferred_gdn_if_pending();
             const float* logits = decode_logits(anchor, round_pos);
             pos = round_pos + 1;
             const int32_t next_tok = sample_first(logits);
@@ -382,7 +441,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
         const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
 
-        commit_accepted(round_pos, keep_acc, k_draft);
+        commit_accepted(round_pos, keep_acc, k_draft, terminal);
         for (int i = 0; i <= keep_acc; ++i) {
             state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
         }
@@ -407,6 +466,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             stream_.get());
     }
 
+    flush_deferred_gdn_if_pending();
     return stats;
 }
 

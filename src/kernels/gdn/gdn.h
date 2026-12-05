@@ -136,6 +136,40 @@ void recurrent_step_fused_snap16(const Shape& shape, const __nv_bfloat16* q, con
                                  __half* state_snapshots, int commit_tokens = -1,
                                  int snap_tokens = -1, int ba_stride = 0);
 
+struct DeferredCtrl {
+    int32_t pending_count = 0;
+    int32_t read_slot = 0;
+};
+static_assert(std::is_trivially_copyable_v<DeferredCtrl>);
+static_assert(!std::is_polymorphic_v<DeferredCtrl>);
+
+constexpr std::size_t deferred_log_layer_bytes(const Shape& shape, int max_tokens) noexcept {
+    const std::size_t k_b =
+        static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(shape.key_dim()) * 2u;
+    const std::size_t v_b =
+        static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(shape.value_dim()) * 2u;
+    const std::size_t g_b =
+        static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(shape.v_heads) * 4u;
+    const std::size_t b_b = g_b;
+    const std::size_t sum = k_b + v_b + g_b + b_b;
+    return (sum + 255u) & ~std::size_t{255};
+}
+
+void recurrent_step_deferred_fused(const Shape& shape, const __nv_bfloat16* q,
+                                   const __nv_bfloat16* k, const __nv_bfloat16* v, int q_stride,
+                                   int k_stride, int v_stride, const __nv_bfloat16* a,
+                                   const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+                                   bool a_is_neg_exp, const float* state_in, float* state_out,
+                                   __nv_bfloat16* out, int tokens, void* replay_log_slot0,
+                                   std::size_t slot_stride_bytes, int max_log_tokens,
+                                   const DeferredCtrl* ctrl_dev, cudaStream_t stream,
+                                   int ba_stride = 0);
+
+void flush_deferred_batched(const Shape& shape, float* const* state_ptrs, int num_layers,
+                            const void* replay_log_base, std::size_t layer_stride_bytes,
+                            std::size_t slot_stride_bytes, int max_log_tokens, int read_slot,
+                            int commit_count, DeferredCtrl* ctrl_to_zero, cudaStream_t stream);
+
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 
 void prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,

@@ -217,6 +217,14 @@ struct State {
     float* qsa_tail_snap = nullptr;
     uint16_t* qsa_k_raw_snap = nullptr;
     float** dev_qsa_k_tail_ptrs = nullptr;
+    void* gdn_replay_log = nullptr;
+    std::size_t gdn_replay_layer_bytes = 0;
+    std::size_t gdn_replay_slot_bytes = 0;
+    float** dev_gdn_rec_ptrs = nullptr;
+    kernels::gdn::DeferredCtrl* dev_gdn_ctrl = nullptr;
+    bool gdn_pending_commit = false;
+    int gdn_pending_count = 0;
+    int gdn_log_slot = 0;
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
@@ -267,6 +275,7 @@ struct State {
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;
+    kernels::gdn::DeferredCtrl* host_gdn_ctrl_pinned = nullptr;
 
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
@@ -418,7 +427,9 @@ class Qwen4Runtime final : public ModelRuntime {
                           bool sparse_qsa = true) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void rollback_recurrent_to(int accepted_idx);
-    void commit_accepted(int round_pos, int keep_acc, int k_draft);
+    void flush_deferred_gdn(int slot, int commit_count);
+    void flush_deferred_gdn_if_pending();
+    void commit_accepted(int round_pos, int keep_acc, int k_draft, bool terminal);
     void seal_step_all_layers(int m) const;
 
     RuntimeConfig cfg_{};
@@ -436,6 +447,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
     bool m2_qsa_fix_ = true;
+    bool deferred_gdn_ = true;
 };
 
 }  // namespace seppia::models::qwen4

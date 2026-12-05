@@ -780,10 +780,22 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
             const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
             const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
             const int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;
-            kernels::gdn::recurrent_step_fused_snap16(
-                shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr, lw.gdn.a_log,
-                lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data, tokens, c.stream,
-                rec_snap, -1, snap_tok, ba_stride);
+            if (record_snapshots && deferred_gdn_ && state_->gdn_replay_log != nullptr &&
+                state_->dev_gdn_ctrl != nullptr) {
+                void* layer_slot0 =
+                    static_cast<std::byte*>(state_->gdn_replay_log) +
+                    static_cast<std::size_t>(gdn_idx) * state_->gdn_replay_layer_bytes;
+                kernels::gdn::recurrent_step_deferred_fused(
+                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
+                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data,
+                    tokens, layer_slot0, state_->gdn_replay_slot_bytes, k_max_decode_m,
+                    state_->dev_gdn_ctrl, c.stream, ba_stride);
+            } else {
+                kernels::gdn::recurrent_step_fused_snap16(
+                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
+                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data,
+                    tokens, c.stream, rec_snap, -1, snap_tok, ba_stride);
+            }
         }
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
@@ -1583,6 +1595,17 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
 
 const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
+    if (!record_snapshots) {
+        flush_deferred_gdn_if_pending();
+    } else if (deferred_gdn_ && state_->dev_gdn_ctrl != nullptr &&
+               state_->host_gdn_ctrl_pinned != nullptr) {
+        state_->host_gdn_ctrl_pinned->pending_count =
+            state_->gdn_pending_commit ? state_->gdn_pending_count : 0;
+        state_->host_gdn_ctrl_pinned->read_slot = state_->gdn_log_slot;
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_gdn_ctrl, state_->host_gdn_ctrl_pinned,
+                                   sizeof(kernels::gdn::DeferredCtrl), cudaMemcpyHostToDevice,
+                                   stream_.get()));
+    }
 
     const std::span<const int32_t> tok_span(state_->last_set_tokens.data(),
                                             static_cast<std::size_t>(m));
@@ -1645,6 +1668,7 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
 }
 
 PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+    flush_deferred_gdn_if_pending();
     const int total = static_cast<int>(req.tokens.size());
     SEPPIA_CHECK(total > 0, "qwen4::prefill: empty prompt");
     SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx,
