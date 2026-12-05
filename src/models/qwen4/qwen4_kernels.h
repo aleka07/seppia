@@ -123,6 +123,39 @@ static_assert(!std::is_polymorphic_v<RollbackRegion>);
 void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
                                 int accepted_idx, cudaStream_t stream);
 
+inline constexpr int k_max_ple_gpu_shards = 16;
+
+struct PleGpuDesc {
+    int ngram_size = 3;
+    int heads_per_ngram = 8;
+    int n_heads = 16;
+    int eos_token_id = 248044;
+    int fallback_token_id = 248056;
+    int num_shards = 0;
+    std::size_t row_bytes = 0;
+    uint64_t total_rows = 0;
+    uint64_t multipliers[4]{};
+    uint32_t head_vocab_sizes[32]{};
+    uint32_t head_offsets[32]{};
+    const uint8_t* shard_dev_ptrs[k_max_ple_gpu_shards]{};
+    uint64_t shard_row_begin[k_max_ple_gpu_shards]{};
+    uint64_t shard_row_end[k_max_ple_gpu_shards]{};
+};
+static_assert(std::is_trivially_copyable_v<PleGpuDesc>);
+static_assert(!std::is_polymorphic_v<PleGpuDesc>);
+
+void ple_hash_gather_gpu(const PleGpuDesc& desc, const int32_t* dev_tokens, int tokens,
+                         const int32_t* dev_prev_tokens, void* dev_out_raw, cudaStream_t stream);
+
+void set_ple_prev_tokens(int32_t* dev_prev_tokens, int32_t p0, int32_t p1, int32_t p2, int32_t p3,
+                         int n_prev, cudaStream_t stream);
+
+void prepare_verify_inputs(int32_t* dev_tokens, int32_t anchor, const int32_t* draft_tokens_dev,
+                           int k_draft, int64_t* dev_pos, int64_t pos0, int64_t rope_pos0,
+                           int32_t* dev_gdn_ctrl_i32, int32_t gdn_pending, int32_t gdn_read_slot,
+                           int32_t* dev_ple_prev, int32_t prev0, int32_t prev1, int32_t prev2,
+                           int32_t prev3, int n_prev, cudaStream_t stream);
+
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
                             float rope_theta, cudaStream_t stream);

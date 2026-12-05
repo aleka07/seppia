@@ -1020,7 +1020,7 @@ draft::Proposal DFlash2::proposal_buffers() const noexcept {
     p.confidences_dev = (min_confidence_ > 0.0f) ? params_dev_->draft_confidences : nullptr;
     p.count_dev = &params_dev_->draft_count;
     p.max_tokens = max_tokens_;
-    p.host_count = -1;
+    p.host_count = max_tokens_;
     return p;
 }
 
@@ -1416,7 +1416,9 @@ draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stre
     last_stream_ = stream;
     const int count = std::min(static_cast<int>(tokens.size()), max_tokens_);
     kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
-    return proposal_buffers();
+    draft::Proposal p = proposal_buffers();
+    p.host_count = count;
+    return p;
 }
 
 void DFlash2::save_checkpoint(Stream stream) {

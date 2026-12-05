@@ -87,7 +87,7 @@ class PinnedHost {
 class MappedHost {
   public:
     MappedHost() noexcept = default;
-    explicit MappedHost(std::size_t bytes);
+    explicit MappedHost(std::size_t bytes, bool zero_fill = true);
     ~MappedHost() noexcept;
 
     MappedHost(const MappedHost&) = delete;
@@ -107,9 +107,12 @@ class MappedHost {
     std::size_t bytes_ = 0;
 };
 
+bool can_reserve_pin(std::size_t bytes,
+                     std::size_t headroom_bytes = k_default_pin_headroom_bytes) noexcept;
 std::optional<PinnedHost> try_pin(std::size_t bytes,
                                   std::size_t headroom_bytes = k_default_pin_headroom_bytes);
 std::optional<MappedHost> try_map(std::size_t bytes,
-                                  std::size_t headroom_bytes = k_default_pin_headroom_bytes);
+                                  std::size_t headroom_bytes = k_default_pin_headroom_bytes,
+                                  bool zero_fill = true);
 
 }  // namespace seppia::cuda

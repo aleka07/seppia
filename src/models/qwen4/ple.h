@@ -48,7 +48,16 @@ class PleHostTable {
     PleHostTable(PleHostTable&&) noexcept = default;
     PleHostTable& operator=(PleHostTable&&) noexcept = default;
 
+    struct ExternalShard {
+        const std::byte* data = nullptr;
+        uint64_t row_begin = 0;
+        uint64_t row_count = 0;
+    };
+
     bool load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle);
+    bool load_from_external(const PleParams& params, weights::Storage storage, float fp8_scale,
+                            std::size_t row_bytes, uint64_t total_rows,
+                            std::span<const ExternalShard> shards);
 
     bool loaded() const noexcept { return !shards_.empty(); }
     const PleParams& params() const noexcept { return params_; }

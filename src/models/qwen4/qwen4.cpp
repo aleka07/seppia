@@ -74,7 +74,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs),
       m2_qsa_fix_(env::integer_or("SEPPIA_M2_QSA_FIX", 1) != 0),
-      deferred_gdn_(env::integer_or("SEPPIA_DEFERRED_GDN", 1) != 0) {
+      deferred_gdn_(env::integer_or("SEPPIA_DEFERRED_GDN", 1) != 0),
+      gpu_ple_1sync_(env::integer_or("SEPPIA_GPU_PLE_1SYNC", 1) != 0) {
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -480,6 +481,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t o_qts = qsa_tsnap_b > 0 ? b.add("qsa_tsnap", qsa_tsnap_b, k_align) : 0;
         const std::size_t o_qks = qsa_ksnap_b > 0 ? b.add("qsa_ksnap", qsa_ksnap_b, k_align) : 0;
         const std::size_t o_qtp = qsa_tptrs_b > 0 ? b.add("qsa_tptrs", qsa_tptrs_b, k_align) : 0;
+        const std::size_t o_plep =
+            b.add("ple_prev", static_cast<std::size_t>(k_max_ple_ngram) * sizeof(int32_t), k_align);
 
         const std::size_t pl = b.finish();
         state_->fixed_io_arena.resize(pl);
@@ -522,6 +525,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                             : nullptr;
         state_->dev_qsa_k_tail_ptrs =
             qsa_tptrs_b > 0 ? reinterpret_cast<float**>(state_->fixed_io_arena.at(o_qtp)) : nullptr;
+        state_->dev_ple_prev_tokens =
+            reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_plep));
         if (state_->dev_qsa_k_tail_ptrs != nullptr && state_->num_full > 0) {
             CUDA_CHECK(cudaMemcpyAsync(state_->dev_qsa_k_tail_ptrs, state_->qsa_k_tail,
                                        static_cast<std::size_t>(state_->num_full) * sizeof(float*),
@@ -547,6 +552,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->ple_copy_stream = cuda::OwnedStream::create(false);
         state_->ple_ready_event = cuda::Event::create();
         state_->ple_consumed_event = cuda::Event::create();
+        state_->ple_fork_event = cuda::Event::create();
+        state_->ple_join_event = cuda::Event::create();
         state_->ple_host_done[0] = cuda::Event::create();
         state_->ple_host_done[1] = cuda::Event::create();
         state_->ple_host_in_flight = {false, false};
@@ -567,6 +574,34 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                 pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(stage_bytes);
         }
         state_->ple_dev_raw = cuda::DeviceBuffer(stage_bytes);
+        const auto& dshards = weights_->ple_dev_shards;
+        if (gpu_ple_1sync_ && !dshards.empty() &&
+            dshards.size() <= static_cast<std::size_t>(kernels_q4::k_max_ple_gpu_shards)) {
+            const PleParams& pp = weights_->ple_table.params();
+            kernels_q4::PleGpuDesc desc{};
+            desc.ngram_size = pp.ngram_size;
+            desc.heads_per_ngram = pp.heads_per_ngram;
+            desc.n_heads = pp.n_heads;
+            desc.eos_token_id = pp.eos_token_id;
+            desc.fallback_token_id = pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
+            desc.num_shards = static_cast<int>(dshards.size());
+            desc.row_bytes = state_->ple_row_bytes;
+            desc.total_rows = weights_->ple_table.total_rows();
+            for (int i = 0; i < pp.ngram_size && i < 4; ++i) {
+                desc.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+            }
+            for (int h = 0; h < pp.n_heads && h < 32; ++h) {
+                desc.head_vocab_sizes[h] = pp.head_vocab_sizes[static_cast<std::size_t>(h)];
+                desc.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
+            }
+            for (std::size_t s = 0; s < dshards.size(); ++s) {
+                desc.shard_dev_ptrs[s] = reinterpret_cast<const uint8_t*>(dshards[s].dev_data);
+                desc.shard_row_begin[s] = dshards[s].row_begin;
+                desc.shard_row_end[s] = dshards[s].row_begin + dshards[s].row_count;
+            }
+            state_->ple_gpu_desc = desc;
+            state_->ple_gpu_enabled = true;
+        }
     }
 }
 
@@ -658,6 +693,7 @@ void Qwen4Runtime::reset_state() {
     state_->token_history.clear();
     state_->cur_pos = 0;
     state_->rope_pos_delta = 0;
+    sync_ple_prev_tokens_from_history();
 }
 
 std::size_t Qwen4Runtime::full_rows_bytes(int tokens) const noexcept {
@@ -734,6 +770,7 @@ void Qwen4Runtime::restore_device_checkpoint() {
     state_->token_history = state_->ckpt_token_history;
     state_->cur_pos = state_->ckpt_pos;
     state_->rope_pos_delta = state_->ckpt_rope_pos_delta;
+    sync_ple_prev_tokens_from_history();
 }
 
 std::vector<int32_t> Qwen4Runtime::checkpoint_metadata() const {

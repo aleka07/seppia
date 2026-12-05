@@ -132,7 +132,14 @@ struct Weights {
     weights::Dense lm_head{};
     std::vector<LayerWeights> layers;
 
+    struct PleDevShard {
+        const std::byte* dev_data = nullptr;
+        uint64_t row_begin = 0;
+        uint64_t row_count = 0;
+    };
     PleHostTable ple_table;
+    std::vector<cuda::MappedHost> ple_mapped_slabs;
+    std::vector<PleDevShard> ple_dev_shards;
     bool has_ple_table = false;
     bool has_mtp_tensors = false;
 
@@ -236,6 +243,11 @@ struct State {
     cuda::OwnedStream ple_copy_stream;
     cuda::Event ple_ready_event;
     cuda::Event ple_consumed_event;
+    cuda::Event ple_fork_event;
+    cuda::Event ple_join_event;
+    int32_t* dev_ple_prev_tokens = nullptr;
+    kernels_q4::PleGpuDesc ple_gpu_desc{};
+    bool ple_gpu_enabled = false;
     std::array<cuda::Event, 2> ple_host_done;
     std::array<bool, 2> ple_host_in_flight = {false, false};
     bool ple_dev_in_use = false;
@@ -425,7 +437,9 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
                           bool sparse_qsa = true) const;
-    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
+    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots,
+                                 bool inputs_on_device = false);
+    void sync_ple_prev_tokens_from_history() const;
     void rollback_recurrent_to(int accepted_idx);
     void flush_deferred_gdn(int slot, int commit_count);
     void flush_deferred_gdn_if_pending();
@@ -448,6 +462,7 @@ class Qwen4Runtime final : public ModelRuntime {
     bool graphs_enabled_ = true;
     bool m2_qsa_fix_ = true;
     bool deferred_gdn_ = true;
+    bool gpu_ple_1sync_ = true;
 };
 
 }  // namespace seppia::models::qwen4

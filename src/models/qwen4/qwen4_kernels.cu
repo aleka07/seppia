@@ -1732,6 +1732,182 @@ void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regio
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(128)
+ple_hash_gather_gpu_kernel(PleGpuDesc desc, const int32_t* __restrict__ dev_tokens, int tokens,
+                           const int32_t* __restrict__ dev_prev_tokens,
+                           uint8_t* __restrict__ dev_out_raw) {
+    const int warp_in_cta = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_idx = static_cast<int>(blockIdx.x) * 4 + warp_in_cta;
+    const int total_out_rows = tokens * desc.n_heads;
+    if (row_idx >= total_out_rows) return;
+
+    const int tok_i = row_idx / desc.n_heads;
+    const int head_h = row_idx - tok_i * desc.n_heads;
+
+    uintptr_t src_addr = 0;
+    if (lane == 0) {
+        const int n_gram = desc.ngram_size;
+        const int per_gram = desc.heads_per_ngram;
+        const int n_prev = n_gram - 1;
+        const int32_t eos = desc.eos_token_id;
+        const int32_t fallback = desc.fallback_token_id;
+
+        const int32_t cur = dev_tokens[tok_i];
+        const int64_t ctx0 = cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(fallback);
+        uint64_t mixed = static_cast<uint64_t>(ctx0) * desc.multipliers[0];
+
+        const int target_n = (head_h / per_gram) + 2;
+        bool cut = false;
+        for (int s = 1; s < target_n; ++s) {
+            int32_t t = -1;
+            if (!cut) {
+                if (tok_i >= s) {
+                    t = dev_tokens[tok_i - s];
+                } else if (dev_prev_tokens != nullptr) {
+                    const int prev_idx = n_prev - (s - tok_i);
+                    if (prev_idx >= 0 && prev_idx < n_prev) {
+                        t = dev_prev_tokens[prev_idx];
+                    }
+                }
+            }
+            int64_t ctx_s;
+            if (cut || t < 0 || t == eos) {
+                cut = true;
+                ctx_s = eos;
+            } else {
+                ctx_s = t;
+            }
+            mixed ^= static_cast<uint64_t>(ctx_s) * desc.multipliers[s];
+        }
+        const uint64_t row =
+            (mixed % static_cast<uint64_t>(desc.head_vocab_sizes[head_h])) +
+            static_cast<uint64_t>(desc.head_offsets[head_h]);
+
+        for (int s = 0; s < desc.num_shards; ++s) {
+            if (row >= desc.shard_row_begin[s] && row < desc.shard_row_end[s]) {
+                const uint64_t local_row = row - desc.shard_row_begin[s];
+                src_addr = reinterpret_cast<uintptr_t>(
+                    desc.shard_dev_ptrs[s] + local_row * static_cast<uint64_t>(desc.row_bytes));
+                break;
+            }
+        }
+    }
+
+    const uint32_t lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(src_addr), 0);
+    const uint32_t hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(src_addr >> 32), 0);
+    const uintptr_t saddr = (static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo);
+    if (saddr == 0) return;
+
+    const uint8_t* __restrict__ src = reinterpret_cast<const uint8_t*>(saddr);
+    uint8_t* __restrict__ dst =
+        dev_out_raw + static_cast<std::size_t>(row_idx) * desc.row_bytes;
+    const std::size_t rb = desc.row_bytes;
+    const uintptr_t align_mask = saddr | reinterpret_cast<uintptr_t>(dst);
+
+    if ((align_mask & 15u) == 0u && rb >= 16u) {
+        const std::size_t n16 = rb >> 4;
+        const auto* s16 = reinterpret_cast<const uint4*>(src);
+        auto* d16 = reinterpret_cast<uint4*>(dst);
+        for (std::size_t i = static_cast<std::size_t>(lane); i < n16; i += 32u) {
+            d16[i] = s16[i];
+        }
+        const std::size_t rem_off = n16 << 4;
+        if (rem_off < rb) {
+            const std::size_t rem = rb - rem_off;
+            if (rem == 8u && lane == 0) {
+                *reinterpret_cast<uint2*>(dst + rem_off) =
+                    *reinterpret_cast<const uint2*>(src + rem_off);
+            } else {
+                for (std::size_t b = static_cast<std::size_t>(lane); b < rem; b += 32u) {
+                    dst[rem_off + b] = src[rem_off + b];
+                }
+            }
+        }
+    } else if ((align_mask & 7u) == 0u && (rb & 7u) == 0u) {
+        const std::size_t n8 = rb >> 3;
+        const auto* s8 = reinterpret_cast<const uint2*>(src);
+        auto* d8 = reinterpret_cast<uint2*>(dst);
+        for (std::size_t i = static_cast<std::size_t>(lane); i < n8; i += 32u) {
+            d8[i] = s8[i];
+        }
+    } else if ((align_mask & 3u) == 0u && (rb & 3u) == 0u) {
+        const std::size_t n4 = rb >> 2;
+        const auto* s4 = reinterpret_cast<const uint32_t*>(src);
+        auto* d4 = reinterpret_cast<uint32_t*>(dst);
+        for (std::size_t i = static_cast<std::size_t>(lane); i < n4; i += 32u) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (std::size_t b = static_cast<std::size_t>(lane); b < rb; b += 32u) {
+            dst[b] = src[b];
+        }
+    }
+}
+
+void ple_hash_gather_gpu(const PleGpuDesc& desc, const int32_t* dev_tokens, int tokens,
+                         const int32_t* dev_prev_tokens, void* dev_out_raw, cudaStream_t stream) {
+    if (tokens <= 0 || desc.n_heads <= 0 || desc.num_shards <= 0 || desc.row_bytes == 0) return;
+    const int total_rows = tokens * desc.n_heads;
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(total_rows, 4));
+    ple_hash_gather_gpu_kernel<<<grid, 128, 0, stream>>>(
+        desc, dev_tokens, tokens, dev_prev_tokens, static_cast<uint8_t*>(dev_out_raw));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void set_ple_prev_tokens_kernel(int32_t* __restrict__ dst, int32_t p0, int32_t p1,
+                                           int32_t p2, int32_t p3, int n_prev) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i < n_prev && i < 4) {
+        dst[i] = (i == 0) ? p0 : (i == 1 ? p1 : (i == 2 ? p2 : p3));
+    }
+}
+
+void set_ple_prev_tokens(int32_t* dev_prev_tokens, int32_t p0, int32_t p1, int32_t p2, int32_t p3,
+                         int n_prev, cudaStream_t stream) {
+    if (dev_prev_tokens == nullptr || n_prev <= 0) return;
+    set_ple_prev_tokens_kernel<<<1, 32, 0, stream>>>(dev_prev_tokens, p0, p1, p2, p3, n_prev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void prepare_verify_inputs_kernel(int32_t* __restrict__ dev_tokens, int32_t anchor,
+                                             const int32_t* __restrict__ draft_tokens_dev,
+                                             int k_draft, int64_t* __restrict__ dev_pos,
+                                             int64_t pos0, int64_t rope_pos0,
+                                             int32_t* __restrict__ dev_gdn_ctrl_i32,
+                                             int32_t gdn_pending, int32_t gdn_read_slot,
+                                             int32_t* __restrict__ dev_ple_prev, int32_t prev0,
+                                             int32_t prev1, int32_t prev2, int32_t prev3,
+                                             int n_prev) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        dev_tokens[0] = anchor;
+        dev_pos[0] = pos0;
+        dev_pos[1] = rope_pos0;
+        if (dev_gdn_ctrl_i32 != nullptr) {
+            dev_gdn_ctrl_i32[0] = gdn_pending;
+            dev_gdn_ctrl_i32[1] = gdn_read_slot;
+        }
+    }
+    if (tid >= 1 && tid <= k_draft) {
+        dev_tokens[tid] = draft_tokens_dev[tid - 1];
+    }
+    if (dev_ple_prev != nullptr && tid < n_prev && tid < 4) {
+        dev_ple_prev[tid] = (tid == 0) ? prev0 : (tid == 1 ? prev1 : (tid == 2 ? prev2 : prev3));
+    }
+}
+
+void prepare_verify_inputs(int32_t* dev_tokens, int32_t anchor, const int32_t* draft_tokens_dev,
+                           int k_draft, int64_t* dev_pos, int64_t pos0, int64_t rope_pos0,
+                           int32_t* dev_gdn_ctrl_i32, int32_t gdn_pending, int32_t gdn_read_slot,
+                           int32_t* dev_ple_prev, int32_t prev0, int32_t prev1, int32_t prev2,
+                           int32_t prev3, int n_prev, cudaStream_t stream) {
+    prepare_verify_inputs_kernel<<<1, 32, 0, stream>>>(
+        dev_tokens, anchor, draft_tokens_dev, k_draft, dev_pos, pos0, rope_pos0, dev_gdn_ctrl_i32,
+        gdn_pending, gdn_read_slot, dev_ple_prev, prev0, prev1, prev2, prev3, n_prev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 __global__ void __launch_bounds__(k_threads)
 imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
                         const int32_t* __restrict__ mrope_thw, int q_heads, int total_heads,

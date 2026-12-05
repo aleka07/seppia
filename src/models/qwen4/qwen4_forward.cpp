@@ -1569,10 +1569,30 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
         }
     }
 
+    const bool gpu_ple_decode = state_->has_ple && state_->ple_gpu_enabled;
+    const int ple_layer = gpu_ple_decode ? model_.ple_layer_idx : -1;
+    if (gpu_ple_decode && !c.is_measuring()) {
+        if (ple_layer > 0) {
+            state_->ple_fork_event.record(c.stream);
+            state_->ple_fork_event.wait(state_->ple_copy_stream.get());
+            kernels_q4::ple_hash_gather_gpu(state_->ple_gpu_desc, state_->dev_tokens, m,
+                                            state_->dev_ple_prev_tokens, state_->ple_dev_raw.data(),
+                                            state_->ple_copy_stream.get());
+            state_->ple_join_event.record(state_->ple_copy_stream.get());
+        } else {
+            kernels_q4::ple_hash_gather_gpu(state_->ple_gpu_desc, state_->dev_tokens, m,
+                                            state_->dev_ple_prev_tokens, state_->ple_dev_raw.data(),
+                                            c.stream);
+        }
+    }
+
     auto hc_norm = c.alloc<__nv_bfloat16>(m, hc_dim);
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
+        if (gpu_ple_decode && ple_layer > 0 && il == ple_layer && !c.is_measuring()) {
+            state_->ple_join_event.wait(c.stream);
+        }
         run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(il, model_.num_layers, true),
                   next_layer_wants_hc_q8(il, model_.num_layers, true, m), 0, state_->dev_pos,
@@ -1593,11 +1613,29 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
     make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
 }
 
-const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots) {
+void Qwen4Runtime::sync_ple_prev_tokens_from_history() const {
+    if (!state_ || !state_->has_ple || !state_->ple_gpu_enabled ||
+        state_->dev_ple_prev_tokens == nullptr) {
+        return;
+    }
+    const int n_prev = std::clamp(weights_->ple_table.params().ngram_size - 1, 0, k_max_ple_ngram);
+    if (n_prev <= 0) return;
+    int32_t p[4] = {-1, -1, -1, -1};
+    const int hist_len = static_cast<int>(state_->token_history.size());
+    const int take = std::min(n_prev, hist_len);
+    for (int i = 0; i < take; ++i) {
+        p[n_prev - take + i] = state_->token_history[static_cast<std::size_t>(hist_len - take + i)];
+    }
+    kernels_q4::set_ple_prev_tokens(state_->dev_ple_prev_tokens, p[0], p[1], p[2], p[3], n_prev,
+                                    stream_.get());
+}
+
+const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots,
+                                           bool inputs_on_device) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
     if (!record_snapshots) {
         flush_deferred_gdn_if_pending();
-    } else if (deferred_gdn_ && state_->dev_gdn_ctrl != nullptr &&
+    } else if (!inputs_on_device && deferred_gdn_ && state_->dev_gdn_ctrl != nullptr &&
                state_->host_gdn_ctrl_pinned != nullptr) {
         state_->host_gdn_ctrl_pinned->pending_count =
             state_->gdn_pending_commit ? state_->gdn_pending_count : 0;
@@ -1607,18 +1645,24 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                                    stream_.get()));
     }
 
-    const std::span<const int32_t> tok_span(state_->last_set_tokens.data(),
-                                            static_cast<std::size_t>(m));
-    stage_embed_if_host(tok_span);
-    if (state_->has_ple) {
-        const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-        const int hist_len = static_cast<int>(state_->token_history.size());
-        const int take = std::min(n_prev, hist_len);
-        const std::span<const int32_t> prev_span(
-            take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
-            static_cast<std::size_t>(take));
-        stage_ple_async(tok_span, prev_span);
-        state_->ple_ready_event.wait(stream_.get());
+    if (!inputs_on_device) {
+        const std::span<const int32_t> tok_span(state_->last_set_tokens.data(),
+                                                static_cast<std::size_t>(m));
+        stage_embed_if_host(tok_span);
+        if (state_->has_ple) {
+            if (state_->ple_gpu_enabled) {
+                sync_ple_prev_tokens_from_history();
+            } else {
+                const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
+                const int hist_len = static_cast<int>(state_->token_history.size());
+                const int take = std::min(n_prev, hist_len);
+                const std::span<const int32_t> prev_span(
+                    take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
+                    static_cast<std::size_t>(take));
+                stage_ple_async(tok_span, prev_span);
+                state_->ple_ready_event.wait(stream_.get());
+            }
+        }
     }
 
     const bool use_graph = allow_graph && graphs_enabled_;
@@ -1874,6 +1918,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         done += n;
         state_->cur_pos = pos0 + n;
     }
+
+    sync_ple_prev_tokens_from_history();
 
     if (has_images) {
         cuda::sync_setup(stream_.get());

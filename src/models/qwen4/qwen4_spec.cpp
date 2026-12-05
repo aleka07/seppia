@@ -326,11 +326,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int rem_ctx = state_->max_ctx - pos;
         const int rem_gen = max_new_tokens - stats.generated_tokens;
         const int max_k = std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+        const bool can_1sync =
+            gpu_ple_1sync_ && !weights_->embed_on_host &&
+            (!state_->has_ple || state_->ple_gpu_enabled) && prop.host_count >= 0;
         int k_draft = 0;
         if (max_k > 0 && prop.tokens_dev != nullptr) {
             if (prop.host_count >= 0) {
                 k_draft = std::min(prop.host_count, max_k);
-                if (k_draft > 0) {
+                if (k_draft > 0 && !can_1sync) {
                     CUDA_CHECK(cudaMemcpyAsync(
                         state_->host_draft_tokens_pinned, prop.tokens_dev,
                         static_cast<std::size_t>(k_draft) * sizeof(int32_t),
@@ -387,14 +390,46 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
 
         const int m = k_draft + 1;
-        batch_tokens[0] = anchor;
-        for (int i = 0; i < k_draft; ++i) {
-            batch_tokens[static_cast<std::size_t>(i + 1)] = state_->host_draft_tokens_pinned[i];
+        const float* logits = nullptr;
+        if (can_1sync) {
+            int32_t prev_p[4] = {-1, -1, -1, -1};
+            int n_prev = 0;
+            if (state_->has_ple && state_->ple_gpu_enabled &&
+                state_->dev_ple_prev_tokens != nullptr) {
+                n_prev =
+                    std::clamp(weights_->ple_table.params().ngram_size - 1, 0, k_max_ple_ngram);
+                const int hist_len = static_cast<int>(state_->token_history.size());
+                const int take = std::min(n_prev, hist_len);
+                for (int i = 0; i < take; ++i) {
+                    prev_p[n_prev - take + i] =
+                        state_->token_history[static_cast<std::size_t>(hist_len - take + i)];
+                }
+            }
+            int32_t* const gdn_ctrl_i32 =
+                (deferred_gdn_ && state_->dev_gdn_ctrl != nullptr)
+                    ? reinterpret_cast<int32_t*>(state_->dev_gdn_ctrl)
+                    : nullptr;
+            const int32_t gdn_pending =
+                state_->gdn_pending_commit ? state_->gdn_pending_count : 0;
+            kernels_q4::prepare_verify_inputs(
+                state_->dev_tokens, anchor, prop.tokens_dev, k_draft, state_->dev_pos,
+                static_cast<int64_t>(round_pos),
+                static_cast<int64_t>(round_pos) + state_->rope_pos_delta, gdn_ctrl_i32,
+                gdn_pending, state_->gdn_log_slot,
+                n_prev > 0 ? state_->dev_ple_prev_tokens : nullptr, prev_p[0], prev_p[1],
+                prev_p[2], prev_p[3], n_prev, stream_.get());
+            state_->last_set_m = m;
+            state_->cur_pos = round_pos;
+            logits = run_decode_impl(m, true, true, /*inputs_on_device=*/true);
+        } else {
+            batch_tokens[0] = anchor;
+            for (int i = 0; i < k_draft; ++i) {
+                batch_tokens[static_cast<std::size_t>(i + 1)] = state_->host_draft_tokens_pinned[i];
+            }
+            set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
+                       round_pos);
+            logits = run_decode_impl(m, true, true, /*inputs_on_device=*/false);
         }
-
-        set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
-                   round_pos);
-        const float* logits = run_decode_impl(m, true, true);
 
         draft::Proposal clipped = prop;
         clipped.max_tokens = k_draft;
@@ -403,10 +438,23 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                   state_->decode_scratch.capacity_bytes(), stream_.get());
         sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
                        model_.vocab_size, vsc, hws);
+        if (can_1sync) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                state_->host_draft_tokens_pinned, prop.tokens_dev,
+                static_cast<std::size_t>(k_draft) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                stream_.get()));
+        }
         CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
                                    sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                    stream_.get()));
         cuda::sync_download(stream_.get());
+
+        if (can_1sync) {
+            batch_tokens[0] = anchor;
+            for (int i = 0; i < k_draft; ++i) {
+                batch_tokens[static_cast<std::size_t>(i + 1)] = state_->host_draft_tokens_pinned[i];
+            }
+        }
 
         const int accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
         const int32_t next_tok = state_->host_accept_pinned->next;
@@ -432,12 +480,35 @@ SpecStats Qwen4Runtime::run_spec_decode(
         stats.generated_tokens += emit_n;
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
-        bool hit_cancel = cancel.is_requested();
+        const bool pre_cancel = cancel.is_requested();
+        const bool hit_len = stats.generated_tokens >= max_new_tokens;
+        const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
+        const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
+
+        if (!pre_terminal && can_1sync) {
+            commit_accepted(round_pos, accepted, k_draft, /*terminal=*/false);
+            for (int i = 0; i <= accepted; ++i) {
+                state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
+            }
+            pos = round_pos + accepted + 1;
+            state_->cur_pos = pos;
+            anchor = next_tok;
+            prop = drafter.advance(
+                std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
+                nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(),
+                stream_.get());
+            if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+                flush_deferred_gdn_if_pending();
+                stats.finish = FinishReason::cancelled;
+                break;
+            }
+            continue;
+        }
+
+        bool hit_cancel = pre_cancel;
         if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
             hit_cancel = true;
         }
-        const bool hit_len = stats.generated_tokens >= max_new_tokens;
-        const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
         const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
 

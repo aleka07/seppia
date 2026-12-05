@@ -379,6 +379,23 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
     return false;
 }
 
+bool PleHostTable::load_from_external(const PleParams& params, weights::Storage storage,
+                                      float fp8_scale, std::size_t row_bytes, uint64_t total_rows,
+                                      std::span<const ExternalShard> shards) {
+    owned_files_.clear();
+    shards_.clear();
+    params_ = params;
+    storage_ = storage;
+    fp8_scale_ = fp8_scale;
+    row_bytes_ = row_bytes;
+    total_rows_ = total_rows;
+    shards_.reserve(shards.size());
+    for (const ExternalShard& es : shards) {
+        shards_.push_back(Shard{es.data, es.row_begin, es.row_count});
+    }
+    return !shards_.empty();
+}
+
 void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const {
     if (row_ids.empty() || shards_.empty()) return;
     const std::size_t rb = row_bytes_;

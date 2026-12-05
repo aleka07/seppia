@@ -248,7 +248,7 @@ void PinnedHost::reset() noexcept {
     mapped_bytes_ = 0;
 }
 
-MappedHost::MappedHost(std::size_t bytes) {
+MappedHost::MappedHost(std::size_t bytes, bool zero_fill) {
     if (bytes == 0) throw std::invalid_argument("cuda::MappedHost: bytes must be nonzero");
     void* ptr = nullptr;
     const cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped);
@@ -262,7 +262,9 @@ MappedHost::MappedHost(std::size_t bytes) {
         (void)cudaFreeHost(ptr);
         CUDA_CHECK(dev_err);
     }
-    std::memset(ptr, 0, bytes);
+    if (zero_fill) {
+        std::memset(ptr, 0, bytes);
+    }
     g_pinned_bytes.fetch_add(bytes, std::memory_order_acq_rel);
     data_ = ptr;
     device_ptr_ = dev;
@@ -315,10 +317,10 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes)
     }
 }
 
-std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {
+std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes, bool zero_fill) {
     if (!can_reserve_pin(bytes, headroom_bytes)) return std::nullopt;
     try {
-        return MappedHost(bytes);
+        return MappedHost(bytes, zero_fill);
     } catch (...) {
         (void)cudaGetLastError();
         return std::nullopt;

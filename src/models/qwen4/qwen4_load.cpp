@@ -17,8 +17,20 @@
 
 #include <cuda_runtime.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -1043,7 +1055,147 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     if (model.ple_layer_idx >= 0) {
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
-        w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle);
+        const bool want_gpu_ple = env::integer_or("SEPPIA_GPU_PLE_1SYNC", 1) != 0;
+        auto read_range_parallel = [](const std::filesystem::path& path, uint64_t file_offset,
+                                      std::byte* dst, std::size_t total_bytes) -> bool {
+            if (total_bytes == 0) return true;
+            constexpr std::size_t k_chunk = std::size_t{32} << 20;
+            const std::size_t num_chunks = (total_bytes + k_chunk - 1) / k_chunk;
+            const unsigned hw = std::thread::hardware_concurrency();
+            const std::size_t n_threads = std::min<std::size_t>(
+                num_chunks, std::max<std::size_t>(1, std::min<unsigned>(hw ? hw : 4, 8)));
+            std::atomic<std::size_t> next_chunk{0};
+            std::atomic<bool> ok{true};
+            auto worker = [&]() {
+#ifdef _WIN32
+                HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                         OPEN_EXISTING,
+                                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                if (h == INVALID_HANDLE_VALUE) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                while (ok.load(std::memory_order_relaxed)) {
+                    const std::size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                    if (ci >= num_chunks) break;
+                    const std::size_t off = ci * k_chunk;
+                    const std::size_t len = std::min(k_chunk, total_bytes - off);
+                    std::size_t done = 0;
+                    while (done < len) {
+                        const uint64_t pos = file_offset + static_cast<uint64_t>(off + done);
+                        OVERLAPPED ov{};
+                        ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFULL);
+                        ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+                        const DWORD want =
+                            static_cast<DWORD>(std::min<std::size_t>(len - done, 0x40000000ULL));
+                        DWORD got = 0;
+                        if (!::ReadFile(h, dst + off + done, want, &got, &ov) || got == 0) {
+                            ok.store(false, std::memory_order_relaxed);
+                            ::CloseHandle(h);
+                            return;
+                        }
+                        done += static_cast<std::size_t>(got);
+                    }
+                }
+                ::CloseHandle(h);
+#else
+                const int fd = ::open(path.c_str(), O_RDONLY);
+                if (fd < 0) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                while (ok.load(std::memory_order_relaxed)) {
+                    const std::size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                    if (ci >= num_chunks) break;
+                    const std::size_t off = ci * k_chunk;
+                    const std::size_t len = std::min(k_chunk, total_bytes - off);
+                    std::size_t done = 0;
+                    while (done < len) {
+                        const ssize_t got = ::pread(
+                            fd, dst + off + done, len - done,
+                            static_cast<off_t>(file_offset + static_cast<uint64_t>(off + done)));
+                        if (got <= 0) {
+                            ok.store(false, std::memory_order_relaxed);
+                            ::close(fd);
+                            return;
+                        }
+                        done += static_cast<std::size_t>(got);
+                    }
+                }
+                ::close(fd);
+#endif
+            };
+            if (n_threads <= 1) {
+                worker();
+                return ok.load(std::memory_order_relaxed);
+            }
+            std::vector<std::thread> pool;
+            pool.reserve(n_threads);
+            for (std::size_t t = 0; t < n_threads; ++t) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
+            return ok.load(std::memory_order_relaxed);
+        };
+
+        bool mapped_ok = false;
+        if (want_gpu_ple) {
+            if (const checkpoint::TensorInfo* gg = bundle.find("per_layer_token_embd.weight");
+                gg != nullptr) {
+                const std::size_t rb = storage_row_bytes(gg->storage, ple_params.head_dim);
+                constexpr std::size_t k_ple_pin_headroom = std::size_t{4} << 30;
+                if (rb > 0 && (gg->bytes % rb) == 0 &&
+                    cuda::can_reserve_pin(gg->bytes, k_ple_pin_headroom)) {
+                    const uint64_t total_rows = gg->bytes / rb;
+                    constexpr std::size_t k_max_slab_bytes = std::size_t{6} << 30;
+                    const uint64_t rows_per_slab = std::max<uint64_t>(1, k_max_slab_bytes / rb);
+                    std::vector<cuda::MappedHost> slabs;
+                    std::vector<PleHostTable::ExternalShard> ext_shards;
+                    std::vector<Weights::PleDevShard> dev_shards;
+                    uint64_t r_cur = 0;
+                    bool ok = true;
+                    while (r_cur < total_rows) {
+                        const uint64_t r_cnt = std::min<uint64_t>(rows_per_slab, total_rows - r_cur);
+                        const std::size_t slab_b = static_cast<std::size_t>(r_cnt) * rb;
+                        auto mapped = cuda::try_map(slab_b, k_ple_pin_headroom, /*zero_fill=*/false);
+                        if (!mapped.has_value()) {
+                            ok = false;
+                            break;
+                        }
+                        const uint64_t off_b = gg->file_offset + r_cur * static_cast<uint64_t>(rb);
+                        if (!read_range_parallel(gg->file_path, off_b,
+                                                 static_cast<std::byte*>(mapped->data()), slab_b)) {
+                            ok = false;
+                            break;
+                        }
+                        ext_shards.push_back(PleHostTable::ExternalShard{
+                            static_cast<const std::byte*>(mapped->data()), r_cur, r_cnt});
+                        dev_shards.push_back(Weights::PleDevShard{
+                            static_cast<const std::byte*>(mapped->device_ptr()), r_cur, r_cnt});
+                        slabs.push_back(std::move(*mapped));
+                        r_cur += r_cnt;
+                    }
+                    if (ok && !dev_shards.empty() &&
+                        dev_shards.size() <=
+                            static_cast<std::size_t>(kernels_q4::k_max_ple_gpu_shards)) {
+                        float fp8_scale = 1.0f;
+                        if (bundle.contains("per_layer_token_embd.scale")) {
+                            const std::vector<float> sc =
+                                bundle.read_f32("per_layer_token_embd.scale");
+                            if (!sc.empty()) fp8_scale = sc[0];
+                        }
+                        w->ple_mapped_slabs = std::move(slabs);
+                        w->ple_dev_shards = std::move(dev_shards);
+                        w->has_ple_table = w->ple_table.load_from_external(
+                            ple_params, gg->storage, fp8_scale, rb, total_rows, ext_shards);
+                        mapped_ok = w->has_ple_table;
+                    }
+                }
+            }
+        }
+        if (!mapped_ok) {
+            w->ple_mapped_slabs.clear();
+            w->ple_dev_shards.clear();
+            w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle);
+        }
         if (!w->has_ple_table) {
             std::fprintf(stderr,
                          "seppia[qwen4]: warning: PLE n-gram table not found in checkpoint; "
