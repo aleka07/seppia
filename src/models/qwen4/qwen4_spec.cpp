@@ -59,6 +59,10 @@ const float* Qwen4Runtime::run_step(int m) { return run_decode_impl(m, true, fal
 const float* Qwen4Runtime::run_step_eager(int m) { return run_decode_impl(m, false, false); }
 
 void Qwen4Runtime::run_greedy_step1() {
+    if (can_use_pruned_head()) {
+        (void)run_decode_impl(1, true, false, false, HeadMode::pruned_argmax, 0);
+        return;
+    }
     const float* logits = run_decode_impl(1, true, false);
     nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                               state_->decode_scratch.capacity_bytes(), stream_.get());
@@ -199,16 +203,56 @@ SpecStats Qwen4Runtime::run_plain_decode(
         return *state_->host_out_token_pinned;
     };
 
+    const bool no_forced = sampling.forced.empty();
+    const bool use_pruned_argmax =
+        no_forced && can_use_pruned_head() &&
+        (sampler.params.temperature <= 0.0f || sampler.params.top_k == 1);
+    const bool use_pruned_topk =
+        !use_pruned_argmax && no_forced && can_use_pruned_topk() &&
+        (sampler.params.temperature > 0.0f) &&
+        (sampler.params.top_k >= 2 && sampler.params.top_k <= 32) &&
+        (sampler.params.top_k < model_.vocab_size);
+
     const float* logits = first_logits_dev;
     int pos = start_pos;
     stats.finish = FinishReason::length;
+    bool pruned_step_pending = false;
 
     for (int step = 0; step < max_new_tokens; ++step) {
         if (cancel.is_requested()) {
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int32_t tok = select_token(logits, step);
+        int32_t tok = 0;
+        if (!pruned_step_pending) {
+            tok = select_token(logits, step);
+        } else if (use_pruned_argmax) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
+            cuda::sync_download(stream_.get());
+            tok = *state_->host_out_token_pinned;
+        } else {
+            const int tk = sampler.params.top_k;
+            const kernels::head::SamplerRng rng_before = rng;
+            kernels::head::sample_from_topk(state_->dev_topk_ids, state_->dev_topk_vals, tk, tk + 1,
+                                            sampler.params, rng, state_->dev_argmax,
+                                            state_->dev_tie_fallback, stream_.get());
+            CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
+            CUDA_CHECK(cudaMemcpyAsync(state_->host_tie_fallback_pinned, state_->dev_tie_fallback,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
+            cuda::sync_download(stream_.get());
+            if (*state_->host_tie_fallback_pinned != 0) {
+                rng = rng_before;
+                nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                          state_->decode_scratch.capacity_bytes(), stream_.get());
+                make_lm_head().forward(c, {state_->dev_final_h, 1, model_.hidden},
+                                       {state_->dev_logits, 1, model_.vocab_size});
+                tok = select_token(state_->dev_logits, step);
+            } else {
+                tok = *state_->host_out_token_pinned;
+            }
+        }
         ++stats.generated_tokens;
         ++stats.rounds;
 
@@ -231,7 +275,24 @@ SpecStats Qwen4Runtime::run_plain_decode(
             stats.finish = FinishReason::ctx_limit;
             break;
         }
-        logits = decode_logits(tok, pos);
+        if (use_pruned_argmax || use_pruned_topk) {
+            flush_deferred_gdn_if_pending();
+            if (pos < static_cast<int>(state_->token_history.size())) {
+                state_->token_history.resize(static_cast<std::size_t>(pos));
+            }
+            const std::array<int32_t, 1> tarr{tok};
+            set_inputs(tarr, pos);
+            (void)run_decode_impl(1, true, false, false,
+                                  use_pruned_argmax ? HeadMode::pruned_argmax
+                                                    : HeadMode::pruned_topk,
+                                  use_pruned_topk ? sampler.params.top_k : 0);
+            state_->token_history.push_back(tok);
+            state_->cur_pos = pos + 1;
+            pruned_step_pending = true;
+        } else {
+            logits = decode_logits(tok, pos);
+            pruned_step_pending = false;
+        }
         ++pos;
     }
 
@@ -390,6 +451,17 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
 
         const int m = k_draft + 1;
+        const bool use_pruned_argmax =
+            can_use_pruned_head() && (sampler.params.temperature <= 0.0f);
+        const bool use_pruned_topk =
+            !use_pruned_argmax && can_use_pruned_topk() && (sampler.params.temperature > 0.0f) &&
+            (sampler.params.top_k >= 1 && sampler.params.top_k <= 32) &&
+            (sampler.params.top_k < model_.vocab_size) && (prop.mode == draft::Mode::greedy_only);
+        const HeadMode head_mode = use_pruned_argmax
+                                       ? HeadMode::pruned_argmax
+                                       : (use_pruned_topk ? HeadMode::pruned_topk : HeadMode::full);
+        const int head_top_k = use_pruned_topk ? sampler.params.top_k : 0;
+
         const float* logits = nullptr;
         if (can_1sync) {
             int32_t prev_p[4] = {-1, -1, -1, -1};
@@ -420,7 +492,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 prev_p[2], prev_p[3], n_prev, stream_.get());
             state_->last_set_m = m;
             state_->cur_pos = round_pos;
-            logits = run_decode_impl(m, true, true, /*inputs_on_device=*/true);
+            logits = run_decode_impl(m, true, true, /*inputs_on_device=*/true, head_mode, head_top_k);
         } else {
             batch_tokens[0] = anchor;
             for (int i = 0; i < k_draft; ++i) {
@@ -428,16 +500,27 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                        round_pos);
-            logits = run_decode_impl(m, true, true, /*inputs_on_device=*/false);
+            logits =
+                run_decode_impl(m, true, true, /*inputs_on_device=*/false, head_mode, head_top_k);
         }
 
         draft::Proposal clipped = prop;
         clipped.max_tokens = k_draft;
         clipped.host_count = k_draft;
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), stream_.get());
-        sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
-                       model_.vocab_size, vsc, hws);
+        const kernels::head::SamplerRng rng_before = rng;
+        if (head_mode == HeadMode::pruned_argmax) {
+            kernels::head::verify_accept_greedy(state_->dev_argmax, m, clipped, state_->dev_accept,
+                                                stream_.get());
+        } else if (head_mode == HeadMode::pruned_topk) {
+            kernels::head::verify_accept_from_topk(
+                state_->dev_topk_ids, state_->dev_topk_vals, m, head_top_k, head_top_k + 1, clipped,
+                sampler.params, rng, state_->dev_accept, state_->dev_tie_fallback, stream_.get());
+        } else {
+            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                      state_->decode_scratch.capacity_bytes(), stream_.get());
+            sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
+                           model_.vocab_size, vsc, hws);
+        }
         if (can_1sync) {
             CUDA_CHECK(cudaMemcpyAsync(
                 state_->host_draft_tokens_pinned, prop.tokens_dev,
@@ -447,7 +530,25 @@ SpecStats Qwen4Runtime::run_spec_decode(
         CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
                                    sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                    stream_.get()));
+        if (head_mode == HeadMode::pruned_topk) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->host_tie_fallback_pinned, state_->dev_tie_fallback,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
+        }
         cuda::sync_download(stream_.get());
+
+        if (head_mode == HeadMode::pruned_topk && *state_->host_tie_fallback_pinned != 0) {
+            rng = rng_before;
+            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                      state_->decode_scratch.capacity_bytes(), stream_.get());
+            make_lm_head().forward(c, {state_->dev_final_h, m, model_.hidden},
+                                   {state_->dev_logits, m, model_.vocab_size});
+            sampler.verify(c, {state_->dev_logits, m, model_.vocab_size}, clipped, rng,
+                           state_->dev_accept, model_.vocab_size, vsc, hws);
+            CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                       sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
+                                       stream_.get()));
+            cuda::sync_download(stream_.get());
+        }
 
         if (can_1sync) {
             batch_tokens[0] = anchor;

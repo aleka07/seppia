@@ -139,4 +139,13 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);
 
+void sample_from_topk(const int32_t* topk_ids, const float* topk_vals, int top_k, int stride_elems,
+                      const SamplingParams& params, SamplerRng& rng, int32_t* out,
+                      int32_t* tie_fallback_dev, Stream stream);
+
+void verify_accept_from_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
+                             int stride_elems, const draft::Proposal& proposal,
+                             const SamplingParams& params, SamplerRng& rng, AcceptResult* out,
+                             int32_t* tie_fallback_dev, Stream stream);
+
 }  // namespace seppia::kernels::head

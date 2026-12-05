@@ -8,6 +8,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/graph.h"
@@ -147,10 +148,18 @@ struct Weights {
     uint64_t hash = 0;
 };
 
+enum class HeadMode : uint8_t {
+    full = 0,
+    pruned_argmax = 1,
+    pruned_topk = 2,
+};
+
 struct GraphKey {
     int m = 1;
     bool snapshots = false;
     bool sparse_qsa = false;
+    HeadMode head_mode = HeadMode::full;
+    int top_k = 0;
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
@@ -202,8 +211,12 @@ struct State {
     int64_t* dev_pos = nullptr;
     __nv_bfloat16* dev_embed_stage = nullptr;
     __nv_bfloat16* dev_hc_mid = nullptr;
+    __nv_bfloat16* dev_final_h = nullptr;
     float* dev_logits = nullptr;
     int32_t* dev_argmax = nullptr;
+    int32_t* dev_topk_ids = nullptr;
+    float* dev_topk_vals = nullptr;
+    int32_t* dev_tie_fallback = nullptr;
     kernels::head::AcceptResult* dev_accept = nullptr;
     void* head_scratch = nullptr;
     std::size_t head_scratch_bytes = 0;
@@ -235,6 +248,12 @@ struct State {
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
+
+    cuda::DeviceBuffer pruned_index_buf;
+    cuda::DeviceBuffer pruned_ws_buf;
+    kernels::head::pruned::Index pruned_index{};
+    kernels::head::pruned::Workspace pruned_ws{};
+    bool pruned_ready = false;
 
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;
@@ -288,6 +307,7 @@ struct State {
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;
     kernels::gdn::DeferredCtrl* host_gdn_ctrl_pinned = nullptr;
+    int32_t* host_tie_fallback_pinned = nullptr;
 
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
@@ -413,7 +433,8 @@ class Qwen4Runtime final : public ModelRuntime {
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
-                                         bool& x_q8_ready) const;
+                                         bool& x_q8_ready,
+                                         nn::Tensor<__nv_bfloat16> out_override = {}) const;
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, bool record_snapshots) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
@@ -435,10 +456,17 @@ class Qwen4Runtime final : public ModelRuntime {
                    const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
                    bool sparse_qsa, bool record_snapshots, uint16_t* taps_out) const;
 
-    void emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
-                          bool sparse_qsa = true) const;
+    void emit_decode_full(nn::Ctx& c, int m, bool record_snapshots, bool sparse_qsa = true,
+                          HeadMode head_mode = HeadMode::full, int top_k = 0) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots,
-                                 bool inputs_on_device = false);
+                                 bool inputs_on_device = false,
+                                 HeadMode head_mode = HeadMode::full, int top_k = 0);
+    bool can_use_pruned_head() const noexcept {
+        return pruned_head_mode_ > 0 && state_ != nullptr && state_->pruned_ready;
+    }
+    bool can_use_pruned_topk() const noexcept {
+        return pruned_head_mode_ >= 2 && state_ != nullptr && state_->pruned_ready;
+    }
     void sync_ple_prev_tokens_from_history() const;
     void rollback_recurrent_to(int accepted_idx);
     void flush_deferred_gdn(int slot, int commit_count);
@@ -463,6 +491,7 @@ class Qwen4Runtime final : public ModelRuntime {
     bool m2_qsa_fix_ = true;
     bool deferred_gdn_ = true;
     bool gpu_ple_1sync_ = true;
+    int pruned_head_mode_ = 0;
 };
 
 }  // namespace seppia::models::qwen4

@@ -75,7 +75,13 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       graphs_enabled_(cfg.use_cuda_graphs),
       m2_qsa_fix_(env::integer_or("SEPPIA_M2_QSA_FIX", 1) != 0),
       deferred_gdn_(env::integer_or("SEPPIA_DEFERRED_GDN", 1) != 0),
-      gpu_ple_1sync_(env::integer_or("SEPPIA_GPU_PLE_1SYNC", 1) != 0) {
+      gpu_ple_1sync_(env::integer_or("SEPPIA_GPU_PLE_1SYNC", 1) != 0),
+      // Default 0 on Qwen4 Q6_K: saves -0.198 ms/step on plain m=1 T=0, but only -0.089 ms/rnd
+      // live (-0.137 ms isolated) on DFlash2 m=8 (below 0.15 ms/rnd threshold, costs 265 MiB VRAM).
+      // SEPPIA_PRUNED_HEAD=1 enables exact pruned argmax (T=0 / top_k=1); =2 also enables top_k<=32.
+      pruned_head_mode_(cfg.use_pruned_unembed
+                            ? std::max(0, env::integer_or("SEPPIA_PRUNED_HEAD", 0))
+                            : 0) {
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -433,10 +439,23 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             b.add("emb_stage", static_cast<std::size_t>(k_max_decode_m) * model_.hidden * 2, k_align);
         const std::size_t o_hc =
             b.add("hc_mid", static_cast<std::size_t>(k_max_decode_m) * hc_dim * 2, k_align);
+        const std::size_t o_fh =
+            b.add("final_h", static_cast<std::size_t>(k_max_decode_m) * model_.hidden * 2, k_align);
         const std::size_t o_log =
             b.add("logits", static_cast<std::size_t>(k_max_decode_m) * model_.vocab_size * 4,
                   k_align);
         const std::size_t o_arg = b.add("argmax", k_max_decode_m * sizeof(int32_t), k_align);
+        const std::size_t o_tk_ids =
+            b.add("topk_ids",
+                  static_cast<std::size_t>(k_max_decode_m) * kernels::head::pruned::k_max_top_k *
+                      sizeof(int32_t),
+                  k_align);
+        const std::size_t o_tk_vals =
+            b.add("topk_vals",
+                  static_cast<std::size_t>(k_max_decode_m) * kernels::head::pruned::k_max_top_k *
+                      sizeof(float),
+                  k_align);
+        const std::size_t o_tie_fb = b.add("tie_fb", sizeof(int32_t), k_align);
         const std::size_t o_acc = b.add("accept", sizeof(kernels::head::AcceptResult), k_align);
         const std::size_t o_hws = b.add("head_ws", hwb.scratch_bytes, k_align);
         const std::size_t o_hct = b.add("head_cnt", hwb.counter_bytes, k_align);
@@ -491,8 +510,12 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->dev_embed_stage =
             reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_emb));
         state_->dev_hc_mid = reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_hc));
+        state_->dev_final_h = reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_fh));
         state_->dev_logits = reinterpret_cast<float*>(state_->fixed_io_arena.at(o_log));
         state_->dev_argmax = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_arg));
+        state_->dev_topk_ids = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_tk_ids));
+        state_->dev_topk_vals = reinterpret_cast<float*>(state_->fixed_io_arena.at(o_tk_vals));
+        state_->dev_tie_fallback = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_tie_fb));
         state_->dev_accept =
             reinterpret_cast<kernels::head::AcceptResult*>(state_->fixed_io_arena.at(o_acc));
         state_->head_scratch = state_->fixed_io_arena.at(o_hws);
@@ -546,6 +569,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
         state_->host_gdn_ctrl_pinned = reinterpret_cast<kernels::gdn::DeferredCtrl*>(p + 512);
+        state_->host_tie_fallback_pinned = reinterpret_cast<int32_t*>(p + 576);
     }
 
     if (state_->has_ple) {
@@ -648,10 +672,61 @@ void Qwen4Runtime::allocate_scratch() {
 
 void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     graphs_.clear();
+    state_->pruned_ready = false;
+    state_->pruned_index = {};
+    state_->pruned_ws = {};
+    state_->pruned_index_buf = {};
+    state_->pruned_ws_buf = {};
     allocate_state(fitted_ctx_tokens);
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, fitted_ctx_tokens);
     reset_state();
+
+    if (pruned_head_mode_ > 0 && weights_ != nullptr && weights_->lm_head.data != nullptr &&
+        weights_->lm_head.row_map == nullptr &&
+        kernels::head::pruned::supports_cols(weights_->lm_head.cols) &&
+        (weights_->lm_head.format == weights::DenseFormat::q6_k ||
+         weights_->lm_head.format == weights::DenseFormat::int8 ||
+         weights_->lm_head.format == weights::DenseFormat::fp8 ||
+         weights_->lm_head.format == weights::DenseFormat::bf16)) {
+        const int rows = weights_->lm_head.rows;
+        const int cols = weights_->lm_head.cols;
+        const std::size_t idx_bytes =
+            kernels::head::pruned::index_bytes(rows, cols).total_bytes;
+        const std::size_t ws_bytes =
+            kernels::head::pruned::workspace_bytes(k_max_decode_m, rows);
+        constexpr std::size_t k_pruned_free_floor = std::size_t{512} << 20;
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (idx_bytes > 0 && ws_bytes > 0 &&
+            free_bytes >= idx_bytes + ws_bytes + k_pruned_free_floor) {
+            state_->pruned_index_buf = cuda::DeviceBuffer(idx_bytes);
+            state_->pruned_ws_buf = cuda::DeviceBuffer(ws_bytes);
+            state_->pruned_index = kernels::head::pruned::bind_index(
+                state_->pruned_index_buf.data(), idx_bytes, rows, cols);
+            state_->pruned_ws =
+                kernels::head::pruned::Workspace{state_->pruned_ws_buf.data(), ws_bytes};
+            kernels::head::pruned::build(weights_->lm_head, state_->pruned_index, stream_.get());
+            cuda::sync_setup(stream_.get());
+            state_->pruned_ready = true;
+            std::size_t free_after = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_after, &total_bytes));
+            std::fprintf(stderr,
+                         "seppia[qwen4]: pruned_unembed ready (%.1f MiB index + %.1f MiB ws, "
+                         "%.1f MiB VRAM free)\n",
+                         static_cast<double>(idx_bytes) / 1048576.0,
+                         static_cast<double>(ws_bytes) / 1048576.0,
+                         static_cast<double>(free_after) / 1048576.0);
+        } else {
+            std::fprintf(stderr,
+                         "seppia[qwen4]: pruned_unembed skipped (need %.1f MiB + 512 MiB floor, "
+                         "%.1f MiB VRAM free)\n",
+                         static_cast<double>(idx_bytes + ws_bytes) / 1048576.0,
+                         static_cast<double>(free_bytes) / 1048576.0);
+        }
+    }
+
     perf::state().decode_graph.hit(graphs_enabled_, "disabled by config", false);
     if (drafter_ != nullptr || cfg_.enable_spec) {
         perf::state().spec_graph.hit(graphs_enabled_, "disabled by config", false);

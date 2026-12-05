@@ -514,7 +514,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                                                    nn::Tensor<const __nv_bfloat16> pre_normed,
                                                    float* inject_out, bool xn_q8_ready,
                                                    bool emit_x_q8, uint16_t* taps, int num_taps,
-                                                   int tap_slot, bool& x_q8_ready) const {
+                                                   int tap_slot, bool& x_q8_ready,
+                                                   nn::Tensor<__nv_bfloat16> out_override) const {
     const int tokens = hc_state.rows;
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
@@ -522,7 +523,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     const int hc_dim = hc_count * hidden;
     x_q8_ready = false;
 
-    auto mixed = c.alloc<__nv_bfloat16>(tokens, hidden);
+    auto mixed = (out_override.data != nullptr) ? out_override : c.alloc<__nv_bfloat16>(tokens, hidden);
     auto tmp = c.scope();
     nn::Tensor<const __nv_bfloat16> xn = pre_normed;
     bool q8_xn = (pre_normed.rows > 0) && xn_q8_ready;
@@ -1545,8 +1546,8 @@ void Qwen4Runtime::seal_step_all_layers(int m) const {
     kernels::attn::gqa_seal_step(st, stream_.get());
 }
 
-void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
-                                    bool sparse_qsa) const {
+void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots, bool sparse_qsa,
+                                    HeadMode head_mode, int top_k) const {
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * hidden;
@@ -1605,12 +1606,26 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
     uint16_t* const head_taps = (last_slot >= 0) ? state_->dev_taps : nullptr;
     bool dummy_q8 = false;
+    const nn::Tensor<__nv_bfloat16> final_h_override =
+        (!c.is_measuring() && state_->dev_final_h != nullptr)
+            ? nn::Tensor<__nv_bfloat16>{state_->dev_final_h, m, hidden}
+            : nn::Tensor<__nv_bfloat16>{};
     auto final_h = run_hc_mix(c, weights_->hc_head, hc_state,
                               hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
-                              dummy_q8);
-    make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+                              dummy_q8, final_h_override);
+    if (head_mode == HeadMode::pruned_argmax && !c.is_measuring()) {
+        kernels::head::pruned::argmax(final_h.data, m, weights_->lm_head, state_->pruned_index,
+                                      state_->dev_argmax, state_->pruned_ws, c.stream, nullptr,
+                                      0.0f);
+    } else if (head_mode == HeadMode::pruned_topk && !c.is_measuring()) {
+        kernels::head::pruned::topk(final_h.data, m, top_k + 1, weights_->lm_head,
+                                    state_->pruned_index, state_->dev_topk_ids,
+                                    state_->dev_topk_vals, state_->pruned_ws, c.stream, nullptr);
+    } else {
+        make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+    }
 }
 
 void Qwen4Runtime::sync_ple_prev_tokens_from_history() const {
@@ -1631,7 +1646,7 @@ void Qwen4Runtime::sync_ple_prev_tokens_from_history() const {
 }
 
 const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots,
-                                           bool inputs_on_device) {
+                                           bool inputs_on_device, HeadMode head_mode, int top_k) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
     if (!record_snapshots) {
         flush_deferred_gdn_if_pending();
@@ -1672,16 +1687,17 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     const bool sparse_qsa = (state_->cur_pos + m) > idx_budget && (idx_budget / idx_ratio) > 0;
 
     if (use_graph) {
-        const GraphKey key{m, record_snapshots, sparse_qsa};
+        const GraphKey key{m, record_snapshots, sparse_qsa, head_mode,
+                           head_mode == HeadMode::pruned_topk ? top_k : 0};
         const auto r = model::capture_or_replay(graphs_, key, stream_.get(), [&] {
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
-            emit_decode_full(c, m, record_snapshots, sparse_qsa);
+            emit_decode_full(c, m, record_snapshots, sparse_qsa, head_mode, top_k);
         });
         if (r.status == model::GraphReplay::fallback) {
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
-            emit_decode_full(c, m, record_snapshots, sparse_qsa);
+            emit_decode_full(c, m, record_snapshots, sparse_qsa, head_mode, top_k);
         }
         const bool ok = (r.status != model::GraphReplay::fallback);
         const char* err = r.error ? r.error : "capture_fallback";
@@ -1700,7 +1716,7 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
         }
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream_.get());
-        emit_decode_full(c, m, record_snapshots, sparse_qsa);
+        emit_decode_full(c, m, record_snapshots, sparse_qsa, head_mode, top_k);
     }
 
     if (state_->has_ple) {

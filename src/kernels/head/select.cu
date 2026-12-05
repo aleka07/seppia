@@ -228,6 +228,233 @@ residual_fallback_kernel(const float* __restrict__ p, int vocab, const float* __
     }
 }
 
+constexpr int k_compact_max_k = 32;
+constexpr unsigned long long k_top_p_ambig_tol = 4096ULL;  // ~3.7e-9 of 2^40 mass
+
+// Prepare certified top-k probabilities for one row from top-(k+1) sorted logits.
+// Returns false (setting *tie_fallback = 1) if any nonfinite value, kth-key tie, or top-p boundary
+// ambiguity exists. Must be called by a full warp (32 lanes).
+__device__ bool prepare_compact_row_warp(const int32_t* __restrict__ ids_row,
+                                         const float* __restrict__ vals_row, int top_k,
+                                         float softcap, float inv_softcap, float inv_t, float top_p,
+                                         float* sm_z, float* sm_e, uint32_t* sm_keys,
+                                         int32_t* sm_ids_out, float* sm_probs_out,
+                                         uint32_t* sm_eff_thr_out, int* sm_bad_out) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    bool lane_bad = false;
+    if (lane < top_k) {
+        const float v = vals_row[lane];
+        const float z = transform_logit(v, softcap, inv_softcap, inv_t);
+        if (!isfinite(v) || !isfinite(z)) lane_bad = true;
+        sm_z[lane] = z;
+        sm_keys[lane] = float_order_key(z);
+        sm_ids_out[lane] = ids_row[lane];
+    }
+    if (lane == 0) {
+        const float v_extra = vals_row[top_k];
+        const float z_extra = transform_logit(v_extra, softcap, inv_softcap, inv_t);
+        if (!isfinite(v_extra) || !isfinite(z_extra)) lane_bad = true;
+        sm_z[top_k] = z_extra;
+        sm_keys[top_k] = float_order_key(z_extra);
+    }
+    __syncwarp();
+
+    const bool any_bad = (__ballot_sync(0xFFFFFFFFu, lane_bad) != 0u);
+    if (any_bad) {
+        if (lane == 0) *sm_bad_out = 1;
+        __syncwarp();
+        return false;
+    }
+
+    if (lane == 0) {
+        // Strict inequality on transformed FP32 keys guarantees zero omitted kth-key ties.
+        if (sm_keys[top_k - 1] <= sm_keys[top_k]) {
+            *sm_bad_out = 1;
+        } else {
+            *sm_bad_out = 0;
+        }
+    }
+    __syncwarp();
+    if (*sm_bad_out != 0) return false;
+
+    const float zmax = sm_z[0];
+    const float ev = (lane < top_k) ? expf(sm_z[lane] - zmax) : 0.0f;
+    if (lane < top_k) sm_e[lane] = ev;
+    const float sum = warp_reduce_sum(ev);
+    if (!(sum > 0.0f) || !isfinite(sum)) {
+        if (lane == 0) *sm_bad_out = 1;
+        __syncwarp();
+        return false;
+    }
+    const float inv_sum = 1.0f / sum;
+
+    if (lane == 0) {
+        uint32_t eff_thr = sm_keys[top_k - 1];
+        bool cut = false;
+        if (top_p < 1.0f) {
+            const unsigned long long limit =
+                static_cast<unsigned long long>(static_cast<double>(top_p) * k_mass_one);
+            unsigned long long above = 0ULL;
+            int j = 0;
+            while (j < top_k) {
+                const uint32_t cur_k = sm_keys[j];
+                unsigned long long bin_m = 0ULL;
+                while (j < top_k && sm_keys[j] == cur_k) {
+                    const double p_j = static_cast<double>(sm_e[j] * inv_sum);
+                    bin_m += static_cast<unsigned long long>(p_j * k_mass_one);
+                    ++j;
+                }
+                const unsigned long long next_above = above + bin_m;
+                const unsigned long long diff =
+                    (next_above >= limit) ? (next_above - limit) : (limit - next_above);
+                if (diff <= k_top_p_ambig_tol) {
+                    *sm_bad_out = 1;
+                    break;
+                }
+                if (next_above > limit) {
+                    eff_thr = cur_k;
+                    cut = true;
+                    break;
+                }
+                above = next_above;
+            }
+        }
+        *sm_eff_thr_out = eff_thr;
+        sm_z[top_k] = cut ? 1.0f : 0.0f;
+    }
+    __syncwarp();
+    if (*sm_bad_out != 0) return false;
+
+    if (sm_probs_out != nullptr) {
+        const uint32_t eff_thr = *sm_eff_thr_out;
+        const bool cut = (sm_z[top_k] != 0.0f);
+        const bool keep = (lane < top_k) && (sm_keys[lane] >= eff_thr);
+        const float raw_p = keep ? (ev / sum) : 0.0f;
+        const float kept = cut ? warp_reduce_sum(raw_p) : 1.0f;
+        if (!(kept > 0.0f) || !isfinite(kept)) {
+            if (lane == 0) *sm_bad_out = 1;
+            __syncwarp();
+            return false;
+        }
+        if (lane < top_k) {
+            sm_probs_out[lane] = keep ? (raw_p / kept) : 0.0f;
+        }
+    }
+    __syncwarp();
+    return true;
+}
+
+__global__ void __launch_bounds__(32)
+sample_from_topk_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals,
+                        int top_k, float softcap, float inv_softcap, float inv_t, float top_p,
+                        unsigned long long seed, unsigned long long counter,
+                        int32_t* __restrict__ out, int32_t* __restrict__ tie_fallback_dev) {
+    __shared__ float sm_z[k_compact_max_k + 1];
+    __shared__ float sm_e[k_compact_max_k];
+    __shared__ uint32_t sm_keys[k_compact_max_k + 1];
+    __shared__ int32_t sm_ids[k_compact_max_k];
+    __shared__ uint32_t sm_eff_thr;
+    __shared__ int sm_bad;
+
+    const int lane = static_cast<int>(threadIdx.x);
+    if (!prepare_compact_row_warp(topk_ids, topk_vals, top_k, softcap, inv_softcap, inv_t, top_p,
+                                  sm_z, sm_e, sm_keys, sm_ids, nullptr, &sm_eff_thr, &sm_bad)) {
+        if (lane == 0) *tie_fallback_dev = 1;
+        return;
+    }
+
+    float bv = -CUDART_INF_F;
+    int bi = INT_MAX;
+    if (lane < top_k && sm_keys[lane] >= sm_eff_thr) {
+        const int32_t id = sm_ids[lane];
+        const float score =
+            __fadd_rn(sm_z[lane], gumbel(seed, counter, 0u, static_cast<uint32_t>(id)));
+        bv = score;
+        bi = id;
+    }
+    warp_argmax(bv, bi);
+    if (lane == 0) {
+        out[0] = (bi == INT_MAX) ? 0 : bi;
+        *tie_fallback_dev = 0;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+verify_accept_from_topk_kernel(const int32_t* __restrict__ topk_ids,
+                               const float* __restrict__ topk_vals, int m, int top_k,
+                               int stride_elems, const int32_t* __restrict__ drafts,
+                               const int32_t* __restrict__ count_dev, int n_cap, float softcap,
+                               float inv_softcap, float inv_t, float top_p, unsigned long long seed,
+                               unsigned long long u_counter, unsigned long long g_counter,
+                               AcceptResult* __restrict__ out,
+                               int32_t* __restrict__ tie_fallback_dev) {
+    __shared__ float sm_z[k_compact_max_k + 1];
+    __shared__ float sm_e[k_compact_max_k];
+    __shared__ uint32_t sm_keys[k_compact_max_k + 1];
+    __shared__ int32_t sm_ids[k_fast_max_rows][k_compact_max_k];
+    __shared__ float sm_probs[k_fast_max_rows][k_compact_max_k];
+    __shared__ uint32_t sm_eff_thr;
+    __shared__ int sm_bad;
+    __shared__ int sm_acc;
+    __shared__ int sm_reject_tok;
+
+    const int lane = static_cast<int>(threadIdx.x);
+    for (int r = 0; r < m; ++r) {
+        const int32_t* ids_row = topk_ids + static_cast<std::size_t>(r) * stride_elems;
+        const float* vals_row = topk_vals + static_cast<std::size_t>(r) * stride_elems;
+        if (!prepare_compact_row_warp(ids_row, vals_row, top_k, softcap, inv_softcap, inv_t, top_p,
+                                      sm_z, sm_e, sm_keys, sm_ids[r], sm_probs[r], &sm_eff_thr,
+                                      &sm_bad)) {
+            if (lane == 0) *tie_fallback_dev = 1;
+            return;
+        }
+    }
+
+    if (lane == 0) {
+        const int n = count_dev != nullptr ? min(max(*count_dev, 0), n_cap) : n_cap;
+        int acc = 0;
+        for (; acc < n; ++acc) {
+            const int32_t d = drafts[acc];
+            float pd = 0.0f;
+            for (int j = 0; j < top_k; ++j) {
+                if (sm_ids[acc][j] == d) {
+                    pd = sm_probs[acc][j];
+                    break;
+                }
+            }
+            const float u =
+                static_cast<float>(random_bits(seed, u_counter, 0xFFFFFFFFu,
+                                               static_cast<uint32_t>(acc))) *
+                (1.0f / 16777216.0f);
+            if (!(u < pd)) break;
+        }
+        sm_acc = acc;
+        sm_reject_tok = (acc < n) ? drafts[acc] : -1;
+        out->accepted = acc;
+    }
+    __syncwarp();
+
+    const int a = sm_acc;
+    const int32_t reject_tok = sm_reject_tok;
+    const float pa = (lane < top_k) ? sm_probs[a][lane] : 0.0f;
+    const int32_t id = (lane < top_k) ? sm_ids[a][lane] : INT_MAX;
+    float w = (lane < top_k && id != reject_tok) ? pa : 0.0f;
+    const float w_sum = warp_reduce_sum(w);
+    if (!(w_sum > 0.0f)) w = pa;
+
+    float bv = -CUDART_INF_F;
+    int bi = INT_MAX;
+    if (lane < top_k && w > 0.0f) {
+        bv = __fadd_rn(logf(w), gumbel(seed, g_counter, 0u, static_cast<uint32_t>(id)));
+        bi = id;
+    }
+    warp_argmax(bv, bi);
+    if (lane == 0) {
+        out->next = (bi == INT_MAX) ? 0 : bi;
+        *tie_fallback_dev = 0;
+    }
+}
+
 }  // namespace
 
 namespace detail {
@@ -367,6 +594,54 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
         <<<dim3(static_cast<unsigned>(k_fast_parts), 1u), k_fast, 0, stream>>>(
             scratch.resid_f32, vocab, vocab, k_fast_parts, 0.0f, 0.0f, 1.0f, rng.seed,
             rng.counter++, wv.select, wv.select_done, &out->next, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void sample_from_topk(const int32_t* topk_ids, const float* topk_vals, int top_k, int stride_elems,
+                      const SamplingParams& params, SamplerRng& rng, int32_t* out,
+                      int32_t* tie_fallback_dev, Stream stream) {
+    SEPPIA_CHECK(topk_ids && topk_vals && out && tie_fallback_dev,
+                 "head::sample_from_topk: null pointer");
+    SEPPIA_CHECK(top_k >= 1 && top_k <= k_compact_max_k && stride_elems >= top_k + 1,
+                 "head::sample_from_topk: invalid top_k or stride");
+    SEPPIA_CHECK(params.temperature > 0.0f, "head::sample_from_topk: temperature must be > 0");
+    const float inv_t = 1.0f / params.temperature;
+    const float softcap = params.softcap;
+    const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
+    sample_from_topk_kernel<<<1u, 32u, 0, stream>>>(topk_ids, topk_vals, top_k, softcap,
+                                                    inv_softcap, inv_t, params.top_p, rng.seed,
+                                                    rng.counter++, out, tie_fallback_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void verify_accept_from_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
+                             int stride_elems, const draft::Proposal& proposal,
+                             const SamplingParams& params, SamplerRng& rng, AcceptResult* out,
+                             int32_t* tie_fallback_dev, Stream stream) {
+    SEPPIA_CHECK(topk_ids && topk_vals && out && tie_fallback_dev,
+                 "head::verify_accept_from_topk: null pointer");
+    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows, "head::verify_accept_from_topk: m must be 1..8");
+    SEPPIA_CHECK(top_k >= 1 && top_k <= k_compact_max_k && stride_elems >= top_k + 1,
+                 "head::verify_accept_from_topk: invalid top_k or stride");
+    SEPPIA_CHECK(params.temperature > 0.0f,
+                 "head::verify_accept_from_topk: temperature must be > 0");
+    SEPPIA_CHECK(proposal.mode == draft::Mode::greedy_only,
+                 "head::verify_accept_from_topk: requires greedy_only (point-mass) proposal mode");
+    const int n_cap =
+        proposal.max_tokens > 0 ? std::min(m - 1, proposal.max_tokens) : (m - 1);
+    if (n_cap > 0) {
+        SEPPIA_CHECK(proposal.tokens_dev != nullptr,
+                     "head::verify_accept_from_topk: proposal.tokens_dev required when m > 1");
+    }
+    const float inv_t = 1.0f / params.temperature;
+    const float softcap = params.softcap;
+    const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
+    const unsigned long long u_counter = (n_cap > 0) ? (rng.counter++) : 0ULL;
+    const unsigned long long g_counter = rng.counter++;
+    verify_accept_from_topk_kernel<<<1u, 32u, 0, stream>>>(
+        topk_ids, topk_vals, m, top_k, stride_elems, proposal.tokens_dev, proposal.count_dev, n_cap,
+        softcap, inv_softcap, inv_t, params.top_p, rng.seed, u_counter, g_counter, out,
+        tie_fallback_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
