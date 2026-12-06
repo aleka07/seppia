@@ -85,6 +85,29 @@ static_assert(GqaTcDenseMSmem<false>::k_bytes <= 49152);
 static_assert(GqaTcDenseMSmem<true>::k_bytes <= 49152);
 static_assert(GqaTcDenseMSmem<false>::k_q_bytes >= k_dm_nw * 2 * k_gqa_d * 4);
 
+struct GqaTcUnionSmem {
+    static constexpr int k_q_off = 0;
+    static constexpr int k_q_bytes = k_gqa_max_m * 8 * k_gqa_d * 2;
+    static constexpr int k_k_off = k_q_off + k_q_bytes;
+    static constexpr int k_k_bytes = k_dm_tile * k_gqa_d * 2;
+    static constexpr int k_v_off = k_k_off + k_k_bytes;
+    static constexpr int k_v_bytes = k_dm_tile * k_gqa_d * 2;
+    static constexpr int k_bytes = k_v_off + k_v_bytes;
+};
+
+static_assert(GqaTcUnionSmem::k_bytes <= 49152);
+static_assert(GqaTcUnionSmem::k_q_bytes >= k_dm_nw * 2 * k_gqa_d * 4);
+
+constexpr int k_union_ht_size = 8192;
+constexpr uint32_t k_union_ht_mask = static_cast<uint32_t>(k_union_ht_size - 1);
+constexpr std::size_t k_union_blocks_bytes =
+    ((static_cast<std::size_t>(k_gqa_union_cap) * sizeof(int32_t)) + 255u) & ~std::size_t{255};
+constexpr std::size_t k_union_masks_bytes =
+    ((static_cast<std::size_t>(k_gqa_union_cap) * sizeof(uint8_t)) + 255u) & ~std::size_t{255};
+constexpr std::size_t k_union_meta_bytes = 256u;
+constexpr std::size_t k_union_scratch_bytes =
+    k_union_blocks_bytes + k_union_masks_bytes + k_union_meta_bytes;
+
 __global__ void __launch_bounds__(256)
 pack_gqa_bf16_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ v_src,
                      int tokens, int kv_heads, int64_t pos0_val,
@@ -1103,6 +1126,342 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     }
 }
 
+__global__ void __launch_bounds__(512)
+gqa_build_sparse_union_kernel(const int32_t* __restrict__ selected_blocks, int m, int top_blocks,
+                              int budget_tokens, int64_t pos0_val,
+                              const int64_t* __restrict__ pos_dev, int32_t* __restrict__ union_blocks,
+                              uint8_t* __restrict__ union_masks, uint32_t* __restrict__ union_meta) {
+    __shared__ uint32_t ht_key[k_union_ht_size];
+    __shared__ uint32_t ht_mask4[k_union_ht_size / 4];
+    __shared__ uint32_t warp_cnt[16];
+    __shared__ uint32_t warp_off[16];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    if (p0 + m <= budget_tokens) {
+        if (tid == 0) {
+            union_meta[0] = 0u;
+            union_meta[1] = 0u;  // all rows dense
+        }
+        return;
+    }
+
+#pragma unroll
+    for (int i = 0; i < k_union_ht_size / 512; ++i) ht_key[tid + i * 512] = 0xFFFFFFFFu;
+#pragma unroll
+    for (int i = 0; i < (k_union_ht_size / 4) / 512; ++i) ht_mask4[tid + i * 512] = 0u;
+    __syncthreads();
+
+    auto insert_block = [&](uint32_t blk, uint32_t row_bit) {
+        uint32_t slot = blk & k_union_ht_mask;
+#pragma unroll 1
+        for (int p = 0; p < k_union_ht_size; ++p) {
+            const uint32_t prev = atomicCAS(&ht_key[slot], 0xFFFFFFFFu, blk);
+            if (prev == 0xFFFFFFFFu || prev == blk) {
+                atomicOr(&ht_mask4[slot >> 2], row_bit << ((slot & 3u) * 8u));
+                return;
+            }
+            slot = (slot + 1u) & k_union_ht_mask;
+        }
+    };
+
+    const int total_pairs = m * top_blocks;
+    for (int idx = tid; idx < total_pairs; idx += 512) {
+        const int mi = idx / top_blocks;
+        const int j = idx % top_blocks;
+        const int ctx_len = static_cast<int>(p0 + mi + 1);
+        const int n_pool = ctx_len >> 2;
+        const uint32_t row_bit = 1u << mi;
+        if (ctx_len > budget_tokens) {
+            const int32_t blk = __ldg(selected_blocks + static_cast<std::size_t>(mi) * top_blocks + j);
+            if (blk >= 0 && blk < n_pool) {
+                insert_block(static_cast<uint32_t>(blk), row_bit);
+            }
+        } else {
+            if (j < n_pool) {
+                insert_block(static_cast<uint32_t>(j), row_bit);
+            }
+        }
+    }
+
+    if (tid < m) {
+        const int ctx_len = static_cast<int>(p0 + tid + 1);
+        if ((ctx_len & 3) != 0) {
+            insert_block(static_cast<uint32_t>(ctx_len >> 2), 1u << tid);
+        }
+    }
+    __syncthreads();
+
+    // Single-pass compaction: each of 512 threads owns 16 contiguous slots (only 2 barriers total).
+    constexpr int k_per_thr = k_union_ht_size / 512;
+    const int s0 = tid * k_per_thr;
+    uint32_t occ_bits = 0u;
+    uint32_t cnt = 0u;
+#pragma unroll
+    for (int i = 0; i < k_per_thr; ++i) {
+        if (ht_key[s0 + i] != 0xFFFFFFFFu) {
+            occ_bits |= (1u << i);
+            ++cnt;
+        }
+    }
+
+    uint32_t incl = cnt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t lo = __shfl_up_sync(0xFFFFFFFFu, incl, off);
+        if (lane >= off) incl += lo;
+    }
+    const uint32_t lane_excl = incl - cnt;
+    if (lane == 31) warp_cnt[warp] = incl;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0u;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) {
+            warp_off[w] = acc;
+            acc += warp_cnt[w];
+        }
+        union_meta[0] = acc;
+        union_meta[1] = (acc <= static_cast<uint32_t>(k_gqa_union_cap)) ? 1u : 2u;
+    }
+    __syncthreads();
+
+    uint32_t out_pos = warp_off[warp] + lane_excl;
+    while (occ_bits != 0u) {
+        const int bit = __ffs(static_cast<int>(occ_bits)) - 1;
+        occ_bits &= (occ_bits - 1u);
+        const int s = s0 + bit;
+        if (out_pos < static_cast<uint32_t>(k_gqa_union_cap)) {
+            union_blocks[out_pos] = static_cast<int32_t>(ht_key[s]);
+            union_masks[out_pos] =
+                static_cast<uint8_t>((ht_mask4[s >> 2] >> ((s & 3u) * 8u)) & 0xFFu);
+        }
+        ++out_pos;
+    }
+}
+
+__global__ void __launch_bounds__(k_dm_nt, 2)
+gqa_decode_tc_sparse_union_fp8_kernel(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, int gate_head_stride,
+    int gate_row_stride, const uint8_t* __restrict__ k_cache, const uint8_t* __restrict__ v_cache,
+    int q_heads, int kv_heads, int m, int splits, int64_t pos0_val,
+    const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ union_blocks,
+    const uint8_t* __restrict__ union_masks, const uint32_t* __restrict__ union_meta,
+    float scale_log2e, float* __restrict__ partials, uint16_t* __restrict__ out) {
+    using Fp8Tag = GqaFmtTag<GqaKvKind::fp8>;
+    using S = GqaTcUnionSmem;
+    extern __shared__ __align__(128) char smc[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int t4 = lane & 3;
+
+    const int sp = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int q_group = static_cast<int>(blockIdx.z);
+    const int gqa = q_heads / kv_heads;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int max_ctx = static_cast<int>(p0 + m);
+    const uint32_t mode = union_meta[1];
+
+    auto write_inactive_sentinel = [&]() {
+        if (warp < m && lane < 8) {
+            const int q_local = q_group * 8 + lane;
+            if (q_local < gqa) {
+                const int hq = g * gqa + q_local;
+                float* const p_row =
+                    partials +
+                    (static_cast<std::size_t>(warp * q_heads + hq) * splits + sp) * k_part_stride;
+                p_row[k_gqa_d] = k_neg_init;
+                p_row[k_gqa_d + 1] = 0.0f;
+            }
+        }
+    };
+
+    const bool is_dense = (mode == 0u);
+    int total_blocks = 0;
+    int eff_splits = 1;
+    int b_lo = 0;
+    int b_hi = 0;
+    int s_lo = 0;
+    int s_hi = 0;
+
+    if (is_dense) {
+        eff_splits = (splits == 1 || max_ctx <= 16) ? 1 : min(splits, (max_ctx + 15) / 16);
+        const int chunk = (((max_ctx + eff_splits - 1) / eff_splits) + 15) & ~15;
+        s_lo = sp * chunk;
+        s_hi = (s_lo + chunk < max_ctx) ? (s_lo + chunk) : max_ctx;
+        if (splits > 1 && (sp >= eff_splits || s_lo >= max_ctx)) {
+            write_inactive_sentinel();
+            return;
+        }
+    } else {
+        total_blocks = static_cast<int>(union_meta[0]);
+        const int n_tiles = (total_blocks + 3) >> 2;
+        eff_splits = (splits == 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
+        const int tiles_per_split = (n_tiles > 0) ? ((n_tiles + eff_splits - 1) / eff_splits) : 0;
+        b_lo = sp * tiles_per_split * 4;
+        b_hi = (b_lo + tiles_per_split * 4 < total_blocks) ? (b_lo + tiles_per_split * 4)
+                                                           : total_blocks;
+        if (splits > 1 && (sp >= eff_splits || b_lo >= total_blocks)) {
+            write_inactive_sentinel();
+            return;
+        }
+    }
+
+    auto* const s_q = reinterpret_cast<uint16_t*>(smc + S::k_q_off);
+    auto* const s_k = reinterpret_cast<uint16_t*>(smc + S::k_k_off);
+    auto* const s_v = reinterpret_cast<uint16_t*>(smc + S::k_v_off);
+
+    if (warp < m) {
+        uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
+        for (int r = 0; r < 8; ++r) {
+            gqa_tc_stage_q_row<Fp8Tag>(s_q_w, r, q_group * 8 + r, gqa, g, warp, q_heads, q, lane);
+        }
+    }
+    __syncthreads();
+
+    const int my_ctx = static_cast<int>(p0 + warp + 1);
+    const uint32_t my_bit = 1u << warp;
+    const uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
+
+    float o[k_gqa_d / 16][4];
+#pragma unroll
+    for (int dt = 0; dt < k_gqa_d / 16; ++dt) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
+    float m0 = -INFINITY;
+    float m1 = -INFINITY;
+    float l0 = 0.0f;
+    float l1 = 0.0f;
+
+    const int row_l = tid >> 4;
+    const int col_l = tid & 15;
+
+    if (is_dense) {
+        const int my_lim = s_hi < my_ctx ? s_hi : my_ctx;
+#pragma unroll 1
+        for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
+            const int tok = t0 + row_l;
+            uint4 raw_k = make_uint4(0u, 0u, 0u, 0u);
+            uint4 raw_v = make_uint4(0u, 0u, 0u, 0u);
+            if (tok < s_hi) {
+                const std::size_t off =
+                    (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d + col_l * 16;
+                raw_k = __ldg(reinterpret_cast<const uint4*>(k_cache + off));
+                raw_v = __ldg(reinterpret_cast<const uint4*>(v_cache + off));
+            }
+            gqa_tc_store_fp8x16_f16(s_k, row_l, col_l, raw_k);
+            gqa_tc_store_fp8x16_f16(s_v, row_l, col_l, raw_v);
+            __syncthreads();
+
+            const bool active_tile = (warp < m && t0 < my_lim);
+            if (active_tile) {
+                float s[4];
+                gqa_tc_qk_score<Fp8Tag>(s_k, s_q_w, lane, s);
+                uint32_t pb0 = 0u;
+                uint32_t pb1 = 0u;
+                gqa_tc_softmax_step(s, (t0 + gid) < my_lim, (t0 + gid + 8) < my_lim, scale_log2e,
+                                    m0, m1, l0, l1, o, pb0, pb1);
+                gqa_tc_accum_v<false>(s_v, pb0, pb1, lane, o);
+            }
+            if (t0 + k_dm_tile < s_hi) __syncthreads();
+        }
+    } else {
+        const int gid_b0 = gid >> 2;
+        const int gid_sub = gid & 3;
+#pragma unroll 1
+        for (int b0 = b_lo; b0 < b_hi; b0 += 4) {
+            const int bi = b0 + (row_l >> 2);
+            uint4 raw_k = make_uint4(0u, 0u, 0u, 0u);
+            uint4 raw_v = make_uint4(0u, 0u, 0u, 0u);
+            if (bi < b_hi) {
+                const int tok = __ldg(union_blocks + bi) * 4 + (row_l & 3);
+                if (tok >= 0 && tok < max_ctx) {
+                    const std::size_t off =
+                        (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d + col_l * 16;
+                    raw_k = __ldg(reinterpret_cast<const uint4*>(k_cache + off));
+                    raw_v = __ldg(reinterpret_cast<const uint4*>(v_cache + off));
+                }
+            }
+            gqa_tc_store_fp8x16_f16(s_k, row_l, col_l, raw_k);
+            gqa_tc_store_fp8x16_f16(s_v, row_l, col_l, raw_v);
+            __syncthreads();
+
+            if (warp < m) {
+                const int bi0 = b0 + gid_b0;
+                const int bi1 = b0 + 2 + gid_b0;
+                const bool v0 = (bi0 < b_hi) &&
+                                ((static_cast<uint32_t>(__ldg(union_masks + bi0)) & my_bit) != 0u) &&
+                                (__ldg(union_blocks + bi0) * 4 + gid_sub < my_ctx);
+                const bool v1 = (bi1 < b_hi) &&
+                                ((static_cast<uint32_t>(__ldg(union_masks + bi1)) & my_bit) != 0u) &&
+                                (__ldg(union_blocks + bi1) * 4 + gid_sub < my_ctx);
+                if (__any_sync(0xFFFFFFFFu, v0 || v1)) {
+                    float s[4];
+                    gqa_tc_qk_score<Fp8Tag>(s_k, s_q_w, lane, s);
+                    uint32_t pb0 = 0u;
+                    uint32_t pb1 = 0u;
+                    gqa_tc_softmax_step(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
+                    gqa_tc_accum_v<false>(s_v, pb0, pb1, lane, o);
+                }
+            }
+            if (b0 + 4 < b_hi) __syncthreads();
+        }
+    }
+
+    if (warp < m) {
+        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
+        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
+        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
+        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 4);
+        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 8);
+        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
+    }
+    __syncthreads();
+    if (warp >= m) return;
+
+    float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * k_gqa_d;
+#pragma unroll 1
+    for (int pair = 0; pair < 4; ++pair) {
+        if (t4 == pair) {
+#pragma unroll
+            for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
+                s_out_w[dt * 16 + gid] = o[dt][0];
+                s_out_w[dt * 16 + gid + 8] = o[dt][2];
+                s_out_w[k_gqa_d + dt * 16 + gid] = o[dt][1];
+                s_out_w[k_gqa_d + dt * 16 + gid + 8] = o[dt][3];
+            }
+        }
+        __syncwarp();
+
+        const float m_pair[2] = {__shfl_sync(0xFFFFFFFFu, m0, pair),
+                                 __shfl_sync(0xFFFFFFFFu, m1, pair)};
+        const float l_pair[2] = {__shfl_sync(0xFFFFFFFFu, l0, pair),
+                                 __shfl_sync(0xFFFFFFFFu, l1, pair)};
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int r = pair * 2 + sub;
+            const int q_local = q_group * 8 + r;
+            if (q_local >= gqa) continue;
+            const float* const row_o = s_out_w + sub * k_gqa_d;
+            const float4 f0 = *reinterpret_cast<const float4*>(row_o + 4 * lane);
+            const float4 f1 = *reinterpret_cast<const float4*>(row_o + 128 + 4 * lane);
+            float o0[4] = {f0.x, f0.y, f0.z, f0.w};
+            float o1[4] = {f1.x, f1.y, f1.z, f1.w};
+            gqa_emit_out_or_partial<false>(splits, sp, warp, g * gqa + q_local, q_heads, gate,
+                                           gate_head_stride, gate_row_stride, partials, out, o0, o1,
+                                           m_pair[sub], l_pair[sub], lane);
+        }
+        __syncwarp();
+    }
+}
+
 template <class Tag>
 __global__ void __launch_bounds__(k_gqa_nt, Tag::k_is_seal ? 1 : 2)
 gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
@@ -1419,12 +1778,42 @@ void run_gqa_seal_step(const GqaSealStep& args, cudaStream_t stream) {
 }
 
 template <class Tag>
-void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool use_tc_split,
-                    int gate_hs, int gate_rs, float scale_log2e, cudaStream_t stream) {
+void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m,
+                    bool use_tc_sparse_union, bool use_tc_split, int gate_hs, int gate_rs,
+                    float scale_log2e, cudaStream_t stream) {
     const int gqa = args.shape.gqa();
     const int q_groups = (gqa + 7) / 8;
 
-    if (use_tc_dense_m) {
+    if (use_tc_sparse_union) {
+        if constexpr (Tag::k_kind == GqaKvKind::fp8) {
+            const std::size_t partials_b =
+                static_cast<std::size_t>(args.m) * static_cast<std::size_t>(args.shape.q_heads) *
+                k_gqa_max_splits * k_part_stride * sizeof(float);
+            const std::size_t union_off = (partials_b + 255u) & ~std::size_t{255};
+            auto* const ubase = static_cast<char*>(args.scratch) + union_off;
+            auto* const u_blocks = reinterpret_cast<int32_t*>(ubase);
+            auto* const u_masks = reinterpret_cast<uint8_t*>(ubase + k_union_blocks_bytes);
+            auto* const u_meta =
+                reinterpret_cast<uint32_t*>(ubase + k_union_blocks_bytes + k_union_masks_bytes);
+
+            gqa_build_sparse_union_kernel<<<1, 512, 0, stream>>>(
+                args.selected_blocks, args.m, args.top_blocks, args.budget_tokens, args.pos0,
+                args.pos_dev, u_blocks, u_masks, u_meta);
+            CUDA_CHECK(cudaGetLastError());
+
+            constexpr std::size_t k_smem = static_cast<std::size_t>(GqaTcUnionSmem::k_bytes);
+            const dim3 grid(static_cast<unsigned>(splits),
+                            static_cast<unsigned>(args.shape.kv_heads),
+                            static_cast<unsigned>(q_groups));
+            gqa_decode_tc_sparse_union_fp8_kernel<<<grid, k_dm_nt, k_smem, stream>>>(
+                static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
+                gate_hs, gate_rs, static_cast<const uint8_t*>(args.k_cache),
+                static_cast<const uint8_t*>(args.v_cache), args.shape.q_heads, args.shape.kv_heads,
+                args.m, splits, args.pos0, args.pos_dev, u_blocks, u_masks, u_meta, scale_log2e,
+                static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else if (use_tc_dense_m) {
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal>::k_bytes);
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
@@ -1533,8 +1922,11 @@ void gqa_seal_step(const GqaSealStep& args, Stream stream) {
 
 std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape) noexcept {
     if (max_m <= 0 || shape.q_heads <= 0) return 0;
-    return static_cast<std::size_t>(max_m) * static_cast<std::size_t>(shape.q_heads) *
-           k_gqa_max_splits * k_part_stride * sizeof(float);
+    const std::size_t partials_b = static_cast<std::size_t>(max_m) *
+                                   static_cast<std::size_t>(shape.q_heads) * k_gqa_max_splits *
+                                   k_part_stride * sizeof(float);
+    const std::size_t union_off = (partials_b + 255u) & ~std::size_t{255};
+    return union_off + k_union_scratch_bytes;
 }
 
 void gqa_decode(const GqaDecode& args, Stream stream) {
@@ -1586,24 +1978,33 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
     const int scalar_cutoff = kv::is_sealed(args.format) ? 256 : 128;
     const bool use_tc_dense_m =
         (guaranteed_dense && args.m >= 2 && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
+    const bool use_tc_sparse_union =
+        (!use_tc_dense_m && (qsa_union_mode() == 2) && !guaranteed_dense &&
+         args.format == kv::Format::fp8 && args.m >= 2 && args.m <= k_gqa_max_m &&
+         args.compress_ratio == 4 && args.budget_tokens == args.top_blocks * args.compress_ratio &&
+         (args.m * args.top_blocks + args.m) <= k_gqa_union_cap && has_scratch &&
+         (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
     const bool use_tc_split =
-        (!use_tc_dense_m && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
+        (!use_tc_dense_m && !use_tc_sparse_union &&
+         (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
 
     const int q_groups = (args.shape.gqa() + 7) / 8;
     int splits = 1;
     if (has_scratch && eff_keys > 16) {
+        const bool is_multi_m = use_tc_dense_m || use_tc_sparse_union;
         const int eff_q_groups =
-            (use_tc_dense_m || use_tc_split) ? q_groups : (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
+            (is_multi_m || use_tc_split) ? q_groups : (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
         const int base_ctas =
-            std::max(1, (use_tc_dense_m ? 1 : args.m) * args.shape.kv_heads * eff_q_groups);
-        const int max_sp = std::clamp((use_tc_split ? 256 : 128) / base_ctas, 1, k_gqa_max_splits);
+            std::max(1, (is_multi_m ? 1 : args.m) * args.shape.kv_heads * eff_q_groups);
+        const int sp_cap = use_tc_sparse_union ? k_gqa_max_splits : 32;
+        const int max_sp = std::clamp((use_tc_split ? 256 : 128) / base_ctas, 1, sp_cap);
         splits = std::min(max_sp, (eff_keys + 15) / 16);
     }
 
     auto s = static_cast<cudaStream_t>(stream);
     dispatch_gqa_format(args.format, [&](auto tag) {
-        run_gqa_decode<decltype(tag)>(args, splits, use_tc_dense_m, use_tc_split, gate_hs, gate_rs,
-                                      scale_log2e, s);
+        run_gqa_decode<decltype(tag)>(args, splits, use_tc_dense_m, use_tc_sparse_union,
+                                      use_tc_split, gate_hs, gate_rs, scale_log2e, s);
     });
 }
 
