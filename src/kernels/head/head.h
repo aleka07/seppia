@@ -14,6 +14,7 @@ inline constexpr int k_fast_parts = 256;
 inline constexpr int k_fast_max_rows = 8;
 inline constexpr int k_residual_span = 1024;
 inline constexpr int k_max_residual_blocks = 512;
+inline constexpr int k_max_sparse_topk = 32;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
 struct WorkspaceBytes {
@@ -153,5 +154,10 @@ void apply_bitmask(float* logits, const uint32_t* bitmask, int rows, int vocab,
 
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);
+
+void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_dev, int k_elems,
+                        const float* temp_dev, const int32_t* top_k_dev, const float* top_p_dev,
+                        const uint64_t* seed_dev, int step_idx, int32_t* out_token_dev,
+                        int32_t* sparse_ids_out_dev, float* sparse_probs_out_dev, Stream stream);
 
 }  // namespace seppia::kernels::head

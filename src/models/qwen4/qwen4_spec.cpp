@@ -214,6 +214,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(state_->dev_hc_mid)
                       : (drafter.has_taps() ? state_->dev_taps : nullptr);
 
+    drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());
     std::array<int32_t, k_max_decode_m> batch_tokens{};
