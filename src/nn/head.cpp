@@ -16,6 +16,14 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
     const gpu::Facts& f = detail::resolve_facts(facts);
     const gpu::Paths& p = detail::resolve_paths(paths);
 
+    if (w.format == weights::DenseFormat::exl3 && kernels::dense::exl3_supports_gemv(w, 1)) {
+        auto tmp = c.scope();
+        auto ws = c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(x.rows, w, f.sms));
+        if (c.is_measuring()) return;
+        kernels::dense::exl3_gemv(x.data, x.rows, w, logits.data, nullptr, ws.data, ws.bytes,
+                                  f.sms, c.stream);
+        return;
+    }
     if (x.rows <= kernels::dense::k_max_decode_m && in_features() == kernels::dense::k_head_hidden) {
         if (c.is_measuring()) return;
         kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);

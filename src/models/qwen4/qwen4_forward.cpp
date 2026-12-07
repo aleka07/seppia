@@ -67,6 +67,10 @@ bool can_prefill_quant_dense(const weights::Dense& w, int m) noexcept {
         case weights::DenseFormat::q6_k:
         case weights::DenseFormat::iq4_xs:
             return (w.cols % 256) == 0;
+        case weights::DenseFormat::exl3:
+            return (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
+                   (w.exl3_bits == 4 || w.exl3_bits == 8) &&
+                   w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg);
         default:
             return false;
     }
@@ -166,6 +170,14 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
     SEPPIA_CHECK(x.cols == w.cols && out.rows == x.rows && out.cols == w.rows,
                  "qwen4::run_linear_bf16: shape mismatch");
     if (kernels::dense::supports_gemv(w, x.rows)) {
+        if (w.format == weights::DenseFormat::exl3) {
+            auto sc = c.scope();
+            auto ws = c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(x.rows, w, cfg_.facts.sms));
+            if (c.is_measuring()) return;
+            kernels::dense::exl3_gemv(x.data, x.rows, w, nullptr, out.data, ws.data, ws.bytes,
+                                      cfg_.facts.sms, c.stream);
+            return;
+        }
         if (c.is_measuring()) return;
         kernels::dense::gemv_bf16(x.data, x.rows, w.cols, w, out.data, cfg_.facts,
                                   cfg_.profile.precision.paths, c.stream);
@@ -187,6 +199,14 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             x_scales_local = c.alloc<float>(m_pad, 1);
         }
         const bool need_y_pad = (m_pad != x.rows) || (n_pad != w.rows);
+        if (w.format == weights::DenseFormat::exl3) {
+            auto dq_sc = c.scope();
+            auto stage = c.alloc_ws(kernels::dense::exl3_dequant_fp8_stage_bytes(w));
+            if (!c.is_measuring()) {
+                kernels::dense::exl3_dequant_fp8_rows(w, w_fp8.data, w_scales.data, stage.data,
+                                                      stage.bytes, c.stream);
+            }
+        }
         auto y_pad = (need_y_pad || c.is_measuring()) ? c.alloc<__nv_bfloat16>(m_pad, n_pad) : out;
         auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
         if (c.is_measuring()) return;
@@ -201,7 +221,9 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                     static_cast<std::size_t>(m_pad - x.rows) * w.cols, c.stream));
             }
         }
-        kernels::dense::dequant_fp8_rows(w, w_fp8.data, w_scales.data, c.stream);
+        if (w.format != weights::DenseFormat::exl3) {
+            kernels::dense::dequant_fp8_rows(w, w_fp8.data, w_scales.data, c.stream);
+        }
         if (n_pad != w.rows) {
             CUDA_CHECK(cudaMemsetAsync(
                 w_fp8.data + static_cast<std::size_t>(w.rows) * w.cols, 0,
@@ -1252,6 +1274,15 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     if (!is_prefill) {
         const cudaStream_t main_stream = c.stream;
+        const bool is_exl3_moe = lw.moe.experts.w13_format == weights::ExpertFormat::exl3 ||
+                                 lw.moe.experts.w2_format == weights::ExpertFormat::exl3;
+        const bool use_exl3_v2 = !cache.active() &&
+                                 kernels::moe::exl3_supports_v2(lw.moe.experts, tokens, shape);
+        SEPPIA_CHECK(!is_exl3_moe || use_exl3_v2,
+                     "qwen4: EXL3 MoE decode requires V2-compatible 4-bit stripped experts");
+        auto exl3_ws = use_exl3_v2
+                           ? c.alloc_ws(kernels::moe::exl3_v2_scratch_bytes(tokens, shape))
+                           : nn::Workspace{};
         const bool fork_shared = !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 100;
         if (!c.is_measuring()) {
             kernels::dense::Router rcall{};
@@ -1281,35 +1312,51 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
-            auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-            kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, cfg_.facts,
-                             cfg_.profile.precision.paths, c.stream, shape);
+            const float* exl3_slots_f32 = nullptr;
+            if (use_exl3_v2) {
+                exl3_slots_f32 = kernels::moe::exl3_up_down_slots(
+                    x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
+                    exl3_ws.bytes, cfg_.facts, cfg_.profile.precision.paths, c.stream, shape);
+            } else {
+                auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
+                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, cfg_.facts,
+                                 cfg_.profile.precision.paths, c.stream, shape);
 
-            kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                        state_->moe_counters, state_->moe_counter_bytes};
-            kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
-                               nullptr, moe_acc.data, nullptr, mws, cfg_.facts,
-                               cfg_.profile.precision.paths, c.stream, shape);
-        }
-        if (fork_shared) {
-            state_->fork_event.wait(state_->aux_stream.get());
-            c.stream = state_->aux_stream.get();
-        }
-        run_shared();
-        if (fork_shared) {
-            state_->join_event.record(state_->aux_stream.get());
-            c.stream = main_stream;
-            state_->join_event.wait(main_stream);
-        }
-        if (!c.is_measuring()) {
+                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                            state_->moe_counters, state_->moe_counter_bytes};
+                kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
+                                   nullptr, moe_acc.data, nullptr, mws, cfg_.facts,
+                                   cfg_.profile.precision.paths, c.stream, shape);
+            }
+            if (fork_shared) {
+                state_->fork_event.wait(state_->aux_stream.get());
+                c.stream = state_->aux_stream.get();
+            }
+            run_shared();
+            if (fork_shared) {
+                state_->join_event.record(state_->aux_stream.get());
+                c.stream = main_stream;
+                state_->join_event.wait(main_stream);
+            }
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
                 emit_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
-            next_hc_q8_ready = kernels_q4::hc_post_combine(
-                hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data, inject_w,
-                next_norm_w, hc_norm_out.data, tokens, hidden, hc_count, model_.rms_norm_eps,
-                c.stream, emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr);
+            if (exl3_slots_f32 != nullptr) {
+                next_hc_q8_ready = kernels_q4::hc_post_combine_moe_slots(
+                    hc_state.data, exl3_slots_f32, exec_idx, shape.top_k, shape.experts,
+                    shared_out.data, shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
+                    tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
+                    emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr);
+            } else {
+                next_hc_q8_ready = kernels_q4::hc_post_combine(
+                    hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data,
+                    inject_w, next_norm_w, hc_norm_out.data, tokens, hidden, hc_count,
+                    model_.rms_norm_eps, c.stream, emit_q8 ? q8.qs : nullptr,
+                    emit_q8 ? q8.ds : nullptr);
+            }
+        } else {
+            run_shared();
         }
         return;
     }
@@ -1407,7 +1454,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
     }
 }
 
-void Qwen4Runtime::seal_step_all_layers(int m) const {
+void Qwen4Runtime::seal_step_all_layers(int m, cudaStream_t stream) const {
     if (!kv::is_sealed(state_->kv_fmt) || state_->num_full <= 0) return;
     kernels::attn::GqaSealStep st{};
     st.format = state_->kv_fmt;
@@ -1426,7 +1473,7 @@ void Qwen4Runtime::seal_step_all_layers(int m) const {
         .kv_heads = model_.kv_heads,
         .head_dim = model_.head_dim,
     };
-    kernels::attn::gqa_seal_step(st, stream_.get());
+    kernels::attn::gqa_seal_step(st, stream);
 }
 
 void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
@@ -1463,7 +1510,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
                   nullptr, false, sparse_qsa, record_snapshots, state_->dev_taps);
     }
     if (!c.is_measuring()) {
-        seal_step_all_layers(m);
+        seal_step_all_layers(m, c.stream);
     }
 
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];

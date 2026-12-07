@@ -54,6 +54,11 @@ void validate_dense(const weights::Dense& w, int expected_k, bool allow_row_map)
         case weights::DenseFormat::iq4_xs:
             SEPPIA_CHECK((w.cols % 256) == 0, "dense 256-block quant: cols % 256 != 0");
             break;
+        case weights::DenseFormat::exl3:
+            SEPPIA_CHECK(w.scales != nullptr && w.zeros != nullptr && w.group_elems == 128 &&
+                             (w.rows % 128) == 0 && (w.cols % 128) == 0 && w.row_map == nullptr,
+                         "dense exl3: requires suh/svh, 128-aligned shape, and no row_map");
+            break;
     }
 }
 
@@ -986,7 +991,7 @@ bool dp4a_eligible(const weights::Dense& w) noexcept {
     return (reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u;
 }
 
-Q8ScratchDev q8_scratch_for_current_device() {
+Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream = nullptr) {
     constexpr std::size_t k_qs_bytes = static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m *
                                        k_q8_max_blocks * 8 * sizeof(int32_t);
     constexpr std::size_t k_ds_bytes =
@@ -1024,7 +1029,22 @@ Q8ScratchDev q8_scratch_for_current_device() {
             } restore{prev_mode, swapped};
             bufs[d] = cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes + k_partial_bytes + k_done_bytes);
             base = static_cast<std::byte*>(bufs[d].data());
-            CUDA_CHECK(cudaMemset(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0, k_done_bytes));
+            cudaStream_t zstream = init_stream;
+            if (zstream != nullptr) {
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(zstream, &cap_st) == cudaSuccess &&
+                    cap_st != cudaStreamCaptureStatusNone) {
+                    zstream = nullptr;
+                }
+            }
+            if (zstream != nullptr) {
+                CUDA_CHECK(cudaMemsetAsync(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0,
+                                           k_done_bytes, zstream));
+            } else {
+                CUDA_CHECK(
+                    cudaMemset(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0, k_done_bytes));
+                cuda::sync_setup(nullptr);
+            }
             ptrs[d].store(base, std::memory_order_release);
         }
     }
@@ -2524,6 +2544,9 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
 }
 
 bool supports_gemv(const weights::Dense& w, int rows) noexcept {
+    if (w.format == weights::DenseFormat::exl3) {
+        return exl3_supports_gemv(w, rows);
+    }
     if (rows <= 0 || rows > k_max_decode_m) return false;
     const bool native = w.format == weights::DenseFormat::bf16 ||
                         w.format == weights::DenseFormat::fp8 ||
@@ -3606,6 +3629,8 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
               uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && (out_f32 || out_bf16), "dense::gemv: null argument");
     validate_dense(w, k, true);
+    SEPPIA_CHECK(w.format != weights::DenseFormat::exl3,
+                 "dense::gemv: call exl3_gemv with caller-owned scratch");
     auto make = [&](auto mc) {
         constexpr int k_m = std::decay_t<decltype(mc)>::value;
         return GemvEpi<k_m>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
@@ -3663,6 +3688,10 @@ void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* 
 Q8Scratch q8_1_scratch(int slot) {
     const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), slot);
     return Q8Scratch{q8.qs, reinterpret_cast<float*>(q8.ds)};
+}
+
+void q8_1_prewarm_scratch(Stream stream) {
+    (void)q8_scratch_for_current_device(stream);
 }
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {

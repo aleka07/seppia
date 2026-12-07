@@ -47,6 +47,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         const int n = std::min(step, rows - r0);
         auto norm_tmp = norm.active() ? c.alloc<__nv_bfloat16>(n, in_cols) : Tensor<__nv_bfloat16>{};
         auto y_f32 = use_gemv ? c.alloc<float>(n, out_cols) : Tensor<float>{};
+        auto exl3_ws = (use_gemv && lin.w.format == weights::DenseFormat::exl3)
+                           ? c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(n, lin.w, facts.sms))
+                           : Workspace{};
         auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, out_cols) : Tensor<__nv_bfloat16>{};
         if (c.is_measuring()) continue;
 
@@ -58,7 +61,12 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
 
         auto slice_dst = dst_buf.slice(r0, n);
         if (use_gemv) {
-            kernels::dense::gemv(in.data, n, in_cols, lin.w, y_f32.data, facts, paths, c.stream);
+            if (lin.w.format == weights::DenseFormat::exl3) {
+                kernels::dense::exl3_gemv(in.data, n, lin.w, y_f32.data, nullptr, exl3_ws.data,
+                                          exl3_ws.bytes, facts.sms, c.stream);
+            } else {
+                kernels::dense::gemv(in.data, n, in_cols, lin.w, y_f32.data, facts, paths, c.stream);
+            }
             if (out_kind == detail::OutKind::write_y) {
                 kernels::norm::f32_to_bf16(y_f32.data, slice_dst.data, y_f32.numel(), c.stream);
                 if (lin.has_bias()) {

@@ -282,6 +282,11 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
     if (w.rows == 0) return;
     SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr, "dense::dequant_rows: null pointer");
 
+    if (w.format == weights::DenseFormat::exl3) {
+        exl3_dequant_rows_bf16(w, out_bf16, stream);
+        return;
+    }
+
     if (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8) {
         SEPPIA_CHECK(w.scales != nullptr && (w.cols % 16 == 0), "dense::dequant_rows 8bit: bad layout");
         const int64_t total16 = static_cast<int64_t>(w.rows) * (w.cols / 16);
@@ -395,6 +400,8 @@ void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
     SEPPIA_CHECK(w.rows >= 0 && w.cols > 0 && (w.cols % 16 == 0), err);
     if (w.rows == 0) return;
     SEPPIA_CHECK(w.data != nullptr && out_fp8 != nullptr && out_scales != nullptr, err);
+    SEPPIA_CHECK(w.format != weights::DenseFormat::exl3,
+                 "dense::dequant_fp8_rows: call exl3_dequant_fp8_rows with caller-owned stage");
     const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
     auto* dst = static_cast<uint8_t*>(out_fp8);
     dispatch_quant_format(w.format, err, [&](auto fmt_tag) {

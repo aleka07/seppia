@@ -572,6 +572,7 @@ __host__ __device__ constexpr int expert_block_qk(weights::ExpertFormat fmt) noe
         case weights::ExpertFormat::iq4_nl: return 32;
         case weights::ExpertFormat::iq4_xs: return 256;
         case weights::ExpertFormat::mxfp4:  return 32;
+        case weights::ExpertFormat::exl3:   return 128;
     }
     return 1;
 }
@@ -594,6 +595,7 @@ __host__ __device__ constexpr std::size_t expert_row_bytes(weights::ExpertFormat
         case weights::ExpertFormat::iq4_nl: return (c / 32) * sizeof(BlockIQ4_NL);
         case weights::ExpertFormat::iq4_xs: return (c / 256) * sizeof(BlockIQ4_XS);
         case weights::ExpertFormat::mxfp4:  return (c / 32) * sizeof(BlockMXFP4);
+        case weights::ExpertFormat::exl3:   return 0;
     }
     return 0;
 }

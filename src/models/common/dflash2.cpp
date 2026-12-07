@@ -47,7 +47,10 @@ struct DraftView {
     const Config* cfg = nullptr;
     int ring_slots = 0;
     int valid_vocab = 0;
+    int global_valid_vocab = 0;
     const int32_t* row_map_dev = nullptr;
+    const int32_t* strip_map_dev = nullptr;
+    int map_strips = 0;
     int max_tokens = 0;
     float min_confidence = 0.0f;
     float step_cost_ratio = 0.0f;
@@ -319,7 +322,65 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
         const float pre_cap = (cfg.softcap_mode == SoftcapMode::before_correction)
                                   ? cfg.final_logit_softcapping
                                   : 0.0f;
-        if (seppia::kernels::dense::supports_gemv_topk(hw, num_pred, top_k)) {
+        if (hw.format == weights::DenseFormat::exl3) {
+            SEPPIA_CHECK(v.row_map_dev == nullptr && hw.row_map == nullptr,
+                         "dflash2: EXL3 lm_head does not support token row_map");
+            if (v.strip_map_dev != nullptr) {
+                hw.strip_map = v.strip_map_dev;
+                hw.map_strips = v.map_strips;
+            }
+            const int gvalid = (v.global_valid_vocab > 0) ? v.global_valid_vocab : v.valid_vocab;
+            const int mask_limit = (hw.strip_map != nullptr) ? gvalid : v.valid_vocab;
+            const int sms = v.lm_head.facts ? v.lm_head.facts->sms : 0;
+            if (seppia::kernels::dense::exl3_supports_gemv_topk(hw, num_pred, top_k)) {
+                const int n_blocks = seppia::kernels::dense::exl3_gemv_topk_blocks(hw, mask_limit);
+                auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
+                auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
+                auto exl3_ws = c.alloc_ws(seppia::kernels::dense::exl3_gemv_scratch_bytes(
+                    num_pred, hw, sms, mask_limit));
+                if (!c.is_measuring()) {
+                    seppia::kernels::dense::exl3_gemv_topk(
+                        pred_hidden.data, num_pred, hw, mask_limit, top_k, stage_vals.data,
+                        stage_ids.data, exl3_ws.data, exl3_ws.bytes, v.lm_head.facts->sms,
+                        c.stream);
+                    kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
+                                        cfg.output_multiplier, pre_cap, cand_ids.data,
+                                        unary_logits.data, c.stream, nullptr);
+                }
+            } else {
+                weights::Dense pruned_hw = hw;
+                pruned_hw.strip_map = nullptr;
+                pruned_hw.map_strips = 0;
+                if ((pruned_hw.exl3_flags & weights::k_exl3_flag_strips) != 0u) {
+                    const int aligned = ((v.valid_vocab + 127) / 128) * 128;
+                    pruned_hw.rows = std::min(pruned_hw.rows, aligned);
+                }
+                auto logits = c.alloc<float>(num_pred, pruned_hw.rows);
+                auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
+                auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
+                if (seppia::kernels::dense::exl3_supports_gemv(pruned_hw, num_pred)) {
+                    auto exl3_ws = c.alloc_ws(
+                        seppia::kernels::dense::exl3_gemv_scratch_bytes(num_pred, pruned_hw, sms));
+                    if (!c.is_measuring()) {
+                        seppia::kernels::dense::exl3_gemv(
+                            pred_hidden.data, num_pred, pruned_hw, logits.data, nullptr,
+                            exl3_ws.data, exl3_ws.bytes, v.lm_head.facts->sms, c.stream);
+                    }
+                } else {
+                    SEPPIA_CHECK(
+                        c.is_measuring(),
+                        "dflash2: EXL3 lm_head unexpectedly entered BF16 dequant fallback branch");
+                    (void)c.alloc<__nv_bfloat16>(pruned_hw.rows, pruned_hw.cols);
+                    (void)c.alloc_ws(k_blas_ws_bytes);
+                }
+                if (!c.is_measuring()) {
+                    kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols,
+                                             top_k, cfg.output_multiplier, pre_cap, stage_vals.data,
+                                             stage_ids.data, cand_ids.data, unary_logits.data,
+                                             c.stream, nullptr);
+                }
+            }
+        } else if (seppia::kernels::dense::supports_gemv_topk(hw, num_pred, top_k)) {
             const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(v.valid_vocab);
             auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
             auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
@@ -349,7 +410,9 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             }
         } else {
             weights::Dense pruned_hw = hw;
-            if (v.valid_vocab < pruned_hw.rows) pruned_hw.rows = v.valid_vocab;
+            if (v.valid_vocab < pruned_hw.rows) {
+                pruned_hw.rows = v.valid_vocab;
+            }
             auto logits = c.alloc<float>(num_pred, pruned_hw.rows);
             auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
             auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
@@ -634,7 +697,8 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 }
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                        const weights::Dense& unembed, int valid_vocab) {
+                                        const weights::Dense& unembed, int valid_vocab,
+                                        bool with_strip_map, int map_strips) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
     SEPPIA_CHECK(unembed.rows > 0 && unembed.cols == hidden, "dflash2: unembed shape mismatch");
@@ -666,10 +730,16 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
         }
     }
 
+    static constexpr int32_t k_sentinel_strip = 0;
     DraftView dv{};
     dv.cfg = &cfg;
     dv.ring_slots = cfg.effective_ring_slots(cfg.block_size);
+    dv.global_valid_vocab = clamped_vocab;
     dv.valid_vocab = clamped_vocab;
+    if (with_strip_map && map_strips > 0) {
+        dv.strip_map_dev = &k_sentinel_strip;
+        dv.map_strips = map_strips;
+    }
     dv.embed.table = weights::Dense{nullptr, nullptr, nullptr, nullptr, cfg.vocab_size, hidden, 0,
                                     weights::DenseFormat::bf16};
     dv.lm_head.w = unembed;
@@ -754,10 +824,31 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     shared_ = shared_weights;
 
 
-    const std::size_t draft_ws =
-        measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed, valid_vocab_);
-    const std::size_t commit_ws =
-        measure_commit_scratch_bytes(cfg_, weight_format_, k_ctx_chunk_rows);
+    std::size_t draft_ws = measure_draft_scratch_bytes(
+        cfg_, weight_format_, shared_weights.unembed, valid_vocab_, false, 0);
+    if (shared_weights.unembed.format == weights::DenseFormat::exl3) {
+        for (int ts : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
+                       k_exl3_shortlist_tier2_strips}) {
+            if ((shared_weights.unembed.rows / 128) >= ts) {
+                draft_ws = std::max(
+                    draft_ws, measure_draft_scratch_bytes(cfg_, weight_format_,
+                                                          shared_weights.unembed, valid_vocab_,
+                                                          true, ts));
+            }
+        }
+    }
+    if (shared_weights.unembed.format == weights::DenseFormat::exl3 &&
+        seppia::kernels::dense::exl3_supports_gemv(shared_weights.unembed, max_tokens_)) {
+        SEPPIA_CHECK(draft_ws < (std::size_t{64} << 20),
+                     "dflash2: unexpected EXL3 draft scratch inflation");
+    }
+    std::size_t commit_ws = 0;
+    for (int cw : {1, 8, 9, 255, k_ctx_chunk_rows}) {
+        if (cw <= k_ctx_chunk_rows) {
+            commit_ws =
+                std::max(commit_ws, measure_commit_scratch_bytes(cfg_, weight_format_, cw));
+        }
+    }
     scratch_bytes_ = std::max(draft_ws, commit_ws);
 
     const std::size_t layer_kv_bytes = static_cast<std::size_t>(ring_slots_) *
@@ -944,21 +1035,43 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.selector_rank));
     fp = math::hash_combine(fp, static_cast<uint64_t>(ring_slots_));
     fp = math::hash_combine(fp, static_cast<uint64_t>(weight_format_));
+    if (exl3_strip_mode_) {
+        fp = math::hash_combine(fp, math::fnv1a64("exl3_strips.v2"));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(total_strips_));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(pinned_tail_count_));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(k_exl3_shortlist_hot_strips));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(num_tiers_));
+    }
     fingerprint_hash_ = fp;
 
     if (use_cuda_graphs_) ensure_graph(stream);
 
-    char msg[240];
+    std::string exl3_note;
+    if (shared_.unembed.format == weights::DenseFormat::exl3) {
+        if (exl3_strip_mode_) {
+            exl3_note = ", exl3_strips=";
+            for (int t = 0; t < num_tiers_; ++t) {
+                if (t > 0) exl3_note.push_back('/');
+                exl3_note += std::to_string(tiers_[static_cast<std::size_t>(t)].map_strips);
+            }
+            exl3_note += " (tail=" + std::to_string(pinned_tail_count_) +
+                         ", hot=" + std::to_string(k_exl3_shortlist_hot_strips) + ")";
+        } else {
+            exl3_note = ", exl3_strips=off";
+        }
+    }
+    char msg[320];
     std::snprintf(msg, sizeof(msg),
                   "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s, "
-                  "draft_ws=%.2f MiB, commit_ws=%.2f MiB, scratch=%.2f MiB, heap=%.1f MiB",
+                  "draft_ws=%.2f MiB, commit_ws=%.2f MiB, scratch=%.2f MiB, heap=%.1f MiB%s",
                   cfg_.num_layers, cfg_.block_size, ring_slots_,
                   static_cast<int>(weights::name_of(weight_format_).size()),
                   weights::name_of(weight_format_).data(),
                   static_cast<double>(draft_ws) / (1024.0 * 1024.0),
                   static_cast<double>(commit_ws) / (1024.0 * 1024.0),
                   static_cast<double>(scratch_bytes_) / (1024.0 * 1024.0),
-                  static_cast<double>(heap_.used_bytes()) / (1024.0 * 1024.0));
+                  static_cast<double>(heap_.used_bytes()) / (1024.0 * 1024.0),
+                  exl3_note.c_str());
     log::info(msg);
 }
 
@@ -991,6 +1104,102 @@ void DFlash2::init_shortlist(Stream stream) {
 
     num_tiers_ = 0;
     active_tier_ = 0;
+    exl3_strip_mode_ = false;
+    total_strips_ = 0;
+    pinned_tail_begin_ = 0;
+    pinned_tail_count_ = 0;
+    shortlist_pin_phase_ = 0;
+
+    if (shared_.unembed.format == weights::DenseFormat::exl3) {
+        total_strips_ = std::min(shared_.unembed.rows / 128, (valid_vocab_ + 127) / 128);
+        pinned_tail_count_ = std::min(k_exl3_shortlist_tail_strips, total_strips_);
+        pinned_tail_begin_ = total_strips_ - pinned_tail_count_;
+        const bool allow_exl3_pruned =
+            (vocab_override_ == 0) && (shared_.unembed.row_map == nullptr) &&
+            seppia::kernels::dense::exl3_supports_gemv_topk(shared_.unembed, max_tokens_,
+                                                            cfg_.selector_top_k) &&
+            (k_exl3_shortlist_tier0_strips < total_strips_ - 32) &&
+            (k_exl3_shortlist_tier0_strips > pinned_tail_count_ + k_exl3_shortlist_hot_strips);
+        if (!allow_exl3_pruned) {
+            const int v = (vocab_override_ > 0) ? vocab_override_ : valid_vocab_;
+            const int s = std::min(shared_.unembed.rows / 128, (v + 127) / 128);
+            tiers_[0] = ShortlistTier{v, v, nullptr, 0, s, s, nullptr};
+            num_tiers_ = 1;
+            return;
+        }
+
+        constexpr std::array<int, 3> k_strip_candidates = {
+            k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
+            k_exl3_shortlist_tier2_strips};
+        std::size_t map_elems = 0;
+        for (int ts : k_strip_candidates) {
+            const int prefix = ts - pinned_tail_count_ - k_exl3_shortlist_hot_strips;
+            if (ts < total_strips_ - 32 && prefix > 0 &&
+                prefix + k_exl3_shortlist_hot_strips <= pinned_tail_begin_ &&
+                num_tiers_ < k_max_shortlist_tiers - 1) {
+                const int hot_off = prefix + pinned_tail_count_;
+                const int v_approx = std::min(valid_vocab_, ts * 128);
+                tiers_[static_cast<std::size_t>(num_tiers_)] =
+                    ShortlistTier{v_approx, hot_off, nullptr, 0, prefix, ts, nullptr};
+                map_elems += static_cast<std::size_t>(ts);
+                ++num_tiers_;
+            }
+        }
+        if (num_tiers_ == 0) {
+            tiers_[0] =
+                ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0, total_strips_, total_strips_,
+                              nullptr};
+            num_tiers_ = 1;
+            return;
+        }
+        tiers_[static_cast<std::size_t>(num_tiers_)] = ShortlistTier{
+            valid_vocab_, total_strips_, nullptr, 0, total_strips_, total_strips_, nullptr};
+        ++num_tiers_;
+        exl3_strip_mode_ = true;
+
+        const int pruned_tiers = num_tiers_ - 1;
+        shortlist_map_dev_ =
+            static_cast<int32_t*>(heap_.alloc(map_elems * sizeof(int32_t), 256));
+        const std::size_t hot_pin_bytes =
+            std::size_t{2} * static_cast<std::size_t>(pruned_tiers) *
+            k_exl3_shortlist_hot_strips * sizeof(int32_t);
+        auto pinned = cuda::try_pin(hot_pin_bytes);
+        if (!pinned) {
+            perf::state().note("unpinned_host", "dflash2: exl3 strip hot buffer fell back to pageable");
+        }
+        shortlist_hot_pinned_ =
+            pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hot_pin_bytes);
+        hot_mask_.assign(static_cast<std::size_t>(total_strips_), 0u);
+
+        std::vector<int32_t> host_init(map_elems);
+        std::size_t off = 0;
+        for (int t = 0; t < pruned_tiers; ++t) {
+            ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
+            st.strip_map_dev = shortlist_map_dev_ + off;
+            for (int i = 0; i < st.prefix_strips; ++i) {
+                host_init[off + static_cast<std::size_t>(i)] = i;
+            }
+            for (int i = 0; i < pinned_tail_count_; ++i) {
+                host_init[off + static_cast<std::size_t>(st.prefix_strips + i)] =
+                    pinned_tail_begin_ + i;
+            }
+            const uint8_t bit = static_cast<uint8_t>(1u << t);
+            for (int s = 0; s < k_exl3_shortlist_hot_strips; ++s) {
+                const int32_t sid = st.prefix_strips + s;
+                host_init[off + static_cast<std::size_t>(st.hot_offset + s)] = sid;
+                hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = sid;
+                hot_mask_[static_cast<std::size_t>(sid)] |= bit;
+            }
+            hot_cursor_[static_cast<std::size_t>(t)] = 0;
+            hot_gen_[static_cast<std::size_t>(t)] = 0;
+            off += static_cast<std::size_t>(st.map_strips);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(),
+                                   map_elems * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        cuda::sync_setup(stream);
+        return;
+    }
+
     const bool allow_pruned =
         (vocab_override_ == 0) && (shared_.unembed.row_map == nullptr) &&
         (valid_vocab_ > k_shortlist_tier0 + 4096) &&
@@ -1054,35 +1263,42 @@ void DFlash2::init_shortlist(Stream stream) {
 
 void DFlash2::observe_tokens(std::span<const int32_t> tokens) noexcept {
     if (num_tiers_ <= 1 || vocab_override_ > 0) return;
-    const int special_cut = (valid_vocab_ > 512) ? (valid_vocab_ - 512) : valid_vocab_;
     const int pruned_tiers = num_tiers_ - 1;
+    const int key_limit = exl3_strip_mode_ ? total_strips_ : valid_vocab_;
+    const int special_cut = exl3_strip_mode_
+                                ? pinned_tail_begin_
+                                : ((valid_vocab_ > 512) ? (valid_vocab_ - 512) : valid_vocab_);
+    const int ring_mask =
+        (exl3_strip_mode_ ? k_exl3_shortlist_hot_strips : k_shortlist_hot_slots) - 1;
     for (int32_t raw_id : tokens) {
         const int32_t id = draft::sanitize_token_id(raw_id, cfg_.mask_token_id);
         if (id < 0 || id >= valid_vocab_) continue;
-        const bool is_special = (id >= special_cut);
+        const int32_t key = exl3_strip_mode_ ? (id >> 7) : id;
+        if (key < 0 || key >= key_limit) continue;
+        const bool is_special = (key >= special_cut);
         const int slot_bit_pos = win_pos_;
         if (!is_special) {
             win_pos_ = (win_pos_ + 1) & 31;
             if (obs_count_ < 32) ++obs_count_;
         }
         for (int t = 0; t < pruned_tiers; ++t) {
-            const int hot_base = tiers_[static_cast<std::size_t>(t)].hot_offset;
-            bool covered = (id < hot_base);
+            const ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
+            bool covered = exl3_strip_mode_
+                               ? ((key < st.prefix_strips) || (key >= pinned_tail_begin_))
+                               : (key < st.hot_offset);
             if (!covered) {
                 const uint8_t bit = static_cast<uint8_t>(1u << t);
-                covered = (hot_mask_[static_cast<std::size_t>(id)] & bit) != 0u;
+                covered = (hot_mask_[static_cast<std::size_t>(key)] & bit) != 0u;
                 if (!covered) {
                     const int cur = hot_cursor_[static_cast<std::size_t>(t)];
                     const int32_t evicted =
                         hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(cur)];
-                    if (evicted >= 0 && evicted < valid_vocab_) {
-                        hot_mask_[static_cast<std::size_t>(evicted)] &=
-                            static_cast<uint8_t>(~bit);
+                    if (evicted >= 0 && evicted < key_limit) {
+                        hot_mask_[static_cast<std::size_t>(evicted)] &= static_cast<uint8_t>(~bit);
                     }
-                    hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(cur)] = id;
-                    hot_mask_[static_cast<std::size_t>(id)] |= bit;
-                    hot_cursor_[static_cast<std::size_t>(t)] =
-                        (cur + 1) & (k_shortlist_hot_slots - 1);
+                    hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(cur)] = key;
+                    hot_mask_[static_cast<std::size_t>(key)] |= bit;
+                    hot_cursor_[static_cast<std::size_t>(t)] = (cur + 1) & ring_mask;
                     ++hot_gen_[static_cast<std::size_t>(t)];
                 }
             }
@@ -1110,7 +1326,25 @@ void DFlash2::sync_active_shortlist(Stream stream) {
     const int t = active_tier_;
     if (t >= num_tiers_ - 1) return;
     ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
-    if (st.row_map_dev == nullptr || st.synced_gen == hot_gen_[static_cast<std::size_t>(t)]) return;
+    if (st.synced_gen == hot_gen_[static_cast<std::size_t>(t)]) return;
+    if (exl3_strip_mode_) {
+        if (st.strip_map_dev == nullptr) return;
+        const int pruned_tiers = num_tiers_ - 1;
+        const std::size_t slot_idx =
+            static_cast<std::size_t>(shortlist_pin_phase_ * pruned_tiers + t);
+        shortlist_pin_phase_ ^= 1;
+        auto* pin = reinterpret_cast<int32_t*>(shortlist_hot_pinned_.data()) +
+                    slot_idx * k_exl3_shortlist_hot_strips;
+        std::memcpy(pin, hot_ring_[static_cast<std::size_t>(t)].data(),
+                    static_cast<std::size_t>(k_exl3_shortlist_hot_strips) * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpyAsync(
+            st.strip_map_dev + st.hot_offset, pin,
+            static_cast<std::size_t>(k_exl3_shortlist_hot_strips) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream));
+        st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
+        return;
+    }
+    if (st.row_map_dev == nullptr) return;
     auto* pin = reinterpret_cast<int32_t*>(shortlist_hot_pinned_.data()) +
                 static_cast<std::size_t>(t) * k_shortlist_hot_slots;
     std::memcpy(pin, hot_ring_[static_cast<std::size_t>(t)].data(),
@@ -1127,7 +1361,10 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.cfg = &cfg_;
     dv.ring_slots = ring_slots_;
     dv.valid_vocab = st.vocab;
+    dv.global_valid_vocab = valid_vocab_;
     dv.row_map_dev = st.row_map_dev;
+    dv.strip_map_dev = st.strip_map_dev;
+    dv.map_strips = st.map_strips;
     dv.max_tokens = max_tokens_;
     dv.min_confidence = min_confidence_;
     dv.step_cost_ratio = step_cost_ratio_;
@@ -1142,6 +1379,10 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.params = params_dev_;
     dv.embed_stage_dev = embed_stage_dev_;
     run_draft_graph(dv, c);
+    if (!c.is_measuring()) {
+        SEPPIA_CHECK(c.total_bytes() <= scratch_bytes_,
+                     "dflash2: draft scratch peak exceeded measured scratch_bytes_");
+    }
 }
 
 void DFlash2::run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
@@ -1259,6 +1500,33 @@ void DFlash2::reset(Stream stream) {
     win_pos_ = 0;
     miss_mask_.fill(0u);
     active_tier_ = 0;
+    if (num_tiers_ > 1) {
+        const int pruned_tiers = num_tiers_ - 1;
+        std::fill(hot_mask_.begin(), hot_mask_.end(), uint8_t{0});
+        for (int t = 0; t < pruned_tiers; ++t) {
+            const ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
+            const uint8_t bit = static_cast<uint8_t>(1u << t);
+            if (exl3_strip_mode_) {
+                for (int s = 0; s < k_exl3_shortlist_hot_strips; ++s) {
+                    const int32_t sid = st.prefix_strips + s;
+                    hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = sid;
+                    if (sid >= 0 && sid < total_strips_) {
+                        hot_mask_[static_cast<std::size_t>(sid)] |= bit;
+                    }
+                }
+            } else {
+                for (int s = 0; s < k_shortlist_hot_slots; ++s) {
+                    const int32_t tok = st.hot_offset + s;
+                    hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = tok;
+                    if (tok >= 0 && tok < valid_vocab_) {
+                        hot_mask_[static_cast<std::size_t>(tok)] |= bit;
+                    }
+                }
+            }
+            hot_cursor_[static_cast<std::size_t>(t)] = 0;
+            ++hot_gen_[static_cast<std::size_t>(t)];
+        }
+    }
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
 }
 

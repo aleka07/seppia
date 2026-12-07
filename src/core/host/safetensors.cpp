@@ -62,6 +62,7 @@ std::optional<weights::Storage> parse_dtype(std::string_view dtype_name) noexcep
     if (dtype_name == "F8_E4M3") return weights::Storage::fp8_e4m3;
     if (dtype_name == "U8") return weights::Storage::u8;
     if (dtype_name == "I8") return weights::Storage::i8;
+    if (dtype_name == "I16") return weights::Storage::i16;
     if (dtype_name == "I32") return weights::Storage::i32;
     if (dtype_name == "I64") return weights::Storage::i64;
     return std::nullopt;
@@ -75,6 +76,7 @@ std::string_view dtype_name_of(weights::Storage storage) {
         case weights::Storage::fp8_e4m3: return "F8_E4M3";
         case weights::Storage::u8:       return "U8";
         case weights::Storage::i8:       return "I8";
+        case weights::Storage::i16:      return "I16";
         case weights::Storage::i32:      return "I32";
         case weights::Storage::i64:      return "I64";
         default:
