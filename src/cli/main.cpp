@@ -11,9 +11,10 @@ namespace {
 
 using Command = int (*)(int, char**);
 
-constexpr std::array<std::pair<std::string_view, Command>, 6> k_commands{{
+constexpr std::array<std::pair<std::string_view, Command>, 7> k_commands{{
     {"serve", seppia::cli::serve},
     {"bench", seppia::cli::bench},
+    {"ppl", seppia::cli::ppl},
     {"validate", seppia::cli::validate},
     {"warmup", seppia::cli::warmup},
     {"suffix-build", seppia::cli::suffix_build},
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
                  "  warmup        park an agent prompt prefix (OpenCode) in the NVMe KV cache\n"
                  "  suffix-build  build a Tier-2 suffix corpus from OpenCode / Claude Code history\n"
                  "  bench         throughput and llm-serving-bench v3.3 benchmark\n"
+                 "  ppl           exact teacher-forced cross-entropy NLL and perplexity\n"
                  "  validate      verify logits, greedy generation, and speculative invariance\n"
                  "  doctor        check GPU, model sidecars, KV cache, and corpora\n\n"
                  "  -V, --version print the version\n\n"

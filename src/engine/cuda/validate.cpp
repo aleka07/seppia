@@ -41,6 +41,9 @@ LogitsSession::~LogitsSession() noexcept {
     if (runtime_) cuda::drain_teardown(runtime_->stream());
 }
 
+int LogitsSession::max_ctx_tokens() const noexcept { return runtime_->max_ctx_tokens(); }
+int LogitsSession::vocab_size() const noexcept { return runtime_->vocab_size(); }
+
 std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
     if (ids.empty()) {
         throw std::invalid_argument("validate::LogitsSession::prefill_logits: empty prompt");
