@@ -177,6 +177,11 @@ class LiveEngine final : public Engine {
         gpu::Precision precision = resolved.profile.precision;
         if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
         if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
+        const bool is_exl3_model = (precision.w13_expert == weights::ExpertFormat::exl3) ||
+                                   (resolved_policy.head == weights::DenseFormat::exl3);
+        if (is_exl3_model && !resolved_policy.wproj.empty()) {
+            precision.dense = resolved_policy.wproj[0];
+        }
         precision.kv = runtime_->kv_format();
         kv_format_ = precision.kv;
 
@@ -217,6 +222,9 @@ class LiveEngine final : public Engine {
         st.vram_total_bytes = total_bytes;
         st.ready_s = seconds_since(t_start);
         st.precision_name = gpu::describe(precision);
+        if (resolved_policy.head == weights::DenseFormat::exl3) {
+            st.precision_name.append(" head=exl3");
+        }
         st.dense_summary = weights::summarize(resolved_policy);
         st.kv_format = kv_format_;
         st.kv_bytes = kv::total_bytes(kv_format_, runtime_->max_ctx_tokens(), runtime_->config());

@@ -25,6 +25,7 @@ enum class Storage : uint8_t {
     fp8_e4m3,
     u8,
     i8,
+    i16,
     i32,
     i64,
     q4_0,
@@ -53,6 +54,7 @@ enum class DenseFormat : uint8_t {
     iq4_nl,
     iq4_xs,
     mxfp4,
+    exl3,
 };
 
 inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, DenseFormat>>({
@@ -69,6 +71,7 @@ inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, 
     {"iq4_nl", DenseFormat::iq4_nl},
     {"iq4_xs", DenseFormat::iq4_xs},
     {"mxfp4", DenseFormat::mxfp4},
+    {"exl3", DenseFormat::exl3},
 });
 
 enum class ExpertFormat : uint8_t {
@@ -86,6 +89,7 @@ enum class ExpertFormat : uint8_t {
     iq4_nl,
     iq4_xs,
     mxfp4,
+    exl3,
 };
 
 inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view, ExpertFormat>>({
@@ -103,7 +107,33 @@ inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view,
     {"iq4_nl", ExpertFormat::iq4_nl},
     {"iq4_xs", ExpertFormat::iq4_xs},
     {"mxfp4", ExpertFormat::mxfp4},
+    {"exl3", ExpertFormat::exl3},
 });
+
+enum class Exl3DenseMode : uint8_t {
+    native = 0,
+    q8_0 = 1,
+};
+
+inline constexpr auto k_exl3_dense_names =
+    std::to_array<std::pair<std::string_view, Exl3DenseMode>>({
+        {"native", Exl3DenseMode::native},
+        {"q8_0", Exl3DenseMode::q8_0},
+    });
+
+enum class Exl3Codebook : uint8_t {
+    inst3 = 0,
+    mcg = 1,
+    mul1 = 2,
+};
+
+inline constexpr uint32_t k_exl3_mcg_mult = 0xCBAC1FEDu;
+inline constexpr uint8_t k_exl3_flag_strips = 1u << 0;
+inline constexpr uint8_t k_exl3_flag_shared_w13_suh = 1u << 1;
+inline constexpr uint8_t k_exl3_flag_moe_strips = 1u << 2;
+static_assert((k_exl3_flag_strips & k_exl3_flag_shared_w13_suh) == 0u);
+static_assert((k_exl3_flag_strips & k_exl3_flag_moe_strips) == 0u);
+static_assert((k_exl3_flag_shared_w13_suh & k_exl3_flag_moe_strips) == 0u);
 
 enum class GateUpLayout : uint8_t {
     interleaved,
@@ -119,6 +149,11 @@ struct Dense {
     int cols = 0;
     int group_elems = 0;
     DenseFormat format = DenseFormat::bf16;
+    uint8_t exl3_bits = 0;
+    uint8_t exl3_codebook = 0;
+    uint8_t exl3_flags = 0;
+    const int32_t* strip_map = nullptr;
+    int map_strips = 0;
 };
 
 struct Expert {
@@ -131,6 +166,12 @@ struct Expert {
     ExpertFormat w13_format = ExpertFormat::nvfp4;
     ExpertFormat w2_format = ExpertFormat::nvfp4;
     GateUpLayout gate_up = GateUpLayout::interleaved;
+    uint8_t exl3_w13_bits = 0;
+    uint8_t exl3_w2_bits = 0;
+    uint8_t exl3_codebook = 0;
+    uint8_t exl3_flags = 0;
+    const void* w13_svh = nullptr;
+    const void* w2_svh = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Dense>);
@@ -146,6 +187,13 @@ constexpr std::optional<ExpertFormat> parse_expert(std::string_view s) noexcept 
     return lookup_value(k_expert_names, s);
 }
 
+constexpr std::string_view name_of(Exl3DenseMode mode) noexcept {
+    return lookup_name(k_exl3_dense_names, mode);
+}
+constexpr std::optional<Exl3DenseMode> parse_exl3_dense(std::string_view s) noexcept {
+    return lookup_value(k_exl3_dense_names, s);
+}
+
 constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row_elems,
                                                    std::size_t rows = 1) noexcept {
     std::size_t qk = 1;
@@ -157,6 +205,7 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
         case Storage::fp8_e4m3:   qk = 1;   block_bytes = 1;   break;
         case Storage::u8:         qk = 1;   block_bytes = 1;   break;
         case Storage::i8:         qk = 1;   block_bytes = 1;   break;
+        case Storage::i16:        qk = 1;   block_bytes = 2;   break;
         case Storage::i32:        qk = 1;   block_bytes = 4;   break;
         case Storage::i64:        qk = 1;   block_bytes = 8;   break;
         case Storage::q4_0:       qk = 32;  block_bytes = 18;  break;

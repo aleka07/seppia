@@ -255,6 +255,9 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
         }
         p.precision.vision = resolved;
     }
+    if (overrides.exl3_dense) {
+        p.precision.exl3_dense = *overrides.exl3_dense;
+    }
     if (overrides.ctx) {
         if (overrides.ctx->tokens < k_min_ctx_tokens) {
             throw std::invalid_argument("gpu::pick: ctx tokens must be >= 16");
@@ -300,6 +303,11 @@ std::string describe(const Precision& p) {
     }
     out.append(" kv=");
     out.append(kv::name_of(p.kv));
+    if (p.w13_expert == weights::ExpertFormat::exl3 || p.dense == weights::DenseFormat::exl3 ||
+        p.exl3_dense != weights::Exl3DenseMode::native) {
+        out.append(" exl3_dense=");
+        out.append(weights::name_of(p.exl3_dense));
+    }
     if (p.paths.moe_mma == MoeMmaPath::block_scaled_120a) {
         out.append(" [sm120a]");
     }

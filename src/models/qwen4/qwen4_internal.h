@@ -155,6 +155,8 @@ struct Weights {
 
     weights::Policy resolved_policy{};
     uint64_t hash = 0;
+    bool exl3_lru_disabled = false;
+    bool exl3_mtp_disabled = false;
 };
 
 struct GraphKey {
@@ -447,7 +449,7 @@ class Qwen4Runtime final : public ModelRuntime {
                           bool sparse_qsa = true) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void rollback_recurrent_to(int accepted_idx);
-    void seal_step_all_layers(int m) const;
+    void seal_step_all_layers(int m, cudaStream_t stream) const;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};

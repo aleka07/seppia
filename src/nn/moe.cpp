@@ -238,11 +238,21 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_buf.data);
 
     const bool use_cache = (cache != nullptr && cache->active());
-    const bool reserve_split = (cache != nullptr && cache->is_backed());
-    kernels::moe::RouteWork hit_work = work;
-    kernels::moe::RouteWork miss_work = work;
-    MissContext miss_ctx{};
-    {
+    const bool use_exl3_v2 = !use_cache && kernels::moe::exl3_prefill_v2_supported(experts, shape);
+    if (use_exl3_v2) {
+        auto xh_buf = c.alloc<std::uint16_t>(tokens, shape.hidden);
+        if (!c.is_measuring()) {
+            kernels::moe::exl3_prefill_rot_x(x_u16, tokens, experts.w13_scale, xh_buf.data,
+                                             shape.hidden, c.stream);
+            kernels::moe::exl3_wgemm_gate_up_v2(experts, xh_buf.data, tokens, work, act_u16,
+                                                c.stream);
+            kernels::moe::exl3_wgemm_down_v2(experts, act_u16, tokens, work, down_u16, c.stream);
+        }
+    } else {
+        const bool reserve_split = (cache != nullptr && cache->is_backed());
+        kernels::moe::RouteWork hit_work = work;
+        kernels::moe::RouteWork miss_work = work;
+        MissContext miss_ctx{};
         auto split_scope = c.scope();
         if (reserve_split) {
             const int max_tiles = kernels::moe::tiles_capacity(tokens, shape);

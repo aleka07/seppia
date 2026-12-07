@@ -79,6 +79,7 @@ struct Precision {
     weights::ExpertFormat w2_expert = weights::ExpertFormat::nvfp4;
     kv::Format kv = kv::Format::int8;
     VisionFormat vision = VisionFormat::int8;
+    weights::Exl3DenseMode exl3_dense = weights::Exl3DenseMode::native;
     Paths paths{};
 
     constexpr bool operator==(const Precision&) const noexcept = default;
@@ -89,6 +90,7 @@ struct Overrides {
     std::optional<weights::DenseFormat> draft;
     std::optional<kv::Format> kv;
     std::optional<VisionFormat> vision;
+    std::optional<weights::Exl3DenseMode> exl3_dense;
     std::optional<CtxLimit> ctx;
     std::optional<int> prefill_chunk_tokens;
     std::optional<draft::Kind> drafter;

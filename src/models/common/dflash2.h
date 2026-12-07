@@ -39,6 +39,15 @@ inline constexpr int k_shortlist_tier1 = 98304;
 inline constexpr int k_shortlist_tier2 = 151552;
 inline constexpr int k_shortlist_hot_slots = 512;
 inline constexpr int k_max_shortlist_tiers = 4;
+inline constexpr int k_exl3_shortlist_hot_strips = 64;
+inline constexpr int k_exl3_shortlist_tail_strips = 4;
+inline constexpr int k_exl3_shortlist_tier0_strips = 324;
+inline constexpr int k_exl3_shortlist_tier1_strips = 640;
+inline constexpr int k_exl3_shortlist_tier2_strips = 1152;
+static_assert((k_exl3_shortlist_hot_strips & (k_exl3_shortlist_hot_strips - 1)) == 0,
+              "k_exl3_shortlist_hot_strips must be a power of two");
+static_assert(k_exl3_shortlist_hot_strips <= k_shortlist_hot_slots,
+              "k_exl3_shortlist_hot_strips must fit inside hot_ring_");
 
 constexpr int q6k_topk_blocks(int valid_vocab) noexcept {
     if (valid_vocab <= 0) return 0;
@@ -223,7 +232,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
 }
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                        const weights::Dense& unembed, int valid_vocab = 0);
+                                        const weights::Dense& unembed, int valid_vocab = 0,
+                                        bool with_strip_map = false, int map_strips = 0);
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                          int max_chunk_rows = k_ctx_chunk_rows);
@@ -282,6 +292,9 @@ class DFlash2 final : public draft::Drafter {
         int hot_offset = 0;
         int32_t* row_map_dev = nullptr;
         uint32_t synced_gen = 0;
+        int prefix_strips = 0;
+        int map_strips = 0;
+        int32_t* strip_map_dev = nullptr;
     };
 
     void init_shortlist(Stream stream);
@@ -338,6 +351,11 @@ class DFlash2 final : public draft::Drafter {
     std::array<ShortlistTier, k_max_shortlist_tiers> tiers_{};
     int num_tiers_ = 0;
     int active_tier_ = 0;
+    bool exl3_strip_mode_ = false;
+    int total_strips_ = 0;
+    int pinned_tail_begin_ = 0;
+    int pinned_tail_count_ = 0;
+    int shortlist_pin_phase_ = 0;
     int32_t* shortlist_map_dev_ = nullptr;
     cuda::PinnedHost shortlist_hot_pinned_{};
     std::vector<uint8_t> hot_mask_;

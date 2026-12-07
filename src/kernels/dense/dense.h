@@ -18,7 +18,7 @@ inline constexpr int k_max_gates = 3;
 inline constexpr int k_gate_rank = 64;
 inline constexpr int k_head_hidden = 2304;
 inline constexpr int k_gemv_topk_max_k = 32;
-inline constexpr int k_gemv_topk_max_blocks = 512;
+inline constexpr int k_gemv_topk_max_blocks = 2048;
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
@@ -78,6 +78,8 @@ static_assert(std::is_trivially_copyable_v<SiluQ8Spec>);
 static_assert(!std::is_polymorphic_v<SiluQ8Spec>);
 
 Q8Scratch q8_1_scratch(int slot = 0);
+
+void q8_1_prewarm_scratch(Stream stream);
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept;
 
@@ -148,6 +150,53 @@ void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, 
 
 void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void* dst_ds,
                 Stream stream);
+
+bool exl3_supports_gemv(const weights::Dense& w, int rows) noexcept;
+
+constexpr int exl3_gemv_topk_blocks(const weights::Dense& w, int valid_rows) noexcept {
+    if (w.strip_map != nullptr) return w.map_strips > 0 ? w.map_strips : 0;
+    if (valid_rows <= 0 || w.rows <= 0) return 0;
+    const int strips = (valid_rows + 127) / 128;
+    const int max_strips = w.rows / 128;
+    return strips < max_strips ? strips : max_strips;
+}
+
+bool exl3_supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept;
+
+std::size_t exl3_gemv_scratch_bytes(int m, const weights::Dense& w, int sms = 0,
+                                    int valid_vocab = 0) noexcept;
+
+std::size_t exl3_dequant_fp8_stage_bytes(const weights::Dense& w) noexcept;
+
+void exl3_gemv_topk(const void* x_bf16, int m, const weights::Dense& w, int valid_vocab, int top_k,
+                    float* stage_vals, int32_t* stage_ids, void* ws, std::size_t ws_bytes, int sms,
+                    Stream stream, const void* bias_f16 = nullptr);
+
+void exl3_repack_strips(const void* src, void* dst, int rows, int cols, int bits, Stream stream);
+
+void exl3_repack_strips_batched(const void* src, void* dst, int count, int rows, int cols, int bits,
+                                Stream stream);
+
+void exl3_gemv(const void* x_bf16, int m, const weights::Dense& w, float* out_f32, void* out_bf16,
+               void* ws, std::size_t ws_bytes, int sms, Stream stream,
+               const void* bias_f16 = nullptr);
+
+void exl3_dequant_rows_bf16(const weights::Dense& w, void* out_bf16, Stream stream);
+
+void exl3_dequant_rows_f32(const weights::Dense& w, float* out_f32, Stream stream);
+
+void exl3_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
+                           void* stage_bf16, std::size_t stage_bytes, Stream stream);
+
+void exl3_quant_f32_to_split_q8_0(const float* src_f32, int rows, int cols, void* dst_qs,
+                                  void* dst_ds, uint32_t* bad_cnt_dev, Stream stream);
+
+void exl3_quant_bf16_to_split_q8_0(const void* src_bf16, int rows, int cols, void* dst_qs,
+                                   void* dst_ds, uint32_t* bad_cnt_dev, Stream stream);
+
+void exl3_transcode_dense_chunked(const weights::Dense& src_exl3, void* dst_qs, void* dst_ds,
+                                  float* f32_stage, std::size_t f32_stage_bytes,
+                                  uint32_t* bad_cnt_dev, Stream stream);
 
 struct MixRowCopy {
     const float* src = nullptr;

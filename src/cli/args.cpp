@@ -426,6 +426,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--quant", "COMP=FMT[,...]",
               "quantization spec (repeatable):\n"
               "                        dense={" + join_names(weights::k_dense_names) + "}\n"
+              "                        exl3_dense={" + join_names(weights::k_exl3_dense_names) + "}\n"
               "                        draft={int4,int8,bf16}\n"
               "                        kv={" + join_names(kv::k_format_names) + "}\n"
               "                        vision={" + join_names(gpu::k_vision_format_names) + "}",
@@ -508,12 +509,16 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
             if (part.empty()) parse::fail("--quant", raw, "empty entry in quantization spec");
             const std::size_t eq = part.find('=');
             if (eq == std::string_view::npos) {
-                parse::fail("--quant", raw, "expected component=format (dense, draft, kv, vision)");
+                parse::fail("--quant", raw,
+                            "expected component=format (dense, exl3_dense, draft, kv, vision)");
             }
             const std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
             const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
             if (comp == "dense") {
                 opt.overrides.dense = parse::named("--quant", raw, weights::k_dense_names, fmt);
+            } else if (comp == "exl3_dense") {
+                opt.overrides.exl3_dense =
+                    parse::named("--quant", raw, weights::k_exl3_dense_names, fmt);
             } else if (comp == "draft") {
                 opt.overrides.draft = parse::named("--quant", raw, weights::k_dense_names, fmt);
             } else if (comp == "kv") {
@@ -521,7 +526,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
             } else if (comp == "vision") {
                 opt.overrides.vision = parse::named("--quant", raw, gpu::k_vision_format_names, fmt);
             } else {
-                parse::fail("--quant", raw, "unknown component '" + comp + "' (expected dense, draft, kv, vision)");
+                parse::fail("--quant", raw,
+                            "unknown component '" + comp +
+                                "' (expected dense, exl3_dense, draft, kv, vision)");
             }
         }
     }

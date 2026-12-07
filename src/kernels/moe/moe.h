@@ -265,4 +265,25 @@ void wgemm_down_q8(const weights::Expert& expert, const int8_t* act_i8, const fl
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
              Stream stream, const Shape& shape = {});
 
+bool exl3_supports_v2(const weights::Expert& expert, int m, const Shape& shape) noexcept;
+
+std::size_t exl3_v2_scratch_bytes(int m, const Shape& shape) noexcept;
+
+const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
+                                const weights::Expert& expert, void* ws, std::size_t ws_bytes,
+                                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                                const Shape& shape = {}, uint16_t* opt_act_bf16 = nullptr);
+
+bool exl3_prefill_v2_supported(const weights::Expert& expert, const Shape& shape) noexcept;
+
+void exl3_prefill_rot_x(const uint16_t* x_bf16, int tokens, const void* w13_suh_f16,
+                        uint16_t* xh_f16, int hidden, Stream stream);
+
+void exl3_wgemm_gate_up_v2(const weights::Expert& expert, const uint16_t* xh_f16, int tokens,
+                           const RouteWork& work, uint16_t* act_xh_f16, Stream stream,
+                           uint16_t* opt_act_bf16 = nullptr);
+
+void exl3_wgemm_down_v2(const weights::Expert& expert, const uint16_t* act_xh_f16, int tokens,
+                        const RouteWork& work, uint16_t* down_bf16, Stream stream);
+
 }  // namespace seppia::kernels::moe
