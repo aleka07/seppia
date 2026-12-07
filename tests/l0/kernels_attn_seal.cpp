@@ -9,7 +9,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
+
+namespace seppia::test {
+void launch_seal_viterbi_b2_80(const float* z_dev, uint32_t* out_dev, int num_vecs,
+                               cudaStream_t stream);
+void launch_seal_viterbi_b2_128(const float* z_dev, uint32_t* out_dev, int num_vecs,
+                                cudaStream_t stream);
+}  // namespace seppia::test
 
 namespace {
 
@@ -716,6 +724,174 @@ bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0,
     return chk(got, ref);
 }
 
+void ref_seal_viterbi_b2(const float z[128], uint32_t out_words[8]) {
+    constexpr int k_ns = 256;
+    constexpr int k_pad = 12;
+    float cb[1024];
+    for (uint32_t w = 0; w < 1024u; ++w) cb[w] = static_cast<float>(cptc10_lut(w));
+
+    float cur[k_ns]{};
+    float nxt[k_ns]{};
+    uint8_t bp_warm[k_pad][k_ns]{};
+    uint8_t bp_main[128][k_ns]{};
+
+    auto dp_step = [&](float zd, uint8_t* bp_row) {
+        for (int sp = 0; sp < k_ns; ++sp) {
+            const int base = (sp << 2) & 255;
+            float best_c = std::numeric_limits<float>::infinity();
+            uint8_t best_p = 0u;
+            for (int p = 0; p < 4; ++p) {
+                const float d = zd - cb[(sp << 2) | p];
+                const float cand = std::fmaf(d, d, cur[base + p]);
+                if (p == 0 || cand < best_c) {
+                    best_c = cand;
+                    best_p = static_cast<uint8_t>(p);
+                }
+            }
+            nxt[sp] = best_c;
+            if (bp_row != nullptr) bp_row[sp] = best_p;
+        }
+        std::memcpy(cur, nxt, sizeof(cur));
+    };
+
+    for (int s = 0; s < k_ns; ++s) cur[s] = 0.0f;
+    for (int d = 128 - k_pad; d < 128; ++d) dp_step(z[d], nullptr);
+    for (int d = 0; d < k_pad; ++d) dp_step(z[d], bp_warm[d]);
+
+    float best_end = 1e30f;
+    int best_s = 0;
+    for (int s = 0; s < k_ns; ++s) {
+        if (cur[s] < best_end) {
+            best_end = cur[s];
+            best_s = s;
+        }
+    }
+    int s_init = best_s;
+    for (int step = k_pad - 1; step >= 0; --step) {
+        const int p = bp_warm[step][s_init];
+        s_init = ((s_init << 2) | p) & 255;
+    }
+
+    for (int s = 0; s < k_ns; ++s) cur[s] = (s == s_init) ? 0.0f : 1e30f;
+    for (int d = 0; d < 128; ++d) dp_step(z[d], bp_main[d]);
+
+    for (int wi = 0; wi < 8; ++wi) out_words[wi] = 0u;
+    int s = s_init;
+    for (int d = 127; d >= 0; --d) {
+        const uint32_t p = bp_main[d][s];
+        const int bit = 2 * d;
+        out_words[bit >> 5] |= (p << (bit & 31));
+        s = ((s << 2) | static_cast<int>(p)) & 255;
+    }
+}
+
+bool test_seal_viterbi_b2_parity(GpuContext& ctx) {
+    Rng rng(0x5EA1B2C0DEC2026ULL);
+    constexpr int k_vecs = 96;
+    std::vector<float> h_z(static_cast<std::size_t>(k_vecs) * 128u, 0.0f);
+    auto vec_ptr = [&](int v) -> float* { return h_z.data() + static_cast<std::size_t>(v) * 128u; };
+    auto cb_f32 = [](uint32_t w) { return static_cast<float>(cptc10_lut(w)); };
+    auto next_uni = [&]() { return static_cast<float>(rng.uniform(-1.0, 1.0)); };
+
+    for (int d = 0; d < 128; ++d) {
+        vec_ptr(0)[d] = 0.0f;
+        vec_ptr(1)[d] = -0.0f;
+        vec_ptr(2)[d] = 1.0f;
+        vec_ptr(3)[d] = -1.0f;
+    }
+    for (int d = 0; d < 128; ++d) {
+        const uint32_t base = static_cast<uint32_t>((d & 255) << 2);
+        const float c0 = cb_f32(base | 0u);
+        const float c1 = cb_f32(base | 1u);
+        const float c2 = cb_f32(base | 2u);
+        const float c3 = cb_f32(base | 3u);
+        vec_ptr(4)[d] = 0.5f * (c0 + c1);
+        vec_ptr(5)[d] = 0.5f * (c2 + c3);
+        vec_ptr(6)[d] = 0.5f * (c0 + c2);
+        vec_ptr(7)[d] = 0.5f * (c1 + c3);
+        vec_ptr(8)[d] = cb_f32(static_cast<uint32_t>(d * 7) & 1023u);
+        vec_ptr(9)[d] = (d & 1) ? c0 : -c0;
+        vec_ptr(10)[d] = 0.5f * (cb_f32(0u) + cb_f32(1u));
+        vec_ptr(11)[d] = 0.5f * (cb_f32(2u) + cb_f32(3u));
+    }
+    const float mags[8] = {1e-6f, -1e-3f, 12.0f, -100.0f, 1e4f, -1e6f, 1e11f, -1e11f};
+    for (int i = 0; i < 8; ++i) {
+        for (int d = 0; d < 128; ++d) {
+            vec_ptr(12 + i)[d] = ((d % 3) == 0) ? mags[i] : (((d % 3) == 1) ? -mags[i] : 0.0f);
+        }
+    }
+    const int bdims[8] = {0, 11, 12, 79, 80, 115, 116, 127};
+    for (int i = 0; i < 8; ++i) {
+        vec_ptr(20 + i)[bdims[i]] = (i & 1) ? -6.5f : 6.5f;
+        vec_ptr(20 + i)[(bdims[i] + 1) & 127] = (i & 1) ? 3.25f : -3.25f;
+    }
+    for (int d = 0; d < 128; ++d) {
+        vec_ptr(28)[d] = (d < 80) ? (next_uni() * 2.5f) : 0.0f;
+        vec_ptr(29)[d] = (d >= 80) ? (next_uni() * 2.5f) : 0.0f;
+        vec_ptr(30)[d] = (d >= 116 || d < 12) ? (next_uni() * 4.0f) : 0.0f;
+        vec_ptr(31)[d] = (static_cast<float>(d) - 63.5f) * 0.125f;
+    }
+    const float scales[8] = {0.01f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 12.0f, 50.0f};
+    for (int v = 32; v < k_vecs; ++v) {
+        const float sc = scales[(v - 32) & 7];
+        const bool gauss = ((v & 8) == 0);
+        for (int d = 0; d < 128; ++d) {
+            vec_ptr(v)[d] = (gauss ? static_cast<float>(rng.normal()) : next_uni()) * sc;
+        }
+    }
+
+    std::vector<uint32_t> h_ref(static_cast<std::size_t>(k_vecs) * 8u, 0u);
+    for (int v = 0; v < k_vecs; ++v) {
+        ref_seal_viterbi_b2(vec_ptr(v), h_ref.data() + static_cast<std::size_t>(v) * 8u);
+    }
+
+    DeviceArray<float> d_z(h_z);
+    DeviceArray<uint32_t> d_out80(h_ref.size());
+    DeviceArray<uint32_t> d_out128(h_ref.size());
+    CUDA_CHECK(cudaMemsetAsync(d_out80.get(), 0xA5, d_out80.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(d_out128.get(), 0x5A, d_out128.bytes(), ctx.stream.get()));
+
+    seppia::test::launch_seal_viterbi_b2_80(d_z.get(), d_out80.get(), k_vecs, ctx.stream.get());
+    seppia::test::launch_seal_viterbi_b2_128(d_z.get(), d_out128.get(), k_vecs, ctx.stream.get());
+    ctx.sync();
+
+    const std::vector<uint32_t> h_80 = d_out80.download();
+    const std::vector<uint32_t> h_128 = d_out128.download();
+
+    auto verify_exact = [&](const char* label, const std::vector<uint32_t>& got) -> bool {
+        int bad_words = 0;
+        int first_v = -1;
+        int first_w = -1;
+        for (int v = 0; v < k_vecs; ++v) {
+            for (int w = 0; w < 8; ++w) {
+                const std::size_t idx =
+                    static_cast<std::size_t>(v) * 8u + static_cast<std::size_t>(w);
+                if (got[idx] != h_ref[idx]) {
+                    if (first_v < 0) {
+                        first_v = v;
+                        first_w = w;
+                    }
+                    ++bad_words;
+                }
+            }
+        }
+        if (bad_words == 0) {
+            std::printf("PASS  %-48s vecs=%d words=%d byte_diffs=0\n", label, k_vecs, k_vecs * 8);
+            return true;
+        }
+        const std::size_t idx =
+            static_cast<std::size_t>(first_v) * 8u + static_cast<std::size_t>(first_w);
+        std::printf("FAIL  %-48s bad_words=%d/%d first=(v=%d,w=%d got=0x%08x ref=0x%08x)\n",
+                    label, bad_words, k_vecs * 8, first_v, first_w, got[idx], h_ref[idx]);
+        return false;
+    };
+
+    bool ok = true;
+    ok &= verify_exact("seal_viterbi_warp_b2<80> exact vs scalar", h_80);
+    ok &= verify_exact("seal_viterbi_warp_b2<128> exact vs scalar", h_128);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -724,6 +900,7 @@ int main() {
         GpuContext ctx;
         Rng rng(261202036ULL);
         bool ok = true;
+        ok &= test_seal_viterbi_b2_parity(ctx);
         ok &= test_pack_and_seal_step(ctx, rng);
         ok &= test_compact_seal(ctx);
 

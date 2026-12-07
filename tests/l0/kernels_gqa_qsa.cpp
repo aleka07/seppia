@@ -699,6 +699,78 @@ void test_qsa_tc_and_sparse_prefill(const GpuContext& gpu, kv::Format fmt, int t
 }
 
 
+void test_gqa_seal_step_multilayer(const GpuContext& gpu, kv::Format fmt, int layers,
+                                   uint64_t seed) {
+    SEPPIA_TEST_CHECK(layers > 16 && layers <= kv::k_max_full_visits);
+    Rng rng(seed);
+    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
+    constexpr int k_max_ctx = 640;
+    const std::size_t win_elems = attn::gqa_seal_win_bytes(k_hkv, k_d) / 2;
+
+    std::vector<SealBuffers> batched;
+    std::vector<SealBuffers> single;
+    batched.reserve(static_cast<std::size_t>(layers));
+    single.reserve(static_cast<std::size_t>(layers));
+    for (int l = 0; l < layers; ++l) {
+        batched.emplace_back(fmt, k_max_ctx, k_hkv, k_d);
+        single.emplace_back(fmt, k_max_ctx, k_hkv, k_d);
+        const auto kw = to_bf16(randn_bf16(rng, win_elems, 0.5));
+        const auto vw = to_bf16(randn_bf16(rng, win_elems, 0.5));
+        batched.back().k_win.upload(kw);
+        batched.back().v_win.upload(vw);
+        single.back().k_win.upload(kw);
+        single.back().v_win.upload(vw);
+    }
+
+    DeviceArray<int64_t> d_pos(1);
+    for (int64_t p0 : {int64_t{592}, int64_t{600}}) {
+        d_pos.upload(std::vector<int64_t>{p0});
+        attn::GqaSealStep sb{};
+        sb.format = fmt;
+        sb.pos = d_pos.get();
+        sb.m = 8;
+        sb.layers = layers;
+        sb.shape = shape;
+        for (int l = 0; l < layers; ++l) {
+            const auto li = static_cast<std::size_t>(l);
+            sb.k_cache[l] = batched[li].k_cache.get();
+            sb.v_cache[l] = batched[li].v_cache.get();
+            sb.aux_cache[l] = batched[li].aux_cache.get();
+            sb.k_win[l] = batched[li].k_win.get();
+            sb.v_win[l] = batched[li].v_win.get();
+        }
+        attn::gqa_seal_step(sb, gpu.stream.get());
+
+        for (int l = 0; l < layers; ++l) {
+            const auto li = static_cast<std::size_t>(l);
+            attn::GqaSealStep s1{};
+            s1.format = fmt;
+            s1.pos = d_pos.get();
+            s1.m = 8;
+            s1.layers = 1;
+            s1.shape = shape;
+            s1.k_cache[0] = single[li].k_cache.get();
+            s1.v_cache[0] = single[li].v_cache.get();
+            s1.aux_cache[0] = single[li].aux_cache.get();
+            s1.k_win[0] = single[li].k_win.get();
+            s1.v_win[0] = single[li].v_win.get();
+            attn::gqa_seal_step(s1, gpu.stream.get());
+        }
+        gpu.sync();
+    }
+
+    for (int l = 0; l < layers; ++l) {
+        const auto li = static_cast<std::size_t>(l);
+        const auto got_k = batched[li].k_cache.download();
+        const auto got_v = batched[li].v_cache.download();
+        const auto got_a = batched[li].aux_cache.download();
+        SEPPIA_TEST_CHECK(std::any_of(got_k.begin(), got_k.end(), [](uint8_t b) { return b != 0; }));
+        SEPPIA_TEST_CHECK(got_k == single[li].k_cache.download());
+        SEPPIA_TEST_CHECK(got_v == single[li].v_cache.download());
+        SEPPIA_TEST_CHECK(got_a == single[li].aux_cache.download());
+    }
+}
+
 void test_gqa_seal_chunked_and_multiturn(const GpuContext& gpu, kv::Format fmt, uint64_t seed) {
     Rng rng(seed);
     const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
@@ -1393,6 +1465,8 @@ int main(int argc, char** argv) {
 
     test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
     test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);
+    test_gqa_seal_step_multilayer(gpu, kv::Format::seal2, 17, 420);
+    test_gqa_seal_step_multilayer(gpu, kv::Format::seal42, 17, 421);
 
     struct ShortCtxCase { kv::Format fmt; int ctx; int m; bool pos_dev; uint64_t seed; };
     constexpr ShortCtxCase k_short_cases[] = {
