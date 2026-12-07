@@ -717,29 +717,37 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     const int snap_tok = record_snapshots ? std::max(0, tokens - 1) : 0;
 
     if (!c.is_measuring()) {
-        if (merged_qkvz && tokens > 1) {
-            kernels_q4::gdn_conv1d_silu_strided(qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, conv_s,
-                                                qkv_conv.data, tokens, qkv_dim, shape.conv_k,
-                                                c.stream, conv_snap, -1, snap_tok);
-        } else {
-            kernels::gdn::conv1d_silu(qkv_in, lw.gdn.conv_w, conv_s, conv_s, qkv_conv.data, tokens,
-                                      qkv_dim, shape.conv_k, c.stream, conv_snap, -1);
-        }
+        kernels::gdn::conv1d_silu_strided(qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, conv_s,
+                                          qkv_conv.data, tokens, qkv_dim, shape.conv_k, c.stream,
+                                          conv_snap, -1, snap_tok);
     }
 
     const __nv_bfloat16* const q_ptr = qkv_conv.data;
     const __nv_bfloat16* const k_ptr = qkv_conv.data ? (qkv_conv.data + key_dim) : nullptr;
     const __nv_bfloat16* const v_ptr = qkv_conv.data ? (qkv_conv.data + 2 * key_dim) : nullptr;
 
+    bool out_q8 = false;
+    bool norm_done = false;
     if (!is_prefill) {
         if (!c.is_measuring()) {
             const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
             const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
             const int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;
-            kernels::gdn::recurrent_step_fused_snap16(
-                shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr, lw.gdn.a_log,
-                lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data, tokens, c.stream,
-                rec_snap, -1, snap_tok, ba_stride);
+            if (kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens) &&
+                state_->gdn_norm_counters != nullptr) {
+                const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch();
+                out_q8 = kernels::gdn::recurrent_step_fused_norm_gated_q8(
+                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
+                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, z_in,
+                    z_stride, lw.gdn.norm_w, core_out.data, q8.qs, q8.ds,
+                    state_->gdn_norm_counters, tokens, c.stream, rec_snap, -1, snap_tok, ba_stride);
+                norm_done = true;
+            } else {
+                kernels::gdn::recurrent_step_fused_snap16(
+                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
+                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data,
+                    tokens, c.stream, rec_snap, -1, snap_tok, ba_stride);
+            }
         }
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
@@ -764,13 +772,12 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         }
     }
 
-    bool out_q8 = false;
-    if (!c.is_measuring()) {
+    if (!c.is_measuring() && !norm_done) {
         const bool use_strided_z = merged_qkvz && tokens > 1;
         if (!is_prefill && kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens)) {
             const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch();
             out_q8 = use_strided_z
-                         ? kernels_q4::gdn_rms_norm_gated_sigmoid_strided_q8(
+                         ? kernels::gdn::rms_norm_gated_sigmoid_strided_q8(
                                core_out.data, z_in, z_stride, lw.gdn.norm_w, tokens, shape.v_heads,
                                shape.head_dim, shape.rms_eps, core_out.data, q8.qs, q8.ds, c.stream)
                          : kernels::gdn::rms_norm_gated_sigmoid_q8(
@@ -778,7 +785,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                shape.head_dim, shape.rms_eps, core_out.data, q8.qs, q8.ds,
                                c.stream);
         } else if (use_strided_z) {
-            kernels_q4::gdn_rms_norm_gated_sigmoid_strided(
+            kernels::gdn::rms_norm_gated_sigmoid_strided(
                 core_out.data, z_in, z_stride, lw.gdn.norm_w, tokens, shape.v_heads, shape.head_dim,
                 shape.rms_eps, core_out.data, c.stream);
         } else {
@@ -1000,7 +1007,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         pk.k_win = state_->kv_k_win[full_idx];
         pk.v_win = state_->kv_v_win[full_idx];
         pk.shape = shape;
-        kernels::attn::gqa_pack_kv(pk, c.stream);
 
         kernels::attn::QsaIndexAppend app{};
         app.k_raw = k_idx.data;
@@ -1015,7 +1021,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         app.pos_dev = pos_dev;
         app.k_raw_tail = state_->qsa_k_tail[full_idx];
         app.k_pool_fp8 = state_->qsa_k_pool[full_idx];
-        kernels::attn::qsa_index_append(app, c.stream);
+        kernels::attn::gqa_pack_and_index_append(pk, app, c.stream);
     }
 
     auto attn_out = c.alloc<__nv_bfloat16>(tokens, q_heads * head_dim);
@@ -1199,14 +1205,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         moe_acc = c.alloc<float>(tokens, hidden);
     }
-    const cudaStream_t main_stream = c.stream;
-    const bool fork_shared = !is_prefill && !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 100;
-    if (fork_shared) {
-        state_->fork_event.record(main_stream);
-        state_->fork_event.wait(state_->aux_stream.get());
-        c.stream = state_->aux_stream.get();
-    }
-    {
+    auto run_shared = [&]() {
         auto sh_sc = c.scope();
         const bool q8_x =
             x_q8_ready ||
@@ -1249,13 +1248,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         run_linear_bf16_prepared(c, lw.moe.shared_down, gate_buf, shared_out, gate_q8_ready, nullptr,
                                  gate_q8_slot);
-    }
-    if (fork_shared) {
-        state_->join_event.record(state_->aux_stream.get());
-        c.stream = main_stream;
-    }
+    };
 
     if (!is_prefill) {
+        const cudaStream_t main_stream = c.stream;
+        const bool fork_shared = !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 100;
         if (!c.is_measuring()) {
             kernels::dense::Router rcall{};
             rcall.x_bf16 = x.data;
@@ -1274,6 +1271,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 rcall.extra_row_w_bf16 = lw.moe.shared_gate_inp.data;
                 rcall.extra_row_out_bf16 = shared_gate.data;
             }
+            if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
             if (cache.active()) {
                 kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
@@ -1292,7 +1290,18 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                nullptr, moe_acc.data, nullptr, mws, cfg_.facts,
                                cfg_.profile.precision.paths, c.stream, shape);
-            if (fork_shared) state_->join_event.wait(main_stream);
+        }
+        if (fork_shared) {
+            state_->fork_event.wait(state_->aux_stream.get());
+            c.stream = state_->aux_stream.get();
+        }
+        run_shared();
+        if (fork_shared) {
+            state_->join_event.record(state_->aux_stream.get());
+            c.stream = main_stream;
+            state_->join_event.wait(main_stream);
+        }
+        if (!c.is_measuring()) {
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
@@ -1304,6 +1313,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         return;
     }
+
+    run_shared();
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,

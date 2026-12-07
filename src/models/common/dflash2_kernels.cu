@@ -1568,8 +1568,7 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
     }
 }
 
-__device__ __forceinline__ void warp_bitonic_merge32_desc16(float& v, int32_t& id,
-                                                                        int lane) {
+__device__ __forceinline__ void warp_bitonic_merge32_desc(float& v, int32_t& id, int lane) {
 #pragma unroll
     for (int j = 16; j > 0; j >>= 1) {
         const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
@@ -1584,32 +1583,22 @@ __device__ __forceinline__ void warp_bitonic_merge32_desc16(float& v, int32_t& i
     }
 }
 
-__device__ __forceinline__ void warp_bitonic_insert16(float& cur_v, int32_t& cur_id, float cand_v,
-                                                      int32_t cand_id, int lane, int top_k) {
-    float v = (lane < 16) ? cur_v : cand_v;
-    int32_t id = (lane < 16) ? cur_id : cand_id;
+__device__ __forceinline__ void warp_bitonic_sort32_asc(float& v, int32_t& id, int lane) {
 #pragma unroll
-    for (int k = 2; k <= 16; k <<= 1) {
+    for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll
         for (int j = k >> 1; j > 0; j >>= 1) {
             const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
             const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, j);
-            const bool want_better = ((lane & k) == 0) == ((lane & j) == 0);
+            const bool want_better = ((lane & k) == 0) != ((lane & j) == 0);
             const bool swap = want_better
                                   ? seppia::kernels::common::topk_better(ov, oi, v, id)
                                   : seppia::kernels::common::topk_better(v, id, ov, oi);
-            if (lane >= 16 && swap) {
+            if (swap) {
                 v = ov;
                 id = oi;
             }
         }
-    }
-    warp_bitonic_merge32_desc16(v, id, lane);
-    if (lane < top_k) {
-        cur_v = v;
-        cur_id = id;
-    } else {
-        cur_v = -INFINITY;
-        cur_id = 0x7FFFFFFF;
     }
 }
 
@@ -1618,6 +1607,7 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
                    const int32_t* __restrict__ row_map, int num_chunks, int top_k,
                    float output_multiplier, float pre_softcap,
                    int32_t* __restrict__ cand_ids_out, float* __restrict__ unary_logits_out) {
+    static_assert(k_max_top_k == 32);
     constexpr int k_warps = 16;
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -1628,113 +1618,53 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
 
     __shared__ float sm_vals[k_warps][k_max_top_k];
     __shared__ int32_t sm_ids[k_warps][k_max_top_k];
-    __shared__ float sm_cvals[k_warps][32];
-    __shared__ int32_t sm_cids[k_warps][32];
 
-    if (top_k <= 16) {
-        float cur_v = -INFINITY;
-        int32_t cur_id = 0x7FFFFFFF;
-        for (int base = warp * 32; base < total; base += k_warps * 32) {
-            const int i = base + lane;
-            const bool in_bounds = i < total;
-            const float in_v =
-                in_bounds ? __ldg(stage_vals + row_off + static_cast<std::size_t>(i)) : -INFINITY;
-            const int32_t in_id =
-                in_bounds ? __ldg(stage_ids + row_off + static_cast<std::size_t>(i)) : 0x7FFFFFFF;
-            const float kth_v = __shfl_sync(0xFFFFFFFFu, cur_v, top_k - 1);
-            const int32_t kth_id = __shfl_sync(0xFFFFFFFFu, cur_id, top_k - 1);
-            const bool pass = in_bounds && (in_id != 0x7FFFFFFF) &&
-                              seppia::kernels::common::topk_better(in_v, in_id, kth_v, kth_id);
-            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
-            if (mask == 0u) continue;
-            if ((mask & 0xFFFFu) != 0u) {
-                const float lo_v = __shfl_sync(0xFFFFFFFFu, pass ? in_v : -INFINITY, lane & 15);
-                const int32_t lo_id =
-                    __shfl_sync(0xFFFFFFFFu, pass ? in_id : 0x7FFFFFFF, lane & 15);
-                warp_bitonic_insert16(cur_v, cur_id, lo_v, lo_id, lane, top_k);
-            }
-            if ((mask >> 16) != 0u) {
-                warp_bitonic_insert16(cur_v, cur_id, pass ? in_v : -INFINITY,
-                                      pass ? in_id : 0x7FFFFFFF, lane, top_k);
-            }
+    float cur_v = -INFINITY;
+    int32_t cur_id = 0x7FFFFFFF;
+    for (int base = warp * 32; base < total; base += k_warps * 32) {
+        const int i = base + lane;
+        const bool in_bounds = i < total;
+        const float in_v =
+            in_bounds ? __ldg(stage_vals + row_off + static_cast<std::size_t>(i)) : -INFINITY;
+        const int32_t in_id =
+            in_bounds ? __ldg(stage_ids + row_off + static_cast<std::size_t>(i)) : 0x7FFFFFFF;
+        const float kth_v = __shfl_sync(0xFFFFFFFFu, cur_v, top_k - 1);
+        const int32_t kth_id = __shfl_sync(0xFFFFFFFFu, cur_id, top_k - 1);
+        const bool pass = in_bounds && (in_id != 0x7FFFFFFF) &&
+                          seppia::kernels::common::topk_better(in_v, in_id, kth_v, kth_id);
+        if (__ballot_sync(0xFFFFFFFFu, pass) == 0u) continue;
+        float cand_v = pass ? in_v : -INFINITY;
+        int32_t cand_id = pass ? in_id : 0x7FFFFFFF;
+        warp_bitonic_sort32_asc(cand_v, cand_id, lane);
+        if (seppia::kernels::common::topk_better(cand_v, cand_id, cur_v, cur_id)) {
+            cur_v = cand_v;
+            cur_id = cand_id;
         }
-        if (lane < 16) {
-            sm_vals[warp][lane] = cur_v;
-            sm_ids[warp][lane] = cur_id;
+        warp_bitonic_merge32_desc(cur_v, cur_id, lane);
+        if (lane >= top_k) {
+            cur_v = -INFINITY;
+            cur_id = 0x7FFFFFFF;
         }
-        __syncthreads();
+    }
+    sm_vals[warp][lane] = cur_v;
+    sm_ids[warp][lane] = cur_id;
+    __syncthreads();
 
 #pragma unroll
-        for (int step = 8; step >= 1; step >>= 1) {
-            if (warp < step) {
-                const int partner = warp + step;
-                const int src_col = (lane < 16) ? lane : (31 - lane);
-                const int src_w = (lane < 16) ? warp : partner;
-                float v = sm_vals[src_w][src_col];
-                int32_t id = sm_ids[src_w][src_col];
-                warp_bitonic_merge32_desc16(v, id, lane);
-                if (lane < 16) {
-                    sm_vals[warp][lane] = (lane < top_k) ? v : -INFINITY;
-                    sm_ids[warp][lane] = (lane < top_k) ? id : 0x7FFFFFFF;
-                }
+    for (int step = 8; step >= 1; step >>= 1) {
+        if (warp < step) {
+            const int partner = warp + step;
+            float v = sm_vals[warp][lane];
+            int32_t id = sm_ids[warp][lane];
+            const float pv = sm_vals[partner][31 - lane];
+            const int32_t pi = sm_ids[partner][31 - lane];
+            if (seppia::kernels::common::topk_better(pv, pi, v, id)) {
+                v = pv;
+                id = pi;
             }
-            __syncthreads();
-        }
-    } else {
-        if (lane < top_k) {
-            sm_vals[warp][lane] = -INFINITY;
-            sm_ids[warp][lane] = 0x7FFFFFFF;
-        }
-        __syncwarp();
-
-        float kth_val = -INFINITY;
-        int32_t kth_id = 0x7FFFFFFF;
-        for (int base = warp * 32; base < total; base += k_warps * 32) {
-            const int i = base + lane;
-            const bool in_bounds = i < total;
-            const float v =
-                in_bounds ? __ldg(stage_vals + row_off + static_cast<std::size_t>(i)) : -INFINITY;
-            const int32_t id =
-                in_bounds ? __ldg(stage_ids + row_off + static_cast<std::size_t>(i)) : 0x7FFFFFFF;
-            const bool pass = in_bounds && (id != 0x7FFFFFFF) &&
-                              seppia::kernels::common::topk_better(v, id, kth_val, kth_id);
-            warp_topk_insert_ballot(pass, v, id, lane, top_k, sm_vals[warp], sm_ids[warp],
-                                    sm_cvals[warp], sm_cids[warp], kth_val, kth_id);
-        }
-        __syncthreads();
-
-        if (warp < 4 && lane == 0) {
-            const int base_w = warp * 4;
-            float kv = sm_vals[base_w][top_k - 1];
-            int32_t ki = sm_ids[base_w][top_k - 1];
-            for (int dw = 1; dw < 4; ++dw) {
-                const int src_w = base_w + dw;
-                for (int pk = 0; pk < top_k; ++pk) {
-                    const float v = sm_vals[src_w][pk];
-                    const int32_t id = sm_ids[src_w][pk];
-                    if (!seppia::kernels::common::topk_better(v, id, kv, ki)) break;
-                    seppia::kernels::common::insert_topk_smem(sm_vals[base_w], sm_ids[base_w],
-                                                              top_k, v, id);
-                    kv = sm_vals[base_w][top_k - 1];
-                    ki = sm_ids[base_w][top_k - 1];
-                }
-            }
-        }
-        __syncthreads();
-
-        if (warp == 0 && lane == 0) {
-            float kv = sm_vals[0][top_k - 1];
-            int32_t ki = sm_ids[0][top_k - 1];
-            for (int src_w = 4; src_w < 16; src_w += 4) {
-                for (int pk = 0; pk < top_k; ++pk) {
-                    const float v = sm_vals[src_w][pk];
-                    const int32_t id = sm_ids[src_w][pk];
-                    if (!seppia::kernels::common::topk_better(v, id, kv, ki)) break;
-                    seppia::kernels::common::insert_topk_smem(sm_vals[0], sm_ids[0], top_k, v, id);
-                    kv = sm_vals[0][top_k - 1];
-                    ki = sm_ids[0][top_k - 1];
-                }
-            }
+            warp_bitonic_merge32_desc(v, id, lane);
+            sm_vals[warp][lane] = (lane < top_k) ? v : -INFINITY;
+            sm_ids[warp][lane] = (lane < top_k) ? id : 0x7FFFFFFF;
         }
         __syncthreads();
     }
@@ -1796,6 +1726,20 @@ __device__ __forceinline__ float read_codebook(const void* data, const void* sca
     }
 }
 
+__device__ __forceinline__ void bellman_step(float step_prob, int slot, float step_cost_ratio,
+                                             float& cum_surv, float& exp_toks, float& best_rate,
+                                             int& best_k, int& sm_stop) {
+    cum_surv *= step_prob;
+    exp_toks += cum_surv;
+    const int k = slot + 1;
+    const float rate = exp_toks / (1.0f + static_cast<float>(k - 1) * step_cost_ratio);
+    if (rate > best_rate) {
+        best_rate = rate;
+        best_k = k;
+    }
+    if (cum_surv <= best_rate * step_cost_ratio) sm_stop = 1;
+}
+
 template <CodebookFmt Fmt>
 __global__ void __launch_bounds__(512, 1)
 selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
@@ -1809,7 +1753,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      const int32_t* __restrict__ top_k_dev, const float* __restrict__ top_p_dev,
                      const uint64_t* __restrict__ seed_dev,
                      int32_t* __restrict__ sparse_ids_out,
-                     float* __restrict__ sparse_probs_out) {
+                     float* __restrict__ sparse_probs_out, float step_cost_ratio, float c0_ratio) {
     constexpr int k_warps = 16;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1818,9 +1762,17 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __shared__ __align__(16) float sm_ph[k_max_selector_rank];
     __shared__ float sm_scores[k_max_top_k];
     __shared__ int32_t sm_pred_tok;
+    __shared__ int sm_stop;
+
+    float cum_surv = 1.0f;
+    float exp_toks = 1.0f;
+    const bool adaptive = (step_cost_ratio > 0.0f);
+    int best_k = (adaptive && c0_ratio > 0.0f) ? 0 : slots;
+    float best_rate = (adaptive && c0_ratio > 0.0f) ? (1.0f / c0_ratio) : 0.0f;
 
     if (tid == 0) {
         sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
+        sm_stop = 0;
     }
 
     const bool vec8 = (rank & 7) == 0;
@@ -2042,6 +1994,10 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     }
                     draft_tokens_out[slot] = chosen;
                     sm_pred_tok = chosen;
+                    if (adaptive) {
+                        bellman_step(0.90f * top_p0, slot, step_cost_ratio, cum_surv, exp_toks,
+                                     best_rate, best_k, sm_stop);
+                    }
                 }
             } else {
                 const float val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
@@ -2071,29 +2027,40 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                         }
                     }
                 }
-                if (draft_confidences_out != nullptr) {
+                float max_prob = 0.0f;
+                if (draft_confidences_out != nullptr || adaptive) {
                     const float inv_t =
                         (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
                     const float p = (lane < top_k) ? expf((val - best_val) * inv_t) : 0.0f;
                     const float sum_p = warp_sum(p);
                     if (lane == 0) {
-                        const float max_prob =
-                            (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
-                        draft_confidences_out[slot] =
-                            (conf_threshold > 0.0f) ? ((max_prob > conf_threshold) ? 1.0f : 0.0f)
-                                                    : max_prob;
+                        max_prob = (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
+                        if (draft_confidences_out != nullptr) {
+                            draft_confidences_out[slot] =
+                                (conf_threshold > 0.0f)
+                                    ? ((max_prob > conf_threshold) ? 1.0f : 0.0f)
+                                    : max_prob;
+                        }
                     }
                 }
                 if (lane == 0) {
                     const int32_t chosen = cand_ids[c_base + static_cast<std::size_t>(best_idx)];
                     draft_tokens_out[slot] = chosen;
                     sm_pred_tok = chosen;
+                    if (adaptive) {
+                        bellman_step(max_prob, slot, step_cost_ratio, cum_surv, exp_toks, best_rate,
+                                     best_k, sm_stop);
+                    }
                 }
             }
         }
+        if (adaptive) {
+            __syncthreads();
+            if (sm_stop != 0) break;
+        }
     }
 
-    if (tid == 0 && draft_count_out != nullptr) *draft_count_out = slots;
+    if (tid == 0 && draft_count_out != nullptr) *draft_count_out = adaptive ? best_k : slots;
 }
 
 }
@@ -2475,7 +2442,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    int32_t* draft_tokens_out, int32_t* draft_count_out,
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev, const float* top_p_dev, const uint64_t* seed_dev,
-                   int32_t* sparse_ids_out, float* sparse_probs_out) {
+                   int32_t* sparse_ids_out, float* sparse_probs_out, float step_cost_ratio,
+                   float c0_ratio) {
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      draft_tokens_out != nullptr,
@@ -2493,7 +2461,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
             cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
             anchor_dev, anchor_token, temperature_dev, temperature, slots, top_k, rank, post_softcap,
             draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold, top_k_dev,
-            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out);
+            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio, c0_ratio);
     };
     if (pred_codebook.format == weights::DenseFormat::int4) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
