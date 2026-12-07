@@ -223,8 +223,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
 }
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                        int unembed_rows,
-                                        weights::DenseFormat unembed_format = weights::DenseFormat::bf16);
+                                        const weights::Dense& unembed, int valid_vocab = 0);
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                          int max_chunk_rows = k_ctx_chunk_rows);
