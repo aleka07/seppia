@@ -225,13 +225,22 @@ void test_checkpoint_detection() {
 
 #ifdef SEPPIA_HAS_CUDA
 void test_nn_ctx_measure_sizing() {
+    const auto* aligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
+    const auto* unaligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1002});
+    auto make_unembed = [&](int rows, int cols,
+                            weights::DenseFormat fmt = weights::DenseFormat::bf16,
+                            const void* ptr = nullptr) {
+        return weights::Dense{ptr, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
+    };
+
     const Config cfg = parse_config_json(k_inkling_dflash2_json);
+    const weights::Dense ink_unembed = make_unembed(200064, cfg.hidden_size);
     const std::size_t draft_bf16 =
-        measure_draft_scratch_bytes(cfg, weights::DenseFormat::bf16, 200064);
+        measure_draft_scratch_bytes(cfg, weights::DenseFormat::bf16, ink_unembed);
     const std::size_t draft_int8 =
-        measure_draft_scratch_bytes(cfg, weights::DenseFormat::int8, 200064);
+        measure_draft_scratch_bytes(cfg, weights::DenseFormat::int8, ink_unembed);
     const std::size_t draft_int4 =
-        measure_draft_scratch_bytes(cfg, weights::DenseFormat::int4, 200064);
+        measure_draft_scratch_bytes(cfg, weights::DenseFormat::int4, ink_unembed);
     const std::size_t commit_bf16 =
         measure_commit_scratch_bytes(cfg, weights::DenseFormat::bf16, k_ctx_chunk_rows);
     const std::size_t commit_int8 =
@@ -264,12 +273,11 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_EQ(seppia::kernels::dense::gemv_topk_blocks(100), 2);
 
     const Config q4_cfg = parse_config_json(k_qwen4_dflash2_json);
-    const std::size_t q4_draft_bf16 =
-        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, 248320,
-                                    weights::DenseFormat::bf16);
-    const std::size_t q4_draft_q6k =
-        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, 248320,
-                                    weights::DenseFormat::q6_k);
+    const std::size_t q4_draft_bf16 = measure_draft_scratch_bytes(
+        q4_cfg, weights::DenseFormat::bf16, make_unembed(248320, q4_cfg.hidden_size));
+    const std::size_t q4_draft_q6k = measure_draft_scratch_bytes(
+        q4_cfg, weights::DenseFormat::bf16,
+        make_unembed(248320, q4_cfg.hidden_size, weights::DenseFormat::q6_k, aligned_ptr));
     const std::size_t q4_commit_bf16 =
         measure_commit_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, k_ctx_chunk_rows);
     const std::size_t q4_commit_int8 =
@@ -293,6 +301,33 @@ void test_nn_ctx_measure_sizing() {
                               weights::DenseFormat::int4};
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 8));
     SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv(w_i4, 9));
+
+    const weights::Dense w_q6k_aligned =
+        make_unembed(248320, 2048, weights::DenseFormat::q6_k, aligned_ptr);
+    const weights::Dense w_q6k_unaligned =
+        make_unembed(248320, 2048, weights::DenseFormat::q6_k, unaligned_ptr);
+    const std::size_t q4_draft_q6k_aligned =
+        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q6k_aligned, 248320);
+    const std::size_t q4_draft_q6k_unaligned =
+        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q6k_unaligned, 248320);
+    SEPPIA_TEST_EQ(q4_draft_q6k_aligned, q4_draft_q6k);
+    SEPPIA_TEST_CHECK(q4_draft_q6k_unaligned > q4_draft_q6k_aligned);
+
+    const weights::Dense w_q8 = make_unembed(248320, 2048, weights::DenseFormat::q8_0, aligned_ptr);
+    const std::size_t q4_draft_q8_full =
+        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8, 248320);
+    const std::size_t q4_draft_q8_default =
+        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8);
+    const std::size_t q4_draft_q8_pruned =
+        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8, 151936);
+    SEPPIA_TEST_EQ(q4_draft_q8_default, q4_draft_q8_full);
+    SEPPIA_TEST_CHECK(q4_draft_q8_pruned < q4_draft_q8_full);
+
+    SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8, -1),
+                       std::runtime_error);
+    const weights::Dense w_bad = make_unembed(248320, 1024, weights::DenseFormat::bf16, aligned_ptr);
+    SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_bad),
+                       std::runtime_error);
 }
 #endif
 

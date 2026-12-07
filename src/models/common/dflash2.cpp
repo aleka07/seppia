@@ -634,9 +634,13 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 }
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                        int unembed_rows, weights::DenseFormat unembed_format) {
+                                        const weights::Dense& unembed, int valid_vocab) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
+    SEPPIA_CHECK(unembed.rows > 0 && unembed.cols == hidden, "dflash2: unembed shape mismatch");
+    SEPPIA_CHECK(valid_vocab >= 0, "dflash2: negative valid_vocab");
+    const int clamped_vocab =
+        (valid_vocab > 0 && valid_vocab < unembed.rows) ? valid_vocab : unembed.rows;
     const int q_dim = cfg.q_dim();
     const int kv_dim = cfg.kv_dim();
     const int conv_proj = cfg.conv_proj_out();
@@ -665,11 +669,10 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     DraftView dv{};
     dv.cfg = &cfg;
     dv.ring_slots = cfg.effective_ring_slots(cfg.block_size);
-    dv.valid_vocab = unembed_rows;
+    dv.valid_vocab = clamped_vocab;
     dv.embed.table = weights::Dense{nullptr, nullptr, nullptr, nullptr, cfg.vocab_size, hidden, 0,
                                     weights::DenseFormat::bf16};
-    dv.lm_head.w = weights::Dense{nullptr, nullptr, nullptr, nullptr, unembed_rows, hidden, 0,
-                                  unembed_format};
+    dv.lm_head.w = unembed;
     dv.lm_head.blas_workspace_bytes = k_blas_ws_bytes;
     dv.final_norm = {nullptr, cfg.rms_norm_eps};
     dv.selector_proj = make_linear_desc(cfg.selector_rank, hidden, weight_format, nullptr, nullptr);
@@ -752,8 +755,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
 
     const std::size_t draft_ws =
-        measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed.rows,
-                                    shared_weights.unembed.format);
+        measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed, valid_vocab_);
     const std::size_t commit_ws =
         measure_commit_scratch_bytes(cfg_, weight_format_, k_ctx_chunk_rows);
     scratch_bytes_ = std::max(draft_ws, commit_ws);
@@ -946,12 +948,16 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
     if (use_cuda_graphs_) ensure_graph(stream);
 
-    char msg[160];
+    char msg[240];
     std::snprintf(msg, sizeof(msg),
-                  "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s, heap=%.1f MiB",
+                  "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s, "
+                  "draft_ws=%.2f MiB, commit_ws=%.2f MiB, scratch=%.2f MiB, heap=%.1f MiB",
                   cfg_.num_layers, cfg_.block_size, ring_slots_,
                   static_cast<int>(weights::name_of(weight_format_).size()),
                   weights::name_of(weight_format_).data(),
+                  static_cast<double>(draft_ws) / (1024.0 * 1024.0),
+                  static_cast<double>(commit_ws) / (1024.0 * 1024.0),
+                  static_cast<double>(scratch_bytes_) / (1024.0 * 1024.0),
                   static_cast<double>(heap_.used_bytes()) / (1024.0 * 1024.0));
     log::info(msg);
 }
