@@ -11,6 +11,10 @@
 
 namespace seppia::gpu {
 
+namespace detail {
+int max_potential_cluster_size() noexcept;
+}  // namespace detail
+
 Facts read(int device_index) {
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
@@ -84,7 +88,9 @@ Facts read(int device_index) {
         cluster_attr = 0;
     }
 #endif
-    f.has_clusters = (cc >= 90 && cluster_attr != 0);
+    constexpr int k_min_cluster_size = 16;
+    f.has_clusters =
+        (cc >= 90 && cluster_attr != 0 && detail::max_potential_cluster_size() >= k_min_cluster_size);
 
 #if CUDART_VERSION >= 12080
     f.has_graph_conditionals =

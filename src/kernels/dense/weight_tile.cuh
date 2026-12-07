@@ -62,7 +62,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_perm(uint32_t word, uint32_
 }
 
 __device__ __forceinline__ uint32_t e4m3_lo_to_bf16x2(uint32_t word) {
-#if SEPPIA_HAS_BLACKWELL_CVT
+#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     return fp8x::e4m3x2_to_bf16x2(word & 0xFFFFu);
 #else
     return e4m3x2_to_bf16x2_perm(word, 0x4140u);
@@ -70,7 +70,7 @@ __device__ __forceinline__ uint32_t e4m3_lo_to_bf16x2(uint32_t word) {
 }
 
 __device__ __forceinline__ uint32_t e4m3_hi_to_bf16x2(uint32_t word) {
-#if SEPPIA_HAS_BLACKWELL_CVT
+#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     return fp8x::e4m3x2_to_bf16x2(word >> 16);
 #else
     return e4m3x2_to_bf16x2_perm(word, 0x4342u);

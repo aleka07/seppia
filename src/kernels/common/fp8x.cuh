@@ -26,7 +26,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
-#if SEPPIA_HAS_BLACKWELL_CVT
+#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     uint32_t r;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;

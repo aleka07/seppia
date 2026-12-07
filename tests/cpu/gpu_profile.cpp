@@ -146,6 +146,33 @@ int main() {
     }
 
     {
+        Facts gb10{};
+        gb10.cc_major = 12;
+        gb10.cc_minor = 1;
+        gb10.sms = 48;
+        gb10.vram_bytes = 128ULL << 30;
+        gb10.cuda_runtime_version = 13000;
+        gb10.cuda_driver_version = 13000;
+        gb10.has_fp8 = true;
+        gb10.has_clusters = false;
+        gb10.has_pdl = true;
+        gb10.has_l2_evict_first = false;
+        gb10.has_coop_launch = true;
+        gb10.has_graph_conditionals = true;
+        gb10.has_block_scaled_mma = true;
+        const Profile p = pick(gb10, Preset::auto_pick);
+        SEPPIA_TEST_CHECK(p.precision.paths.attn == AttnPath::atomic_reduce);
+        SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
+        SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
+        SEPPIA_TEST_CHECK(p.precision.paths.moe_mma == MoeMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(is_supported(p.precision.paths, gb10));
+
+        Overrides bad_cluster{};
+        bad_cluster.paths.attn = AttnPath::cluster_reduce;
+        SEPPIA_TEST_THROWS((void)pick(gb10, Preset::auto_pick, bad_cluster);, std::invalid_argument);
+    }
+
+    {
         Facts h100{};
         h100.cc_major = 9;
         h100.cc_minor = 0;
