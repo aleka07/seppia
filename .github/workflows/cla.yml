@@ -32,8 +32,6 @@ jobs:
           branch: 'main'
           allowlist: 'FrancescoSaverioZuppichini,lurenss,dependabot[bot],github-actions[bot]'
           custom-notsigned-prcomment: |
-            Thank you for your contribution to Seppia! Before we can merge your PR, please review and sign the [Sfumato AI Contributor License Agreement]($pathToCLADocument) by commenting:
-
-            `I have read the CLA Document and I hereby sign the CLA`
-          custom-allsigned-prcomment: "**CLA Assistant:** All contributors have signed the Sfumato AI CLA."
+            Thank you for your contribution to Seppia! Before we can merge your PR, please review and sign the [Sfumato AI (ScrapeGraphAI Inc.) Contributor License Agreement](https://github.com/sfumato-ai/seppia/blob/main/CLA.md) by commenting the line below:
+          custom-allsigned-prcomment: "**CLA Assistant:** All contributors have signed the Sfumato AI (ScrapeGraphAI Inc.) CLA."
           signed-commit-message: 'chore(cla): record CLA signature for $contributorName'
