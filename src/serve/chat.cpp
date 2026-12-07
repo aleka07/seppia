@@ -30,12 +30,12 @@ struct ClientDisconnected final : std::exception {
     const char* what() const noexcept override { return "client disconnected"; }
 };
 
-class SseTransport final {
+class SseTransport final : public SseSink {
   public:
     SseTransport(httplib::DataSink& sink, std::atomic<bool>& cancelled)
         : sink_(sink), cancelled_(cancelled), last_write_(Clock::now()) {}
 
-    void write(std::string_view payload) {
+    void write(std::string_view payload) override {
         if (cancelled_.load(std::memory_order_acquire) || !sink_.write(payload.data(), payload.size())) {
             cancelled_.store(true, std::memory_order_release);
             throw ClientDisconnected{};
@@ -65,36 +65,52 @@ class SseTransport final {
     Clock::time_point last_write_;
 };
 
-void send_error(httplib::Response& res, int status, std::string_view message,
-                const std::optional<std::string>& param = std::nullopt) {
-    send_json(res, status, error_body(status, message, param));
+void send_protocol_error(httplib::Response& res, ApiProtocol protocol, int status,
+                         std::string_view message,
+                         const std::optional<std::string>& param = std::nullopt) {
+    send_json(res, status, protocol_error_body(protocol, status, message, param));
 }
 
-std::string sse_frame(std::string_view payload) {
-    std::string out;
-    out.reserve(payload.size() + 8);
-    out.append("data: ").append(payload).append("\n\n");
-    return out;
+bool parse_json_body(const httplib::Request& req, httplib::Response& res, ApiProtocol protocol,
+                     Json& out) {
+    if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
+        res.set_header("Connection", "close");
+        send_protocol_error(res, protocol, 411, "Content-Length required");
+        return false;
+    }
+    try {
+        out = Json::parse(req.body);
+    } catch (const Json::parse_error& e) {
+        send_protocol_error(res, protocol, 400, std::string("invalid JSON body: ") + e.what());
+        return false;
+    }
+    if (!out.is_object()) {
+        send_protocol_error(res, protocol, 400, "request body must be a JSON object");
+        return false;
+    }
+    return true;
 }
 
 double elapsed_s(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
 
 struct Exchange {
     Exchange(std::shared_ptr<Job> job_in, text::StreamParser parser_in, bool stream_in,
-             bool include_usage_in)
+             bool include_usage_in, ApiProtocol protocol_in)
         : job(std::move(job_in)),
           parser(std::move(parser_in)),
           stream(stream_in),
           include_usage(include_usage_in),
+          protocol(protocol_in),
           created(static_cast<int64_t>(std::time(nullptr))) {}
 
     std::shared_ptr<Job> job;
     text::StreamParser parser;
     bool stream = false;
     bool include_usage = false;
+    ApiProtocol protocol = ApiProtocol::chat_completions;
     int64_t created = 0;
-    std::optional<std::string> failure;
     std::optional<Clock::time_point> first_token_at;
+    std::optional<std::string> failure;
 };
 
 struct StreamState {
@@ -217,57 +233,88 @@ Json ChatService::live_stats_json() const {
 }
 
 void ChatService::handle_completions(const httplib::Request& req, httplib::Response& res) {
-    if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
-        res.set_header("Connection", "close");
-        send_error(res, 411, "Content-Length required");
-        return;
+    handle_protocol(req, res, ApiProtocol::chat_completions);
+}
+
+void ChatService::handle_messages(const httplib::Request& req, httplib::Response& res) {
+    handle_protocol(req, res, ApiProtocol::anthropic_messages);
+}
+
+void ChatService::handle_responses(const httplib::Request& req, httplib::Response& res) {
+    handle_protocol(req, res, ApiProtocol::openai_responses);
+}
+
+void ChatService::handle_count_tokens(const httplib::Request& req, httplib::Response& res) {
+    Json body;
+    if (!parse_json_body(req, res, ApiProtocol::anthropic_messages, body)) return;
+    try {
+        const Json chat_body = anthropic_to_chat_body(body, false);
+        const ParseOptions opts{.structured_outputs = structured_outputs_, .check_room = false};
+        const ChatRequest parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_,
+                                                 image_options_, opts);
+        send_json(res, 200, Json{{"input_tokens", static_cast<int>(parsed.prompt_ids.size())}});
+    } catch (const BadRequest& e) {
+        send_protocol_error(res, ApiProtocol::anthropic_messages, e.status, e.what(), e.param);
+    } catch (const text::ChatError& e) {
+        send_protocol_error(res, ApiProtocol::anthropic_messages, 400, e.what(), e.param);
+    } catch (const std::exception& e) {
+        log::error(std::string("count_tokens error: ") + e.what());
+        send_protocol_error(res, ApiProtocol::anthropic_messages, 500,
+                            std::string("internal error: ") + e.what());
     }
+}
+
+void ChatService::handle_protocol(const httplib::Request& req, httplib::Response& res,
+                                  ApiProtocol protocol) {
+    Json body;
+    if (!parse_json_body(req, res, protocol, body)) return;
 
     ChatRequest parsed;
     try {
-        Json body;
-        try {
-            body = Json::parse(req.body);
-        } catch (const Json::parse_error& e) {
-            send_error(res, 400, std::string("invalid JSON body: ") + e.what());
-            return;
-        }
-        if (!body.is_object()) throw BadRequest("request body must be a JSON object");
-        parsed = parse_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_,
-                               structured_outputs_);
+        const bool needs_translation = protocol == ApiProtocol::anthropic_messages ||
+                                       protocol == ApiProtocol::openai_responses;
+        const Json translated =
+            protocol == ApiProtocol::anthropic_messages ? anthropic_to_chat_body(body)
+            : protocol == ApiProtocol::openai_responses ? responses_to_chat_body(body)
+                                                        : Json();
+        const Json& chat_body = needs_translation ? translated : body;
+        const ParseOptions opts{.structured_outputs = structured_outputs_, .check_room = true};
+        parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+                               opts);
         if (parsed.response_format.is_constrained()) {
             parsed.sampling.constraint =
                 grammar_.create_constraint(parsed.response_format, parsed.prefill_ids);
         }
     } catch (const BadRequest& e) {
-        send_error(res, e.status, e.what(), e.param);
+        send_protocol_error(res, protocol, e.status, e.what(), e.param);
         return;
     } catch (const text::ChatError& e) {
-        send_error(res, 400, e.what(), e.param);
+        send_protocol_error(res, protocol, 400, e.what(), e.param);
         return;
     } catch (const text::GrammarError& e) {
-        send_error(res, 400, e.what(), "response_format");
+        send_protocol_error(res, protocol, 400, e.what(), "response_format");
         return;
     } catch (const std::exception& e) {
         log::error(std::string("completions error: ") + e.what());
-        send_error(res, 500, std::string("internal error: ") + e.what());
+        send_protocol_error(res, protocol, 500, std::string("internal error: ") + e.what());
         return;
     }
 
     try {
-        complete(req, res, std::move(parsed));
+        complete(req, res, std::move(parsed), protocol);
     } catch (const std::exception& e) {
         log::error(std::string("completions error: ") + e.what());
-        send_error(res, 500, std::string("internal error: ") + e.what());
+        send_protocol_error(res, protocol, 500, std::string("internal error: ") + e.what());
     }
 }
 
-void ChatService::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request) {
+void ChatService::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
+                           ApiProtocol protocol) {
     auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
                                      request.sampling, std::move(request.images));
     if (!scheduler_.submit(job)) {
         res.set_header("Retry-After", "1");
-        send_error(res, 503, "server busy: request queue is full");
+        send_protocol_error(res, protocol, 503, "server busy: request queue is full");
         return;
     }
 
@@ -277,7 +324,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     stream_opts.tools = std::move(request.tools);
     text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream,
-                                        request.include_usage);
+                                        request.include_usage, protocol);
 
     if (!x->stream) {
         try {
@@ -286,18 +333,20 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
             scheduler_.withdraw(x->job);
             log_disconnect(*x);
             res.set_header("Connection", "close");
-            send_error(res, 500, "client disconnected");
+            send_protocol_error(res, x->protocol, 500, "client disconnected");
             return;
         }
         log_completion(*x);
         if (x->failure.has_value()) {
-            send_error(res, 500, *x->failure);
+            send_protocol_error(res, x->protocol, 500, *x->failure);
             return;
         }
         const text::Completion result = x->parser.result();
+        const int input_tokens = static_cast<int>(x->job->prompt_ids.size());
+        const int output_tokens = x->parser.num_tokens();
         send_json(res, 200,
-                  completion_json(x->job->id, x->created, model_id_, result,
-                                  static_cast<int>(x->job->prompt_ids.size()), x->parser.num_tokens()));
+                  protocol_completion_json(x->protocol, x->job->id, x->created, model_id_, result,
+                                           input_tokens, output_tokens));
         return;
     }
 
@@ -313,18 +362,17 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 }
                 Exchange& ex = *state->x;
                 SseTransport transport(sink, state->cancelled);
+                const int input_tokens = static_cast<int>(ex.job->prompt_ids.size());
+                std::unique_ptr<SseWriter> writer;
                 try {
-                    transport.write(sse_frame(dump(chunk_json(
-                        ex.job->id, ex.created, model_id_, Json{{"role", "assistant"}, {"content", ""}},
-                        std::nullopt, ex.include_usage))));
-                    pump(ex, [&] { return transport.poll(); },
-                         [&](std::vector<text::Delta>& deltas) {
-                             for (const text::Delta& d : text::merge_deltas(deltas)) {
-                                 transport.write(sse_frame(dump(chunk_json(
-                                     ex.job->id, ex.created, model_id_, delta_json(d), std::nullopt,
-                                     ex.include_usage, ex.parser.num_tokens()))));
-                             }
-                         });
+                    writer = make_sse_writer(ex.protocol, transport, ex.job->id, ex.created,
+                                             model_id_, input_tokens, ex.include_usage);
+                    pump(
+                        ex, [&transport] { return transport.poll(); },
+                        [&writer, &ex](std::vector<text::Delta>& deltas) {
+                            const int n = ex.parser.num_tokens();
+                            for (const text::Delta& delta : text::merge_deltas(deltas)) writer->write_delta(delta, n);
+                        });
                 } catch (const ClientDisconnected&) {
                     scheduler_.withdraw(ex.job);
                     log_disconnect(ex);
@@ -333,18 +381,11 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 log_completion(ex);
                 try {
                     if (ex.failure.has_value()) {
-                        transport.write(sse_frame(dump(error_body(500, *ex.failure))));
+                        writer->fail(*ex.failure, ex.parser.num_tokens());
                     } else {
-                        transport.write(sse_frame(dump(chunk_json(
-                            ex.job->id, ex.created, model_id_, Json::object(), ex.parser.finish_reason(),
-                            ex.include_usage, ex.parser.num_tokens()))));
-                        if (ex.include_usage) {
-                            transport.write(sse_frame(dump(usage_chunk_json(
-                                ex.job->id, ex.created, model_id_,
-                                static_cast<int>(ex.job->prompt_ids.size()), ex.parser.num_tokens()))));
-                        }
+                        writer->finish(ex.parser.finish_reason(), ex.parser.stop_sequence(),
+                                       ex.parser.num_tokens());
                     }
-                    transport.write(sse_frame("[DONE]"));
                 } catch (const ClientDisconnected&) {
                     return false;
                 }

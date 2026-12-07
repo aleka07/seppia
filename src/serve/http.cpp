@@ -109,11 +109,17 @@ struct Server::Impl {
 
     void handle_post(const httplib::Request& req, httplib::Response& res) {
         const std::string path = route_path(req);
-        if (path != "/v1/chat/completions") {
+        if (path == "/v1/chat/completions") {
+            chat.handle_completions(req, res);
+        } else if (path == "/v1/messages") {
+            chat.handle_messages(req, res);
+        } else if (path == "/v1/messages/count_tokens") {
+            chat.handle_count_tokens(req, res);
+        } else if (path == "/v1/responses") {
+            chat.handle_responses(req, res);
+        } else {
             send_json(res, 404, error_body(404, "no route for POST " + path));
-            return;
         }
-        chat.handle_completions(req, res);
     }
 
     void stop() {

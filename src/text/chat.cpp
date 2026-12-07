@@ -738,7 +738,7 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, Stream
     hold_len_ = longest - 1;
 }
 
-Completion StreamParser::result() const { return Completion{reasoning_, content_, tool_calls_, finish_reason_}; }
+Completion StreamParser::result() const { return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_}; }
 
 std::string StreamParser::decode_ids(std::span<const int32_t> ids) const { return fmt_->tokenizer.decode_lossy(ids); }
 
@@ -973,11 +973,19 @@ void StreamParser::push_text(std::string_view text, std::vector<Delta>& out) {
     }
     hold_.append(text);
     std::size_t first = std::string::npos;
-    for (const std::string& s : stop_) first = std::min(first, hold_.find(s));
+    const std::string* matched = nullptr;
+    for (const std::string& s : stop_) {
+        const std::size_t pos = hold_.find(s);
+        if (pos < first) {
+            first = pos;
+            matched = &s;
+        }
+    }
     if (first != std::string::npos) {
         emit_content(std::string_view(hold_).substr(0, first), out);
         hold_.clear();
         stopped_by_string_ = true;
+        matched_stop_ = *matched;
         return;
     }
     const std::size_t len = uni::utf8_length(hold_);

@@ -91,6 +91,7 @@ struct Completion {
     std::string content;
     std::vector<ToolCall> tool_calls;
     std::optional<std::string> finish_reason;
+    std::optional<std::string> stop_sequence;
 };
 
 std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas);
@@ -111,6 +112,7 @@ class StreamParser {
     Completion result() const;
     int num_tokens() const noexcept { return num_tokens_; }
     const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
+    const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_; }
     std::size_t pending_utf8_bytes() const noexcept { return pending_utf8_.size(); }
     std::size_t held_stop_bytes() const noexcept { return hold_.size(); }
     std::size_t pending_tag_bytes() const noexcept { return tag_buf_.size(); }
@@ -204,6 +206,7 @@ class StreamParser {
     bool saw_stop_token_ = false;
     bool stopped_by_string_ = false;
     std::optional<std::string> finish_reason_;
+    std::optional<std::string> matched_stop_;
 };
 
 class ChatFormat {

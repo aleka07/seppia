@@ -48,9 +48,14 @@ struct ChatRequest {
     bool include_usage = false;
 };
 
+struct ParseOptions {
+    bool structured_outputs = true;
+    bool check_room = true;
+};
+
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults = {}, const ImageOptions& image_options = {},
-                          bool structured_outputs = true);
+                          ParseOptions options = {});
 
 Json error_body(int status, std::string_view message,
                 const std::optional<std::string>& param = std::nullopt);
