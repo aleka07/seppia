@@ -457,13 +457,36 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                             : 0;
         const std::size_t o_qsa = model::bump_offset(b, qsa_tail_total, k_align_bytes);
         const std::size_t o_log = model::bump_offset(b, logits_b, k_align_bytes);
+        const std::size_t ckpt_wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
+        std::vector<std::size_t> o_kw(static_cast<std::size_t>(state_->num_full), 0);
+        std::vector<std::size_t> o_vw(static_cast<std::size_t>(state_->num_full), 0);
+        if (ckpt_wb > 0) {
+            for (int f = 0; f < state_->num_full; ++f) {
+                const auto fi = static_cast<std::size_t>(f);
+                o_kw[fi] = model::bump_offset(b, ckpt_wb, k_align_bytes);
+                o_vw[fi] = model::bump_offset(b, ckpt_wb, k_align_bytes);
+            }
+        }
         const std::size_t pl = b.used_bytes(k_align_bytes);
         state_->checkpoint_arena.resize(pl);
         state_->ckpt_gdn = state_->checkpoint_arena.at(o_gdn);
         state_->ckpt_ple = state_->has_ple ? state_->checkpoint_arena.at(o_ple) : nullptr;
         state_->ckpt_qsa_tail = state_->checkpoint_arena.at(o_qsa);
         state_->ckpt_logits = reinterpret_cast<float*>(state_->checkpoint_arena.at(o_log));
+        state_->ckpt_kv_win_bytes = ckpt_wb;
+        for (int f = 0; f < state_->num_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            state_->ckpt_kv_k_win[f] = ckpt_wb > 0 ? state_->checkpoint_arena.at(o_kw[fi]) : nullptr;
+            state_->ckpt_kv_v_win[f] = ckpt_wb > 0 ? state_->checkpoint_arena.at(o_vw[fi]) : nullptr;
+        }
         state_->ckpt_bytes = pl;
+        SEPPIA_CHECK(o_log + logits_b <= state_->ckpt_bytes,
+                     "qwen4::allocate_state: ckpt_bytes does not cover ckpt_logits");
+        if (ckpt_wb > 0 && state_->num_full > 0) {
+            const auto last = static_cast<std::size_t>(state_->num_full - 1);
+            SEPPIA_CHECK(o_vw[last] + ckpt_wb <= state_->ckpt_bytes,
+                         "qwen4::allocate_state: ckpt_bytes does not cover ckpt_kv_win");
+        }
     }
 
     {
@@ -877,6 +900,16 @@ void Qwen4Runtime::save_device_checkpoint() {
                                    state_->qsa_k_tail[f], tail_b, cudaMemcpyDeviceToDevice,
                                    stream_.get()));
     }
+    if (kv::is_sealed(state_->kv_fmt) && state_->ckpt_kv_win_bytes > 0) {
+        for (int f = 0; f < state_->num_full; ++f) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_kv_k_win[f], state_->kv_k_win[f],
+                                       state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
+                                       stream_.get()));
+            CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_kv_v_win[f], state_->kv_v_win[f],
+                                       state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
+                                       stream_.get()));
+        }
+    }
     CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_logits, state_->dev_logits,
                                static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
                                cudaMemcpyDeviceToDevice, stream_.get()));
@@ -907,9 +940,83 @@ void Qwen4Runtime::restore_device_checkpoint() {
                                        static_cast<std::size_t>(f) * tail_b,
                                    tail_b, cudaMemcpyDeviceToDevice, stream_.get()));
     }
+    if (kv::is_sealed(state_->kv_fmt) && state_->ckpt_kv_win_bytes > 0) {
+        for (int f = 0; f < state_->num_full; ++f) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->kv_k_win[f], state_->ckpt_kv_k_win[f],
+                                       state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
+                                       stream_.get()));
+            CUDA_CHECK(cudaMemcpyAsync(state_->kv_v_win[f], state_->ckpt_kv_v_win[f],
+                                       state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
+                                       stream_.get()));
+        }
+    }
     state_->token_history = state_->ckpt_token_history;
     state_->cur_pos = state_->ckpt_pos;
     state_->rope_pos_delta = state_->ckpt_rope_pos_delta;
+}
+
+std::vector<int32_t> Qwen4Runtime::checkpoint_metadata() const {
+    constexpr int32_t k_q4_ckpt_magic = 0x5134434B;
+    constexpr int32_t k_q4_ckpt_ver = 1;
+    const int hist_len = static_cast<int>(state_->ckpt_token_history.size());
+    const int tail_n = std::min(hist_len, 64);
+    const uint64_t rope_u = static_cast<uint64_t>(state_->ckpt_rope_pos_delta);
+    std::vector<int32_t> meta;
+    meta.reserve(static_cast<std::size_t>(7 + tail_n));
+    meta.push_back(k_q4_ckpt_magic);
+    meta.push_back(k_q4_ckpt_ver);
+    meta.push_back(state_->ckpt_pos);
+    meta.push_back(static_cast<int32_t>(rope_u & 0xFFFFFFFFull));
+    meta.push_back(static_cast<int32_t>((rope_u >> 32) & 0xFFFFFFFFull));
+    meta.push_back(hist_len);
+    meta.push_back(tail_n);
+    for (int i = hist_len - tail_n; i < hist_len; ++i) {
+        meta.push_back(state_->ckpt_token_history[static_cast<std::size_t>(i)]);
+    }
+    return meta;
+}
+
+bool Qwen4Runtime::can_adopt_device_checkpoint(std::span<const int32_t> metadata,
+                                               std::span<const int32_t> tokens) const {
+    constexpr int32_t k_q4_ckpt_magic = 0x5134434B;
+    constexpr int32_t k_q4_ckpt_ver = 1;
+    if (metadata.size() < 7 || tokens.empty()) return false;
+    if (metadata[0] != k_q4_ckpt_magic || metadata[1] != k_q4_ckpt_ver) return false;
+    const int pos = metadata[2];
+    const int hist_len = metadata[5];
+    const int tail_n = metadata[6];
+    if (pos <= 0 || pos > state_->max_ctx) return false;
+    if (static_cast<std::size_t>(pos) != tokens.size()) return false;
+    if (hist_len != pos || tail_n < 0 || tail_n > hist_len) return false;
+    if (metadata.size() != static_cast<std::size_t>(7 + tail_n)) return false;
+    if (state_->ckpt_logits == nullptr ||
+        state_->ckpt_bytes < static_cast<std::size_t>(model_.vocab_size) * sizeof(float)) {
+        return false;
+    }
+    if (kv::is_sealed(state_->kv_fmt) && state_->num_full > 0 &&
+        (state_->ckpt_kv_win_bytes != kv::seal_win_visit_bytes(model_) ||
+         state_->ckpt_kv_k_win[0] == nullptr || state_->ckpt_kv_v_win[0] == nullptr)) {
+        return false;
+    }
+    const std::size_t tail_off = static_cast<std::size_t>(hist_len - tail_n);
+    for (int i = 0; i < tail_n; ++i) {
+        if (tokens[tail_off + static_cast<std::size_t>(i)] !=
+            metadata[static_cast<std::size_t>(7 + i)]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Qwen4Runtime::adopt_device_checkpoint(std::span<const int32_t> metadata,
+                                           std::span<const int32_t> tokens) {
+    if (!can_adopt_device_checkpoint(metadata, tokens)) return false;
+    const uint64_t rope_lo = static_cast<uint32_t>(metadata[3]);
+    const uint64_t rope_hi = static_cast<uint32_t>(metadata[4]);
+    state_->ckpt_token_history.assign(tokens.begin(), tokens.end());
+    state_->ckpt_pos = metadata[2];
+    state_->ckpt_rope_pos_delta = static_cast<int64_t>((rope_hi << 32) | rope_lo);
+    return true;
 }
 
 std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
@@ -928,11 +1035,8 @@ std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
         }
         if (kv::is_sealed(fmt)) {
             const std::size_t sb = kv::seal_sink_visit_bytes(model_);
-            const std::size_t wb = kv::seal_win_visit_bytes(model_);
             out.push_back(ConstDeviceSpan{state_->kv_k_sink[f], sb, 0, 1});
             out.push_back(ConstDeviceSpan{state_->kv_v_sink[f], sb, 0, 1});
-            out.push_back(ConstDeviceSpan{state_->kv_k_win[f], wb, 0, 1});
-            out.push_back(ConstDeviceSpan{state_->kv_v_win[f], wb, 0, 1});
         }
         out.push_back(ConstDeviceSpan{state_->qsa_k_pool[f], b.pool, 0, 1});
     }

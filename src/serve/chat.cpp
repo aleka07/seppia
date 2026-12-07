@@ -346,7 +346,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
         const int output_tokens = x->parser.num_tokens();
         send_json(res, 200,
                   protocol_completion_json(x->protocol, x->job->id, x->created, model_id_, result,
-                                           input_tokens, output_tokens));
+                                           input_tokens, output_tokens, x->job->reused_tokens()));
         return;
     }
 
@@ -384,7 +384,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                         writer->fail(*ex.failure, ex.parser.num_tokens());
                     } else {
                         writer->finish(ex.parser.finish_reason(), ex.parser.stop_sequence(),
-                                       ex.parser.num_tokens());
+                                       ex.parser.num_tokens(), ex.job->reused_tokens());
                     }
                 } catch (const ClientDisconnected&) {
                     return false;

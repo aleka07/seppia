@@ -30,12 +30,12 @@ class OpenAiSseWriter final : public SseWriter {
     }
 
     void finish(const std::optional<std::string>& finish_reason,
-                const std::optional<std::string>&, int output_tokens) override {
+                const std::optional<std::string>&, int output_tokens, int cached_tokens) override {
         sink_.write(sse_frame(dump(chunk_json(job_id_, created_, model_id_, Json::object(),
                                               finish_reason, include_usage_, output_tokens))));
         if (include_usage_) {
-            sink_.write(sse_frame(
-                dump(usage_chunk_json(job_id_, created_, model_id_, input_tokens_, output_tokens))));
+            sink_.write(sse_frame(dump(usage_chunk_json(
+                job_id_, created_, model_id_, input_tokens_, output_tokens, cached_tokens))));
         }
         sink_.write(sse_frame("[DONE]"));
     }
@@ -151,14 +151,15 @@ Json protocol_error_body(ApiProtocol protocol, int status, std::string_view mess
 
 Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t created,
                               std::string_view model_id, const text::Completion& result,
-                              int input_tokens, int output_tokens) {
+                              int input_tokens, int output_tokens, int cached_tokens) {
     if (protocol == ApiProtocol::anthropic_messages) {
         return anthropic_message_json(id, model_id, result, input_tokens, output_tokens);
     }
     if (protocol == ApiProtocol::openai_responses) {
         return responses_object_json(id, created, model_id, result, input_tokens, output_tokens);
     }
-    return completion_json(id, created, model_id, result, input_tokens, output_tokens);
+    return completion_json(id, created, model_id, result, input_tokens, output_tokens,
+                           cached_tokens);
 }
 
 std::unique_ptr<SseWriter> make_sse_writer(ApiProtocol protocol, SseSink& sink,

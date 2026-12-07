@@ -404,7 +404,8 @@ void Inkling2Runtime::set_inputs(std::span<const int32_t> tokens, int position) 
 }
 
 std::size_t Inkling2Runtime::checkpoint_bytes() const noexcept {
-    return state_ != nullptr ? state_->checkpoint_bytes() : 0;
+    if (state_ == nullptr) return 0;
+    return state_->checkpoint_bytes() + static_cast<std::size_t>(k_logits_stride) * sizeof(float);
 }
 
 std::size_t Inkling2Runtime::full_rows_bytes(int tokens) const noexcept {
@@ -421,11 +422,21 @@ void Inkling2Runtime::restore_device_checkpoint() {
 }
 
 std::vector<ConstDeviceSpan> Inkling2Runtime::park_read_spans(int tokens) const {
-    return state_->park_read_spans(scratch_->checkpoint_ptr, tokens);
+    SEPPIA_CHECK(scratch_->checkpoint_logits_dev != nullptr,
+                 "Inkling2Runtime::park_read_spans: null checkpoint_logits_dev");
+    std::vector<ConstDeviceSpan> spans = state_->park_read_spans(scratch_->checkpoint_ptr, tokens);
+    spans.emplace_back(scratch_->checkpoint_logits_dev,
+                       static_cast<std::size_t>(k_logits_stride) * sizeof(float), 0, 1);
+    return spans;
 }
 
 std::vector<DeviceSpan> Inkling2Runtime::park_write_spans(int tokens) {
-    return state_->park_write_spans(scratch_->checkpoint_ptr, tokens);
+    SEPPIA_CHECK(scratch_->checkpoint_logits_dev != nullptr,
+                 "Inkling2Runtime::park_write_spans: null checkpoint_logits_dev");
+    std::vector<DeviceSpan> spans = state_->park_write_spans(scratch_->checkpoint_ptr, tokens);
+    spans.emplace_back(scratch_->checkpoint_logits_dev,
+                       static_cast<std::size_t>(k_logits_stride) * sizeof(float), 0, 1);
+    return spans;
 }
 
 const float* Inkling2Runtime::checkpoint_logits_dev() const noexcept {

@@ -176,7 +176,8 @@ class Engine {
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
-        CancelToken cancel = {}) = 0;
+        CancelToken cancel = {},
+        const std::function<void(int)>& on_prefill = {}) = 0;
 
     virtual WarmStats warm_prefix(std::span<const int32_t> prefix) {
         const GenerateStats g = generate(Prompt{prefix, {}}, 0, Sampling{}, {}, {});

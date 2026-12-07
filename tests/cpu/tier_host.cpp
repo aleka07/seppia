@@ -47,7 +47,10 @@ int main() {
 
     {
         const std::vector<int32_t> exact_prompt = {1, 2, 3};
-        SEPPIA_TEST_CHECK(!slab.find_prefix(exact_prompt, 2).has_value());
+        const auto em = slab.find_prefix(exact_prompt, 2);
+        SEPPIA_TEST_CHECK(em.has_value());
+        SEPPIA_TEST_CHECK(em->id == a->id);
+        SEPPIA_TEST_CHECK(em->matched_tokens == 3);
 
         const std::vector<int32_t> ext_prompt = {1, 2, 3, 4};
         const auto m = slab.find_prefix(ext_prompt, 2);

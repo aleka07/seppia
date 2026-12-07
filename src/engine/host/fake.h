@@ -49,7 +49,8 @@ class FakeEngine final : public Engine {
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
-        CancelToken cancel = {}) override;
+        CancelToken cancel = {},
+        const std::function<void(int)>& on_prefill = {}) override;
 
     std::vector<Call> calls() const;
 

@@ -1363,10 +1363,16 @@ std::vector<DeviceSpan> MtpDrafter::checkpoint_write_spans() {
 
 std::span<const int32_t> MtpDrafter::context_tokens() const noexcept { return ckpt_ctx_meta_; }
 
-void MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
-    ckpt_hc_pos_ = ctx_tokens.empty() ? -1 : ctx_tokens[0];
+bool MtpDrafter::can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept {
+    return ctx_tokens.size() == 1 && ctx_tokens[0] >= -1 && ctx_tokens[0] < max_ctx_tokens_;
+}
+
+bool MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
+    if (!can_adopt_checkpoint(ctx_tokens)) return false;
+    ckpt_hc_pos_ = ctx_tokens[0];
     ckpt_ctx_meta_.assign(ctx_tokens.begin(), ctx_tokens.end());
     has_checkpoint_ = true;
+    return true;
 }
 
 HybridMtpDrafter::HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings,

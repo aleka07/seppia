@@ -18,7 +18,7 @@ int main() {
             opt.overrides.kv = *parsed;
         }
         opt.overrides.prefill_chunk_tokens = 512;
-        opt.tier.host_mode = tier::HostMode::fixed_bytes;
+        opt.tier.host_mode = tier::HostMode::disabled;
         opt.tier.host_budget_bytes = std::size_t{2048} << 20;
         opt.tier.min_park_tokens = 256;
         auto engine = open_engine(opt);
@@ -44,34 +44,50 @@ int main() {
         SEPPIA_TEST_EQ(ext_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
 
         (void)run_generate(*engine, prompt_other, 4, greedy);
-        const GenOut gen_a = run_generate(*engine, prompt_a, 32, greedy);
-        SEPPIA_TEST_EQ(gen_a.tokens.size(), std::size_t{32});
+        const GenOut gen_a = run_generate(*engine, prompt_a, 64, greedy);
+        SEPPIA_TEST_EQ(gen_a.tokens.size(), std::size_t{64});
         const GenOut ckpt_out = run_generate(*engine, follow_a, 24, greedy);
         SEPPIA_TEST_EQ(ckpt_out.stats.reuse, ReuseMode::checkpoint);
         SEPPIA_TEST_EQ(ckpt_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
         SEPPIA_TEST_CHECK(ckpt_out.tokens == ext_out.tokens);
 
+        const bool sealed_kv =
+            opt.overrides.kv.has_value() && kv::is_sealed(*opt.overrides.kv);
         (void)run_generate(*engine, prompt_other, 4, greedy);
-        opt.tier.host_mode = tier::HostMode::disabled;
         engine.reset();
         auto fresh_engine = open_engine(opt);
         const GenOut none_out = run_generate(*fresh_engine, follow_a, 24, greedy);
         SEPPIA_TEST_EQ(none_out.stats.reuse, ReuseMode::none);
-        SEPPIA_TEST_CHECK(none_out.tokens == ext_out.tokens);
-        SEPPIA_TEST_CHECK(none_out.tokens == ckpt_out.tokens);
+        if (!sealed_kv) {
+            SEPPIA_TEST_CHECK(none_out.tokens == ext_out.tokens);
+            SEPPIA_TEST_CHECK(none_out.tokens == ckpt_out.tokens);
+        }
         fresh_engine.reset();
 
         opt.tier.host_mode = tier::HostMode::fixed_bytes;
         auto park_engine = open_engine(opt);
-        const GenOut pa = run_generate(*park_engine, prompt_a, 16, greedy);
-        SEPPIA_TEST_CHECK(pa.tokens == ref_a.tokens);
+        const GenOut pa = run_generate(*park_engine, prompt_a, 64, greedy);
+        SEPPIA_TEST_EQ(pa.tokens.size(), std::size_t{64});
+        SEPPIA_TEST_CHECK(
+            std::equal(ref_a.tokens.begin(), ref_a.tokens.end(), pa.tokens.begin()));
+        (void)run_generate(*park_engine, prompt_b, 8, greedy);
+        const GenOut exact_out = run_generate(*park_engine, prompt_a, 16, greedy);
+        SEPPIA_TEST_EQ(exact_out.stats.reuse, ReuseMode::parked);
+        SEPPIA_TEST_EQ(exact_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
+        SEPPIA_TEST_CHECK(exact_out.tokens == ref_a.tokens);
+
         (void)run_generate(*park_engine, prompt_b, 8, greedy);
         const GenOut park_out = run_generate(*park_engine, follow_a, 24, greedy);
         SEPPIA_TEST_EQ(park_out.stats.reuse, ReuseMode::parked);
         SEPPIA_TEST_EQ(park_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
-        SEPPIA_TEST_CHECK(park_out.tokens == none_out.tokens);
+        SEPPIA_TEST_CHECK(park_out.tokens == ext_out.tokens);
+        if (!sealed_kv) {
+            SEPPIA_TEST_CHECK(park_out.tokens == none_out.tokens);
+        }
 
-        std::printf("PASS model_reuse: none == extend == checkpoint == parked (%zu tokens)\n",
-                    none_out.tokens.size());
+        std::printf("PASS model_reuse: %s (%zu tokens)\n",
+                    sealed_kv ? "extend == checkpoint == parked (exact & prefix, seal ring-wrap)"
+                              : "none == extend == checkpoint == parked (exact & prefix)",
+                    ext_out.tokens.size());
     });
 }

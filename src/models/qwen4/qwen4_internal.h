@@ -214,6 +214,9 @@ struct State {
     void* ckpt_ple = nullptr;
     void* ckpt_qsa_tail = nullptr;
     float* ckpt_logits = nullptr;
+    void* ckpt_kv_k_win[kv::k_max_full_visits]{};
+    void* ckpt_kv_v_win[kv::k_max_full_visits]{};
+    std::size_t ckpt_kv_win_bytes = 0;
     std::size_t ckpt_bytes = 0;
 
     cuda::Arena fixed_io_arena;
@@ -364,6 +367,11 @@ class Qwen4Runtime final : public ModelRuntime {
     std::size_t full_rows_bytes(int tokens) const noexcept override;
     void save_device_checkpoint() override;
     void restore_device_checkpoint() override;
+    std::vector<int32_t> checkpoint_metadata() const override;
+    bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,
+                                     std::span<const int32_t> tokens) const override;
+    bool adopt_device_checkpoint(std::span<const int32_t> metadata,
+                                 std::span<const int32_t> tokens) override;
     std::vector<ConstDeviceSpan> park_read_spans(int tokens) const override;
     std::vector<DeviceSpan> park_write_spans(int tokens) override;
     const float* checkpoint_logits_dev() const noexcept override { return state_->ckpt_logits; }

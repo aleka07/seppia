@@ -1199,6 +1199,29 @@ void test_anthropic_messages_and_openai_responses() {
     server.stop();
 }
 
+void test_cached_tokens_usage() {
+    text::Completion done{};
+    done.content = "ok";
+    done.finish_reason = "stop";
+    const Json neg = serve::completion_json("id-1", 1, "m", done, 20, 3, -5);
+    SEPPIA_TEST_EQ(neg["usage"]["prompt_tokens_details"]["cached_tokens"].get<int>(), 0);
+    const Json mid = serve::completion_json("id-2", 1, "m", done, 20, 3, 12);
+    SEPPIA_TEST_EQ(mid["usage"]["prompt_tokens_details"]["cached_tokens"].get<int>(), 12);
+    const Json hi = serve::usage_chunk_json("id-3", 1, "m", 20, 3, 999);
+    SEPPIA_TEST_EQ(hi["usage"]["prompt_tokens_details"]["cached_tokens"].get<int>(), 20);
+    const Json proto = serve::protocol_completion_json(
+        serve::ApiProtocol::chat_completions, "id-4", 1, "m", done, 20, 3, 12);
+    SEPPIA_TEST_EQ(proto["usage"]["prompt_tokens_details"]["cached_tokens"].get<int>(), 12);
+    struct Sink final : serve::SseSink {
+        std::string buf;
+        void write(std::string_view s) override { buf.append(s); }
+    } sink;
+    auto w = serve::make_sse_writer(serve::ApiProtocol::chat_completions, sink, "id-5", 1, "m", 20,
+                                    true);
+    w->finish(std::string("stop"), std::nullopt, 3, 12);
+    SEPPIA_TEST_CHECK(sink.buf.find("\"cached_tokens\":12") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -1211,5 +1234,6 @@ int main() {
         test_inkling_tool_calls_http();
         test_response_format_parsing_and_toggle();
         test_anthropic_messages_and_openai_responses();
+        test_cached_tokens_usage();
     });
 }

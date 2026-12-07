@@ -1320,9 +1320,14 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
     }
 
     const kv::Format kv_fmt = resolve_kv_format(cfg.profile.precision.kv);
+    const std::size_t ckpt_win_est =
+        kv::is_sealed(kv_fmt)
+            ? static_cast<std::size_t>(model.effective_full_visits()) * 2u *
+                  kv::seal_win_visit_bytes(model)
+            : 0;
     auto kv_est_bytes = [&](int ctx_tokens) noexcept {
         return kv::total_bytes(kv_fmt, ctx_tokens, model) + kv::fixed_bytes(kv_fmt, model) +
-               qsa_index_bytes(ctx_tokens, model);
+               qsa_index_bytes(ctx_tokens, model) + ckpt_win_est;
     };
     const bool kv_grow_active = cfg.kv_grow && cfg.profile.ctx.tokens > k_kv_grow_init_tokens;
     const int ctx_est = (kv_grow_active || cfg.profile.ctx.mode != gpu::CtxMode::fixed)

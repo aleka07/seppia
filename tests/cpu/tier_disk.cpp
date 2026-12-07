@@ -6,7 +6,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -69,7 +71,11 @@ void test_round_trip_and_prefix() {
     SEPPIA_TEST_THROWS(disk::get(*store, *id_a, wrong_sz), std::invalid_argument);
 
     const std::vector<int32_t> exact = {10, 20, 30};
-    SEPPIA_TEST_CHECK(!store->find_prefix(exact, 2).has_value());
+    const auto exact_hit = store->find_prefix(exact, 2);
+    SEPPIA_TEST_CHECK(exact_hit.has_value());
+    SEPPIA_TEST_EQ(exact_hit->id, *id_a);
+    SEPPIA_TEST_EQ(exact_hit->matched_tokens, 3);
+    SEPPIA_TEST_CHECK(exact_hit->resident == Location::disk);
 
     const std::vector<int32_t> ext = {10, 20, 30, 40};
     const auto hit = store->find_prefix(ext, 2);
@@ -184,6 +190,79 @@ void test_persistence_across_reopen() {
     }
 }
 
+void test_layout_v3_metadata_and_corruption() {
+    seppia::test::TempDir tmp("tier_disk_v3");
+    Fingerprint fp{};
+    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{3});
+    fp.model_hash = 0x1122334455667788ULL;
+    fp.policy_hash = 0x2233445566778899ULL;
+    fp.kv_format = kv::Format::seal2;
+
+    const std::vector<int32_t> rt_meta{0x5134434B, 1, 3, 0, 0, 3, 3, 11, 22, 33};
+    Entry e{{11, 22, 33}, {7}, rt_meta};
+    const auto blob = make_blob(256, 9);
+    {
+        auto store = disk::open(tmp.path(), 4096, fp);
+        SEPPIA_TEST_CHECK(disk::put(*store, e, blob).has_value());
+    }
+
+    Fingerprint fp_v2 = fp;
+    fp_v2.layout_version = 2;
+    {
+        auto old_store = disk::open(tmp.path(), 4096, fp_v2);
+        SEPPIA_TEST_EQ(old_store->stats().disk->slots_used, 0);
+    }
+
+    {
+        auto reopened = disk::open(tmp.path(), 4096, fp);
+        SEPPIA_TEST_EQ(reopened->stats().disk->slots_used, 1);
+        const std::vector<int32_t> exact{11, 22, 33};
+        const auto m = reopened->find_prefix(exact, 2);
+        SEPPIA_TEST_CHECK(m.has_value());
+        const auto meta = reopened->meta(m->id);
+        SEPPIA_TEST_CHECK(meta != nullptr);
+        SEPPIA_TEST_CHECK(meta->entry.runtime_metadata == rt_meta);
+        SEPPIA_TEST_CHECK(meta->entry.drafter_context == std::vector<int32_t>{7});
+    }
+
+    std::filesystem::path kv_file;
+    for (const auto& it : std::filesystem::directory_iterator(tmp.path())) {
+        if (it.is_regular_file() && it.path().extension() == ".kv") kv_file = it.path();
+    }
+    SEPPIA_TEST_CHECK(!kv_file.empty());
+
+    std::string raw;
+    {
+        std::ifstream in(kv_file, std::ios::binary);
+        raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    SEPPIA_TEST_CHECK(raw.size() > 88u + 4u);
+
+    {
+        std::string trunc = raw.substr(0, raw.size() - 4);
+        std::ofstream out(kv_file, std::ios::binary | std::ios::trunc);
+        out.write(trunc.data(), static_cast<std::streamsize>(trunc.size()));
+    }
+    {
+        auto bad_trunc = disk::open(tmp.path(), 4096, fp);
+        SEPPIA_TEST_EQ(bad_trunc->stats().disk->slots_used, 0);
+    }
+
+    {
+        std::string huge_meta = raw;
+        const uint64_t bad_count = (uint64_t{1} << 20) + 1u;
+        for (std::size_t i = 0; i < 8; ++i) {
+            huge_meta[64 + i] = static_cast<char>((bad_count >> (i * 8)) & 0xFFu);
+        }
+        std::ofstream out(kv_file, std::ios::binary | std::ios::trunc);
+        out.write(huge_meta.data(), static_cast<std::streamsize>(huge_meta.size()));
+    }
+    {
+        auto bad_hdr = disk::open(tmp.path(), 4096, fp);
+        SEPPIA_TEST_EQ(bad_hdr->stats().disk->slots_used, 0);
+    }
+}
+
 }
 
 int main() {
@@ -191,5 +270,6 @@ int main() {
         test_round_trip_and_prefix();
         test_lru_eviction_and_supersede();
         test_persistence_across_reopen();
+        test_layout_v3_metadata_and_corruption();
     });
 }

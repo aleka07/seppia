@@ -47,17 +47,22 @@ class Job {
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_}; }
 
     std::optional<Clock::time_point> started_at() const;
+    int reused_tokens() const noexcept { return reused_tokens_.load(std::memory_order_acquire); }
     JobBatch take(Clock::duration timeout);
 
   private:
     friend class Scheduler;
 
     void mark_started();
+    void record_reused_tokens(int reused) noexcept {
+        reused_tokens_.store(reused > 0 ? reused : 0, std::memory_order_release);
+    }
     void push(const std::vector<int32_t>& tokens);
     void fail(std::string message);
     void finish();
 
     std::atomic<bool> cancel_{false};
+    std::atomic<int> reused_tokens_{0};
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<int32_t> tokens_;

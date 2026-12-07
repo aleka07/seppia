@@ -72,7 +72,7 @@ class Dspark final : public DeviceDrafter {
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override;
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept override { return tree_prop_; }
     bool tree_enabled_at(int pos) const noexcept override { return tree_opt_in_ || pos >= k_tree_min_pos; }

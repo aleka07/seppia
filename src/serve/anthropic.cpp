@@ -214,7 +214,7 @@ class AnthropicSseWriter final : public SseWriter {
     }
 
     void finish(const std::optional<std::string>& finish_reason,
-                const std::optional<std::string>& stop_sequence, int output_tokens) override {
+                const std::optional<std::string>& stop_sequence, int output_tokens, int) override {
         if (!emitted_any_block_) {
             ++block_index_;
             block_ = Block::text;

@@ -93,6 +93,7 @@ bool Session::park_checkpoint() {
 
     tier::Entry entry;
     entry.tokens = checkpoint_ids_;
+    entry.runtime_metadata = runtime_.checkpoint_metadata();
     if (drafter_ != nullptr) {
         const std::span<const int32_t> ctx = drafter_->context_tokens();
         entry.drafter_context.assign(ctx.begin(), ctx.end());
@@ -143,38 +144,78 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     ReuseMode reuse = ReuseMode::none;
     const float* last_logits_dev = nullptr;
 
+    std::shared_ptr<const tier::Meta> parked_meta;
+    if (parked_match.has_value()) {
+        const std::shared_ptr<const tier::Meta> meta = store_->meta(parked_match->id);
+        const bool len_ok = meta != nullptr && !meta->entry.tokens.empty() &&
+                            meta->entry.tokens.size() <= n &&
+                            meta->entry.tokens.size() <=
+                                static_cast<std::size_t>(runtime_.max_ctx_tokens());
+        if (len_ok &&
+            std::equal(meta->entry.tokens.begin(), meta->entry.tokens.end(), ids.begin())) {
+            const int matched = static_cast<int>(meta->entry.tokens.size());
+            std::size_t expected_bytes = 0;
+            for (const ConstDeviceSpan& sp : runtime_.park_read_spans(matched)) {
+                expected_bytes += sp.packed_bytes();
+            }
+            if (drafter_ != nullptr) {
+                for (const ConstDeviceSpan& sp : drafter_->checkpoint_read_spans()) {
+                    expected_bytes += sp.packed_bytes();
+                }
+            }
+            const bool meta_ok =
+                expected_bytes == meta->payload_bytes &&
+                runtime_.can_adopt_device_checkpoint(meta->entry.runtime_metadata,
+                                                     meta->entry.tokens) &&
+                (drafter_ == nullptr ||
+                 drafter_->can_adopt_checkpoint(meta->entry.drafter_context));
+            if (meta_ok) {
+                parked_meta = meta;
+            }
+        }
+        if (parked_meta == nullptr) {
+            parked_match.reset();
+        }
+    }
+
     if (parked_match.has_value()) {
         const uint64_t restore_id = parked_match->id;
-        const std::shared_ptr<const tier::Meta> meta = store_->meta(restore_id);
+        const int matched = static_cast<int>(parked_meta->entry.tokens.size());
         park_checkpoint();
 
-        bool restored = false;
-        if (meta != nullptr && !meta->entry.tokens.empty() && meta->entry.tokens.size() < n) {
-            const int matched = static_cast<int>(meta->entry.tokens.size());
-            std::vector<DeviceSpan> dst = runtime_.park_write_spans(matched);
-            if (drafter_ != nullptr) {
-                const std::vector<DeviceSpan> draft_spans = drafter_->checkpoint_write_spans();
-                dst.insert(dst.end(), draft_spans.begin(), draft_spans.end());
-            }
-            restored = store_->restore(restore_id, dst, runtime_.stream());
-            if (restored) {
-                if (drafter_ != nullptr) {
-                    drafter_->adopt_checkpoint(meta->entry.drafter_context, runtime_.stream());
-                }
+        std::vector<DeviceSpan> parked_dst = runtime_.park_write_spans(matched);
+        if (drafter_ != nullptr) {
+            const std::vector<DeviceSpan> draft_spans = drafter_->checkpoint_write_spans();
+            parked_dst.insert(parked_dst.end(), draft_spans.begin(), draft_spans.end());
+        }
+        std::size_t dst_bytes = 0;
+        for (const DeviceSpan& sp : parked_dst) dst_bytes += sp.packed_bytes();
+
+        bool restored = dst_bytes == parked_meta->payload_bytes &&
+                        store_->restore(restore_id, parked_dst, runtime_.stream());
+        if (restored) {
+            const bool rt_ok = runtime_.adopt_device_checkpoint(parked_meta->entry.runtime_metadata,
+                                                                parked_meta->entry.tokens);
+            const bool dr_ok =
+                (drafter_ == nullptr) ||
+                drafter_->adopt_checkpoint(parked_meta->entry.drafter_context, runtime_.stream());
+            if (rt_ok && dr_ok) {
                 runtime_.restore_device_checkpoint();
                 if (drafter_ != nullptr) drafter_->restore_checkpoint(runtime_.stream());
-                checkpoint_ids_ = meta->entry.tokens;
+                checkpoint_ids_ = parked_meta->entry.tokens;
                 tokens_in_state_ = checkpoint_ids_;
                 has_checkpoint_ = true;
                 drafter_in_step_ = true;
                 start = matched;
                 last_logits_dev = runtime_.checkpoint_logits_dev();
                 reuse = ReuseMode::parked;
+            } else {
+                restored = false;
             }
         }
         if (!restored) {
             perf::state().note("tier_restore_evicted",
-                               "parked entry evicted under tight budget; falling back to reset + prefill");
+                               "parked entry evicted or incompatible; falling back to reset + prefill");
             reset_all();
             start = 0;
             reuse = ReuseMode::none;
